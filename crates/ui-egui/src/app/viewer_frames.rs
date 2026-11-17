@@ -1,6 +1,12 @@
 use super::*;
 
 impl EffectcraftApp {
+    /// The cache key of the frame the viewer shows (for tests).
+    #[doc(hidden)]
+    pub fn viewer_frame_key(&self) -> Option<FrameKey> {
+        self.viewer_shown.as_ref().map(|(_, k)| *k)
+    }
+
     /// The size of the viewer frame's texture (CPU frames; fitted to the GPU's texture limit).
     pub fn viewer_texture_size(&self) -> Option<[usize; 2]> {
         self.viewer_tex.as_ref().map(|(t, _, _)| t.size())
@@ -128,7 +134,9 @@ impl EffectcraftApp {
             frame: 0,
             scale: (scale * 1000.0).round() as u32,
             view: self.view_hash(comp),
-            opts: frames::opts_hash(&self.frame_opts(comp, scale)) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
+            // (the camera is the key's `view`: two angles of a pane being navigated are frames of
+            // the same options, `Frames::viewer_stand_in`)
+            opts: frames::opts_hash(&RenderOpts { view: None, ..self.frame_opts(comp, scale) }) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
         }
     }
 

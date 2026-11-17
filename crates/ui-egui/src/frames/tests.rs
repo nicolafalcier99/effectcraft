@@ -4009,3 +4009,56 @@ fn a_position_that_is_no_side_pane_waits_for_no_frame() {
     assert!(!f.is_cached(&k), "no side pane any more: its frame went, over the budget");
     assert_eq!(f.cached_frames(&at(0)), [0, 1, 2, 3], "not the viewer's");
 }
+
+/// A viewer frame (no side pane's), the `seq`th request of all.
+fn insert_seq(f: &Frames, k: FrameKey, seq: u64) {
+    f.cache.lock().unwrap().insert_frame(k, img(), None, None, None, seq);
+}
+
+/// Patched: the active pane orbited by a swipe or a held-key drag asks for another angle on every
+/// pass, and the frame of its newest angle is always still rendering. While it waits, the newest
+/// frame of an earlier angle it asked for since it became the active pane stands in
+/// (`viewer_stand_in`): the same comp, time, scale and options, newest by request, never the frame
+/// drawn, and never a frame another position asked for. It is kept without counting against the
+/// budget until the active pane shows the frame it asked for.
+#[test]
+fn the_active_pane_shows_its_newest_landed_angle() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    f.set_budget(4 * 16);
+    let at = |frame| key(1, frame, 0);
+    for frame in 0..4 {
+        insert(&f, at(frame));
+    }
+    // The active pane, at position 3, through views 7 (drawn), 8, 9 and 10 (asked for now).
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    let stand_in = |f: &Frames, pos: usize, wanted: FrameKey, drawn: FrameKey| f.viewer_stand_in(pos, &wanted, Some(&drawn)).map(|(k, _)| k.view);
+    for v in [7, 8, 9, 10] {
+        f.viewer_asks(3, view(v));
+    }
+    assert_eq!(stand_in(&f, 3, view(10), view(7)), None, "nothing has landed yet");
+    insert_seq(&f, view(9), 3);
+    assert_eq!(f.cached_frames(&at(0)), [0, 1, 2, 3], "it does not count against the budget");
+    // 8 lands after it (out of order), and a frame of another time.
+    insert_seq(&f, view(8), 2);
+    insert_seq(&f, FrameKey { frame: 10, ..view(11) }, 4);
+    assert_eq!(stand_in(&f, 3, view(10), view(7)), Some(9), "the newest angle it asked for: not the last to land, nor another time's");
+    assert_eq!(stand_in(&f, 3, view(10), view(9)), None, "it shows it already");
+    assert_eq!(stand_in(&f, 0, view(10), view(7)), None, "for the active pane at that position only");
+    // 10 lands before the pane asks for 12: the frame it asked for last stands in then.
+    insert_seq(&f, view(10), 5);
+    f.viewer_asks(3, view(12));
+    assert_eq!(stand_in(&f, 3, view(12), view(9)), Some(10), "the frame it asked for last, landed before the next");
+    f.set_budget(0);
+    assert!(f.is_cached(&view(10)), "kept at any budget while it stands in");
+    // The pane shows the frame it asked for: nothing stands in, nothing is kept for it.
+    f.viewer_shows_its_frame();
+    assert_eq!(stand_in(&f, 3, view(12), view(9)), None, "it shows its own frame");
+    assert!(!f.is_cached(&view(10)), "what stood in counts against the budget again");
+    f.set_budget(4 * 16);
+    // Another pane becomes the active one right after position 3 asked for 13, which landed.
+    f.viewer_asks(3, view(13));
+    insert_seq(&f, view(13), 7);
+    f.viewer_asks(0, view(20));
+    assert_eq!(stand_in(&f, 0, view(20), view(9)), None, "a newly active pane never shows a frame the previous one asked for");
+}

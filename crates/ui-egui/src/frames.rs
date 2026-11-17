@@ -307,6 +307,24 @@ impl DiskSince {
     }
 }
 
+/// The frames the viewer asked for in the active pane since it became the active pane, while it
+/// is navigated (another angle on every pass), and the one that stands in for the newest.
+struct ActiveAsks {
+    /// The layout position of that pane.
+    pos: usize,
+    /// The newest frame it asked for.
+    wanted: FrameKey,
+    /// The newest frame it asked for earlier that has landed, of the same comp, time, scale and
+    /// options, with its job's place in the order of requests (`Frames::viewer_stand_in`).
+    landed: Option<(FrameKey, u64)>,
+    /// The frames it asked for earlier, of the same comp, time, scale and options, that may still
+    /// land (at most [`MAX_ACTIVE_ASKS`]).
+    asks: Vec<FrameKey>,
+}
+
+/// How many earlier frames of the active pane can still stand in when they land.
+const MAX_ACTIVE_ASKS: usize = 8;
+
 struct Cache {
     map: HashMap<FrameKey, Cached>,
     order: VecDeque<FrameKey>,
@@ -330,6 +348,8 @@ struct Cache {
     /// landed (a drag in the active pane, `Frames::get_for_viewer`), or the newest frame of an
     /// earlier angle the pane asked for itself (the pane is navigated, `Frames::pane_stand_in`).
     landed: [Option<(FrameKey, u64)>; 4],
+    /// The active pane's frames while it is navigated (see [`ActiveAsks`]).
+    active: Option<ActiveAsks>,
 }
 
 impl Cache {
@@ -350,6 +370,17 @@ impl Cache {
     /// requests (its job's).
     fn insert_took(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, took: Option<std::time::Duration>, from: Option<u8>, seq: u64) {
         let pane = from.is_some();
+        // A frame the active pane asked for earlier, landing after it asked for the next angle
+        // (`Frames::viewer_asks`): the newest by revision, then by request.
+        if let Some(a) = self.active.as_mut()
+            && k != a.wanted
+            && k.revision <= a.wanted.revision
+            && k.same_time(&a.wanted)
+            && a.asks.contains(&k)
+            && a.landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (k.revision, seq))
+        {
+            a.landed = Some((k, seq));
+        }
         // A frame that can stand in for the one a side pane waits for: an earlier revision of it
         // (it asked for the next one meanwhile, a drag in the active pane), whoever asked for it,
         // or a frame of the same time at an earlier angle the pane asked for itself (it is
@@ -385,18 +416,20 @@ impl Cache {
         self.evict_gpu();
     }
     /// The frames the side panes wait for, until each pane has drawn its own: the frame it asked
-    /// for and the frame that stands in meanwhile (`landed`). Never evicted, and not counted
-    /// against the budgets, so side panes never push the viewer's or the preview's frames out (at
-    /// most eight frames, two for each layout position).
+    /// for and the frame that stands in meanwhile (`landed`); and the frame that stands in for the
+    /// active pane's while it is navigated. Never evicted, and not counted against the budgets, so
+    /// side panes never push the viewer's or the preview's frames out (at most nine frames: two
+    /// for each layout position's side pane, one for the active pane).
     fn waited(&self) -> impl Iterator<Item = &FrameKey> {
-        self.panes.iter().flatten().chain(self.landed.iter().flatten().map(|(k, _)| k))
+        let active = self.active.as_ref().and_then(|a| a.landed.as_ref()).map(|(k, _)| k);
+        self.panes.iter().flatten().chain(self.landed.iter().flatten().map(|(k, _)| k)).chain(active)
     }
     fn waited_for(&self, k: &FrameKey) -> bool {
         self.waited().any(|w| w == k)
     }
     /// The bytes of the frames the side panes wait for (GPU frames only, with `gpu`), each once.
     fn waited_bytes(&self, gpu: bool) -> usize {
-        let mut seen: Vec<&FrameKey> = Vec::with_capacity(8);
+        let mut seen: Vec<&FrameKey> = Vec::with_capacity(9);
         let mut bytes = 0;
         for k in self.waited() {
             if seen.contains(&k) {
@@ -937,6 +970,7 @@ impl Frames {
             scale: None,
             panes: [None; 4],
             landed: [None; 4],
+            active: None,
         }));
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
@@ -1597,7 +1631,7 @@ impl Frames {
         if let Ok(mut c) = self.cache.lock() {
             c.map.clear();
             c.order.clear();
-            (c.panes, c.landed) = ([None; 4], [None; 4]);
+            (c.panes, c.landed, c.active) = ([None; 4], [None; 4], None);
             c.bytes = 0;
             c.gpu_bytes = 0;
             c.gpu_budget = GPU_BUDGET;
@@ -1739,6 +1773,77 @@ impl Frames {
         let img = c.map.get(&k).map(|e| e.img.clone())?;
         c.touch(&k);
         Some((k, img))
+    }
+
+    /// The viewer asks for frame `key` in the active pane, at layout position `pos` (on every
+    /// pass). Another position, or another comp, starts afresh: nothing the previous active pane
+    /// asked for can stand in for this one (#3850 review 5). The frame it asked for last, landed
+    /// meanwhile, is the newest it asked for: it stands in now (an orbit asks for another angle on
+    /// every pass, and the frame of the newest one is always still rendering).
+    pub fn viewer_asks(&self, pos: usize, key: FrameKey) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        let c = &mut *c;
+        if !c.active.as_ref().is_some_and(|a| a.pos == pos && a.wanted.comp == key.comp) {
+            c.active = Some(ActiveAsks { pos, wanted: key, landed: None, asks: vec![key] });
+            return;
+        }
+        let Some(a) = c.active.as_mut() else { return };
+        if a.wanted == key {
+            // (the same frame at a later revision: an edit elsewhere, an undo)
+            a.wanted = key;
+            return;
+        }
+        // Another time, scale, options or comp: nothing asked for before stands in for it.
+        if a.landed.is_some_and(|(l, _)| !l.same_time(&key)) {
+            a.landed = None;
+        }
+        let prev = a.wanted;
+        if prev.same_time(&key)
+            && prev.revision <= key.revision
+            && let Some(e) = c.map.get(&prev)
+            && a.landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (prev.revision, e.seq))
+        {
+            a.landed = Some((prev, e.seq));
+        }
+        a.asks.retain(|k| k.same_time(&key));
+        a.asks.push(key);
+        if a.asks.len() > MAX_ACTIVE_ASKS {
+            a.asks.remove(0);
+        }
+        a.wanted = key;
+    }
+
+    /// While the active pane at layout position `pos` waits for `wanted`, the newest frame of an
+    /// earlier angle it asked for itself since it became the active pane ([`Frames::viewer_asks`]):
+    /// the same comp, time, scale and options at the same or an earlier revision, whatever its
+    /// view. Never a frame another position asked for, another comp's or another time's (a scrub
+    /// holds the last picture until its time is in), the frame `drawn` (on screen) or one older
+    /// than it. For when [`Frames::get_for_viewer`] has nothing better.
+    pub fn viewer_stand_in(&self, pos: usize, wanted: &FrameKey, drawn: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
+        let mut c = self.cache.lock().ok()?;
+        let (k, _) = c.active.as_ref().filter(|a| a.pos == pos)?.landed?;
+        if !k.same_time(wanted) || k.revision > wanted.revision || drawn.is_some_and(|d| *d == k || d.revision > k.revision) {
+            return None;
+        }
+        let img = c.map.get(&k).map(|e| e.img.clone())?;
+        c.touch(&k);
+        Some((k, img))
+    }
+
+    /// The active pane shows the frame it asked for: what stood in for it counts against the
+    /// budgets again, and the frames it asked for before, older than the picture, never stand in.
+    pub fn viewer_shows_its_frame(&self) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        let c = &mut *c;
+        let Some(a) = c.active.as_mut() else { return };
+        if a.landed.is_none() && a.asks.len() <= 1 {
+            return;
+        }
+        a.landed = None;
+        let wanted = a.wanted;
+        a.asks.retain(|k| *k == wanted);
+        c.evict_to_budget();
+        c.evict_gpu();
     }
 
     /// The layout positions that are side panes in this pass of the view layout: the others (the

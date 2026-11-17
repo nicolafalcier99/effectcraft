@@ -442,7 +442,13 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.
-    if let Some((k, img)) = app.frames.get_for_viewer(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+    // While the pane is navigated (another angle on every pass), the newest frame of an earlier
+    // angle this pane asked for since it became the active one does.
+    let pos = multiview::active_pos(app, cid);
+    app.frames.viewer_asks(pos, key);
+    let shown = app.viewer_shown.as_ref().map(|(_, s)| *s);
+    let got = app.frames.get_for_viewer(&key, shown.as_ref()).or_else(|| app.frames.viewer_stand_in(pos, &key, shown.as_ref()));
+    if let Some((k, img)) = got {
         let stale = app.viewer_shown.as_ref().is_none_or(|(_, s)| *s != k);
         // A CPU frame goes up again when the magnification calls for another factor.
         let minify = minify_factor(app.session.prefs.viewer_zoom_smooth(), scale, (zoom * ppp) as f64);
@@ -454,9 +460,13 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
         }
+        // The frame it asked for: what stood in for it is no use any more.
+        if k == key {
+            app.frames.viewer_shows_its_frame();
+        }
         // The frame on screen is the active pane's, also when that pane became active on the
         // frame already there (two panes on the same view and magnification).
-        app.ui.viewer.shown_for = Some((cid.0, multiview::active_pos(app, cid)));
+        app.ui.viewer.shown_for = Some((cid.0, pos));
     }
     if app.ui.viewer.transparency_grid {
         checker(&painter, comp_rect);

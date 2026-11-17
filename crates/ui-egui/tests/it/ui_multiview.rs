@@ -666,6 +666,123 @@ fn a_frame_kept_for_a_side_pane_goes_once_it_is_no_side_pane() {
     assert!(!kept_at_zero(&h), "one view: an empty budget took that frame too");
 }
 
+/// The views of the frames the viewer showed after each of `passes` (distinct, in order, without
+/// `before`'s).
+fn angles_shown(h: &mut Harness<'_, EffectcraftApp>, before: u64, passes: usize, mut pass: impl FnMut(&mut Harness<'_, EffectcraftApp>, usize)) -> Vec<u64> {
+    let mut angles = vec![];
+    for i in 0..passes {
+        pass(h, i);
+        if let Some(k) = h.state().viewer_frame_key()
+            && k.view != before
+            && !angles.contains(&k.view)
+        {
+            angles.push(k.view);
+        }
+    }
+    angles
+}
+
+/// Nick orbits mostly in the main pane: the active pane swiped with the trackpad moves its picture
+/// during the swipe, not only once the fingers stop. Each pass asks for another angle, whose frame
+/// is still rendering when the next pass comes; the newest frame of an earlier angle this pane
+/// asked for stands in, so the picture follows one frame behind.
+#[test]
+fn a_swiped_active_pane_moves_its_picture_during_the_swipe() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let before = h.state().viewer_frame_key().unwrap_or_else(|| panic!("the viewer shows a frame"));
+    h.event(Event::PointerMoved(centre(&h, "viewer.pane.3")));
+    h.step();
+    let angles = angles_shown(&mut h, before.view, 8, |h, _| swipe_pass(h, egui::vec2(12.0, 0.0)));
+    assert_eq!(views(&h).current, View3D::Scratch(3), "the swipe orbited the active pane into its Custom view");
+    assert!(angles.len() >= 3, "the active pane's picture moved during the swipe, angle after angle: {angles:?}");
+}
+
+/// The same for an Option + drag orbit (After Effects + Blender keys) in the active pane.
+#[test]
+fn an_option_drag_orbit_moves_the_active_panes_picture_during_the_drag() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let before = h.state().viewer_frame_key().unwrap_or_else(|| panic!("the viewer shows a frame"));
+    let from = empty_point(&h, 3);
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+    h.step();
+    let angles = angles_shown(&mut h, before.view, 8, |h, i| {
+        h.event(Event::PointerMoved(from + egui::vec2(8.0 * (i + 1) as f32, 0.0)));
+        h.step();
+        idle(h);
+    });
+    let to = from + egui::vec2(64.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    assert_eq!(views(&h).current, View3D::Scratch(3), "the drag orbited the active pane into its Custom view");
+    assert!(angles.len() >= 3, "the active pane's picture moved during the drag, angle after angle: {angles:?}");
+}
+
+/// Guard (MV.18 keeps it): the toolbar's Orbit Camera tool moves the camera layer, and the active
+/// pane still follows the move through the newest landed revision of its frame (on the Active
+/// Camera view the camera is the comp's content, not the view).
+#[test]
+fn the_active_pane_follows_the_orbit_camera_tool_during_the_drag() {
+    let (mut h, _) = harness(4, "aeBlender");
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Orbit;
+    let before = h.state().viewer_frame_key().unwrap_or_else(|| panic!("the viewer shows a frame"));
+    let from = empty_point(&h, 3);
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let mut contents = vec![];
+    for i in 1..=8 {
+        h.event(Event::PointerMoved(from + egui::vec2(6.0 * i as f32, 0.0)));
+        h.step();
+        idle(&h);
+        if let Some(k) = h.state().viewer_frame_key()
+            && k.content != before.content
+            && !contents.contains(&k.content)
+        {
+            contents.push(k.content);
+        }
+    }
+    h.event(Event::PointerButton { pos: from + egui::vec2(48.0, 0.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(views(&h).current, View3D::ActiveCamera, "the camera layer moved, the view stayed");
+    assert!(contents.len() >= 3, "the active pane followed the camera during the drag: {contents:?}");
+}
+
+/// #3850 review 5, with the frames an orbited active pane leaves: a pane made active never shows
+/// a frame the previous active pane asked for, also right after that pane was swiped (its newest
+/// angles are the frames on hand). Its side picture stands in until its own frame lands.
+#[test]
+fn a_newly_active_pane_never_shows_the_previous_panes_angles() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let cid = h.state().session.active_comp_id().unwrap();
+    h.event(Event::PointerMoved(centre(&h, "viewer.pane.3")));
+    h.step();
+    let mut theirs = vec![h.state().view_hash(cid)];
+    for _ in 0..4 {
+        swipe_pass(&mut h, egui::vec2(12.0, 0.0));
+        theirs.push(h.state().view_hash(cid));
+    }
+    // A middle press in the Top pane right away.
+    let at = empty_point(&h, 0);
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(views(&h).active(), 0, "the Top pane is the active one");
+    for _ in 0..4 {
+        let k = h.state().viewer_frame_key();
+        assert!(k.is_none_or(|k| !theirs.contains(&k.view)), "the Top pane shows an angle the bottom-right pane asked for: {k:?}");
+        h.step();
+        idle(&h);
+    }
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    settle(&mut h);
+    assert_eq!(h.state().viewer_frame_key().map(|k| k.view), Some(h.state().view_hash(cid)), "then its own frame");
+}
+
 #[test]
 #[ignore = "speed check, run by hand in Task 13"]
 fn four_view_frame_time() {
