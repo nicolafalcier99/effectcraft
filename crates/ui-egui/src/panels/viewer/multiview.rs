@@ -14,7 +14,7 @@ use effectcraft_engine::render::three_d::{CameraState, View3D, Views3D};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
-use super::{VIEW_CAM, ViewerMap, gizmo3d, gv2, layer_outline, layer_quad, map_id, snap_to_pixels};
+use super::{VIEW_CAM, ViewerMap, gizmo3d, gv2, layer_outline, layer_quad, snap_to_pixels};
 use crate::EffectcraftApp;
 use crate::frames::FrameKey;
 use crate::state::PaneFrame;
@@ -113,14 +113,6 @@ pub(crate) fn pane_at(ctx: &egui::Context, p: Pos2) -> Option<usize> {
 pub(crate) fn pane_of(ctx: &egui::Context, comp: ItemId, p: Pos2) -> Option<usize> {
     published(ctx).filter(|s| s.comp == comp.0)?;
     pane_at(ctx, p)
-}
-
-/// The picture mapping of the pane at layout position `pos`, as the viewer last drew it.
-#[allow(dead_code)] // No caller yet: for input over a pane outside the viewer's pipeline (wheel, keys).
-pub(crate) fn pane_map(ctx: &egui::Context, pos: usize) -> Option<ViewerMap> {
-    let shown = published(ctx)?;
-    let (_, _, map) = shown.panes.iter().find(|(p, ..)| *p == pos)?;
-    map.or_else(|| ctx.data(|d| d.get_temp(map_id())))
 }
 
 /// A press in an inactive pane makes it the active pane before the viewer's pipeline runs, so the

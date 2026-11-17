@@ -570,7 +570,7 @@ fn f_on_the_active_camera_view_frames_in_a_custom_view_and_a_locked_view_says_so
     assert_eq!(pos3(&mut h, cam, "position"), c0, "the camera layer stayed");
     assert!(!matches!(views(&h).current, View3D::ActiveCamera), "framed in the pane's Custom view");
     h.state_mut().session.execute("view.3d.front", json!({})).unwrap();
-    h.state_mut().session.execute("view.lock", json!({"locked": true})).unwrap();
+    h.state_mut().session.execute("view.lock", json!({"value": true})).unwrap();
     settle(&mut h);
     let f0 = views(&h).cam(View3D::Front, 640.0, 360.0);
     h.event(egui::Event::PointerMoved(centre(&h, &format!("viewer.anchor.{solid}"))));
