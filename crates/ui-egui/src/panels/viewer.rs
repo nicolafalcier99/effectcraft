@@ -22,7 +22,7 @@ use crate::{EffectcraftApp, widgets};
 /// else the panel catalog, else the English source. The menu's rows carry After Effects' words —
 /// フロントビュー rather than フロント — so the viewer's dropdown and the comp's view label read
 /// the same names as View ▸ Switch 3D View.
-pub(crate) fn view3d_label(v: View3D) -> &'static str {
+pub(crate) fn view3d_label(_app: &EffectcraftApp, v: View3D) -> String {
     let id = match v {
         View3D::ActiveCamera => "view.3d.activeCamera",
         View3D::Default => "view.3d.default",
@@ -35,8 +35,12 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
         View3D::Custom1 => "view.3d.custom1",
         View3D::Custom2 => "view.3d.custom2",
         View3D::Custom3 => "view.3d.custom3",
+        View3D::FrontLeft => "view.3d.frontLeft",
+        View3D::FrontRight => "view.3d.frontRight",
+        View3D::Scratch(_) => return crate::i18n::tr("Custom").to_string(),
+        View3D::Preset(_) => return crate::i18n::tr("Preset").to_string(),
     };
-    crate::i18n::command_label(id, v.label())
+    crate::i18n::command_label(id, v.label()).to_string()
 }
 
 /// Viewer mapping published each frame (for the control channel and other panels).
@@ -838,7 +842,7 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
         let label = match (view, comp.active_camera(time)) {
             (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            (v, _) => view3d_label(v).to_string(),
+            (v, _) => view3d_label(app, v),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }

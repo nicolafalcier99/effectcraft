@@ -5,7 +5,7 @@ use effectcraft_project::build;
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, LightKind, Project, Solid};
 use effectcraft_time::{FrameRate, Tick};
 
-use super::camera::{Rig, View3D, default_view_cam, orientation_for};
+use super::camera::{Rig, View3D, default_view_cam, orientation_for, persp_from, view_cam_of};
 use super::*;
 use crate::{NoFootage, RenderOpts, Renderer, render_frame};
 
@@ -709,7 +709,7 @@ fn iris_shape_and_highlights_shape_the_bokeh() {
 #[test]
 fn view_ids_round_trip() {
     for v in View3D::ALL {
-        assert_eq!(View3D::from_id(v.id()), Some(v));
+        assert_eq!(View3D::from_id(&v.id()), Some(v));
         assert_eq!(View3D::from_id(v.label()), Some(v));
     }
     assert_eq!(View3D::from_id("Custom View 2"), Some(View3D::Custom2));
@@ -899,7 +899,7 @@ fn dolly_to_camera_poi_never_backs_off_when_closer_than_a_pixel() {
 fn camera_tools_never_produce_nan_cameras() {
     let nan_free = |r: &Rig| assert!(r.is_finite(), "{r:?}");
     // Eye on the point of interest, zero zoom, and pivots / targets on the eye.
-    let mut r = Rig { eye: vec3(10.0, 20.0, 30.0), poi: vec3(10.0, 20.0, 30.0), zoom: 0.0, ortho: false };
+    let mut r = Rig { eye: vec3(10.0, 20.0, 30.0), poi: vec3(10.0, 20.0, 30.0), zoom: 0.0, ortho: false, down: vec3(0.0, 1.0, 0.0) };
     r.orbit(10.0, 10.0);
     nan_free(&r);
     r.orbit_about(r.eye, 10.0, 10.0);
@@ -959,4 +959,99 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     let c = super::camera::bounds_center(&[vec3(0.0, 0.0, 0.0), vec3(100.0, 50.0, -40.0), vec3(20.0, 10.0, 60.0)]).unwrap();
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
+
+#[test]
+fn new_views_have_ids_labels_and_serde() {
+    assert_eq!(View3D::from_id("Front Left 45°"), Some(View3D::FrontLeft));
+    assert_eq!(View3D::from_id("frontRight"), Some(View3D::FrontRight));
+    assert_eq!(View3D::from_id("scratch2"), Some(View3D::Scratch(2)));
+    assert_eq!(View3D::from_id("preset17"), Some(View3D::Preset(17)));
+    assert_eq!(serde_json::to_string(&View3D::Preset(7)).unwrap(), "\"Preset7\"");
+    assert_eq!(serde_json::to_string(&View3D::ActiveCamera).unwrap(), "\"ActiveCamera\"");
+    let mut vs = Views3D::default();
+    vs.cams.insert(View3D::Scratch(1), default_view_cam(View3D::Default, 640.0, 360.0));
+    let back: Views3D = serde_json::from_value(serde_json::to_value(&vs).unwrap()).unwrap();
+    assert_eq!(back, vs);
+    assert!(View3D::FrontLeft.is_fixed() && View3D::Top.is_fixed() && View3D::Default.is_fixed());
+    assert!(!View3D::Custom1.is_fixed() && !View3D::Scratch(0).is_fixed() && !View3D::ActiveCamera.is_fixed());
+}
+
+#[test]
+fn front_left_and_right_look_at_the_centre_from_45_degrees_at_eye_level() {
+    let (w, h) = (640.0, 360.0);
+    for (v, left) in [(View3D::FrontLeft, true), (View3D::FrontRight, false)] {
+        let c = default_view_cam(v, w, h);
+        assert_eq!(c.poi, [w / 2.0, h / 2.0, 0.0]);
+        assert!((c.eye[1] - h / 2.0).abs() < 1e-9, "eye level");
+        let (dx, dz) = (c.eye[0] - w / 2.0, c.eye[2]);
+        assert!(dz < 0.0 && (dx.abs() - dz.abs()).abs() < 1e-6, "45°: {dx} {dz}");
+        assert_eq!(dx < 0.0, left, "{v:?} eye on its side");
+        assert!(!c.ortho);
+    }
+}
+
+#[test]
+fn positions_activate_without_moving_views() {
+    let mut vs = Views3D::default();
+    assert_eq!(vs.active(), 3);
+    assert_eq!([0, 1, 2, 3].map(|p| vs.view_at(p)), [View3D::Top, View3D::Front, View3D::Right, View3D::ActiveCamera]);
+    vs.activate(0);
+    assert_eq!(vs.current, View3D::Top);
+    assert_eq!([0, 1, 2, 3].map(|p| vs.view_at(p)), [View3D::Top, View3D::Front, View3D::Right, View3D::ActiveCamera]);
+    vs.set_view_at(0, View3D::Left);
+    assert_eq!((vs.current, vs.last), (View3D::Left, View3D::Top));
+    vs.set_view_at(3, View3D::Custom2);
+    vs.activate(3);
+    assert_eq!((vs.current, vs.view_at(0)), (View3D::Custom2, View3D::Left));
+    assert_eq!(vs.shown(1), vec![3]);
+    assert_eq!(vs.shown(2), vec![0, 3]);
+    assert_eq!(vs.shown(4), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn views_start_unlocked_and_bases_back_cameras() {
+    let mut vs = Views3D::default();
+    assert!(!vs.is_locked(View3D::ActiveCamera) && !vs.is_locked(View3D::Top));
+    vs.set_locked(View3D::ActiveCamera, true);
+    vs.set_locked(View3D::Custom1, true);
+    assert!(vs.is_locked(View3D::ActiveCamera) && vs.is_locked(View3D::Custom1) && !vs.is_locked(View3D::Custom2));
+    let base = default_view_cam(View3D::FrontLeft, 640.0, 360.0);
+    vs.bases.insert(View3D::Preset(1), base);
+    assert_eq!(vs.cam(View3D::Preset(1), 640.0, 360.0), base);
+    assert!(!vs.is_changed(View3D::Preset(1)));
+    let mut moved = base;
+    moved.eye[0] += 10.0;
+    vs.cams.insert(View3D::Preset(1), moved);
+    assert!(vs.is_changed(View3D::Preset(1)));
+}
+
+#[test]
+fn view_cam_of_sees_what_the_camera_sees() {
+    let cam = default_camera(640.0, 360.0);
+    let v = view_cam_of(&cam);
+    let s = v.state();
+    assert!((s.eye - cam.eye).length() < 1e-9 && (s.forward() - cam.forward()).length() < 1e-9);
+    assert_eq!((v.zoom, v.ortho), (cam.zoom, cam.ortho));
+}
+
+#[test]
+fn persp_from_keeps_the_poi_plane_size() {
+    let top = default_view_cam(View3D::Top, 640.0, 360.0);
+    let p = persp_from(&top, 640.0);
+    assert!(!p.ortho && p.poi == top.poi);
+    let dist = (0..3).map(|i| (p.poi[i] - p.eye[i]).powi(2)).sum::<f64>().sqrt();
+    assert!((p.zoom / dist - top.zoom).abs() < 1e-9);
+}
+
+#[test]
+fn bottom_view_pans_like_top() {
+    for v in [View3D::Top, View3D::Bottom] {
+        let c = default_view_cam(v, 640.0, 360.0);
+        let mut r = Rig::from_view(&c);
+        let before = r.eye;
+        r.pan(10.0, 0.0);
+        let s = c.state();
+        // A pan by +dx moves the view so content follows the pointer: the eye moves against the view's right axis.
+        assert!((r.eye - before).dot(s.right()) < 0.0, "{v:?}");
+    }
 }

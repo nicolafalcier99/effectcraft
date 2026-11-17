@@ -6,6 +6,7 @@
 //! x right, y down and z forward (depth). The perspective projection maps camera space to comp
 //! pixels as `x' = zoom·x/z + w/2`; orthographic views use `x' = zoom·x + w/2`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
@@ -426,7 +427,7 @@ pub fn active_camera(ctx: &EvalCtx) -> CameraState {
 // ---------------------------------------------------------------- 3D views
 
 /// The viewer's 3D views (View ▸ Switch 3D View).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum View3D {
     #[default]
     ActiveCamera,
@@ -442,10 +443,18 @@ pub enum View3D {
     /// The comp's default camera (50 mm, looking at the comp centre), ignoring camera layers;
     /// orbitable like the custom views.
     Default,
+    /// Perspective view from the front left, 45° to the side, at eye level.
+    FrontLeft,
+    /// Perspective view from the front right, 45° to the side, at eye level.
+    FrontRight,
+    /// The per-pane "Custom" view of layout position `pos`.
+    Scratch(u8),
+    /// One of the saved view presets.
+    Preset(u32),
 }
 
 impl View3D {
-    pub const ALL: [View3D; 11] = [
+    pub const ALL: [View3D; 13] = [
         View3D::ActiveCamera,
         View3D::Default,
         View3D::Front,
@@ -457,7 +466,11 @@ impl View3D {
         View3D::Custom1,
         View3D::Custom2,
         View3D::Custom3,
+        View3D::FrontLeft,
+        View3D::FrontRight,
     ];
+    /// The six flat (orthographic) views.
+    pub const FLAT: [View3D; 6] = [View3D::Front, View3D::Back, View3D::Left, View3D::Right, View3D::Top, View3D::Bottom];
     pub fn label(self) -> &'static str {
         match self {
             View3D::ActiveCamera => "Active Camera",
@@ -471,11 +484,15 @@ impl View3D {
             View3D::Custom2 => "Custom View 2",
             View3D::Custom3 => "Custom View 3",
             View3D::Default => "Default",
+            View3D::FrontLeft => "Front Left 45°",
+            View3D::FrontRight => "Front Right 45°",
+            View3D::Scratch(_) => "Custom",
+            View3D::Preset(_) => "Preset",
         }
     }
-    /// Stable id used by commands (`activeCamera`, `front`, `custom1`…).
-    pub fn id(self) -> &'static str {
-        match self {
+    /// Stable id used by commands (`activeCamera`, `front`, `custom1`, `scratch2`, `preset7`…).
+    pub fn id(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             View3D::ActiveCamera => "activeCamera",
             View3D::Front => "front",
             View3D::Left => "left",
@@ -487,14 +504,71 @@ impl View3D {
             View3D::Custom2 => "custom2",
             View3D::Custom3 => "custom3",
             View3D::Default => "default",
-        }
+            View3D::FrontLeft => "frontLeft",
+            View3D::FrontRight => "frontRight",
+            View3D::Scratch(n) => return Cow::Owned(format!("scratch{n}")),
+            View3D::Preset(n) => return Cow::Owned(format!("preset{n}")),
+        })
     }
     pub fn from_id(s: &str) -> Option<View3D> {
         let k: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-        View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || v.label().replace(' ', "").eq_ignore_ascii_case(&k))
+        if let Some(n) = k.strip_prefix("scratch").filter(|n| !n.is_empty()) {
+            return n.parse().ok().map(View3D::Scratch);
+        }
+        if let Some(n) = k.strip_prefix("preset").filter(|n| !n.is_empty()) {
+            return n.parse().ok().map(View3D::Preset);
+        }
+        let squash = |t: &str| t.chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+        View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || squash(v.label()).eq_ignore_ascii_case(&k))
     }
     pub fn is_ortho(self) -> bool {
         matches!(self, View3D::Front | View3D::Left | View3D::Top | View3D::Back | View3D::Right | View3D::Bottom)
+    }
+    /// A view whose camera is always its default (not editable): Default, Front Left/Right and the flat views.
+    pub fn is_fixed(self) -> bool {
+        matches!(self, View3D::Default | View3D::FrontLeft | View3D::FrontRight) || Self::FLAT.contains(&self)
+    }
+    /// The serialized name: the variant name, `Scratch2`, `Preset7`.
+    fn name(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            View3D::ActiveCamera => "ActiveCamera",
+            View3D::Front => "Front",
+            View3D::Left => "Left",
+            View3D::Top => "Top",
+            View3D::Back => "Back",
+            View3D::Right => "Right",
+            View3D::Bottom => "Bottom",
+            View3D::Custom1 => "Custom1",
+            View3D::Custom2 => "Custom2",
+            View3D::Custom3 => "Custom3",
+            View3D::Default => "Default",
+            View3D::FrontLeft => "FrontLeft",
+            View3D::FrontRight => "FrontRight",
+            View3D::Scratch(n) => return Cow::Owned(format!("Scratch{n}")),
+            View3D::Preset(n) => return Cow::Owned(format!("Preset{n}")),
+        })
+    }
+    fn from_name(s: &str) -> Option<View3D> {
+        if let Some(n) = s.strip_prefix("Scratch") {
+            return n.parse().ok().map(View3D::Scratch);
+        }
+        if let Some(n) = s.strip_prefix("Preset") {
+            return n.parse().ok().map(View3D::Preset);
+        }
+        View3D::ALL.into_iter().find(|v| v.name() == s)
+    }
+}
+
+impl Serialize for View3D {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for View3D {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        View3D::from_name(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown 3D view `{s}`")))
     }
 }
 
@@ -538,8 +612,29 @@ pub fn default_view_cam(v: View3D, w: f64, h: f64) -> ViewCam {
         View3D::Custom1 => custom(30.0, -20.0),
         View3D::Custom2 => custom(0.0, -35.0),
         View3D::Custom3 => custom(-30.0, -20.0),
-        View3D::Default => ViewCam { eye: arr(vec3(w / 2.0, h / 2.0, -zoom)), poi: arr(c), down: [0.0, 1.0, 0.0], zoom, ortho: false },
+        View3D::FrontLeft => custom(45.0, 0.0),
+        View3D::FrontRight => custom(-45.0, 0.0),
+        View3D::Default | View3D::Scratch(_) | View3D::Preset(_) => {
+            ViewCam { eye: arr(vec3(w / 2.0, h / 2.0, -zoom)), poi: arr(c), down: [0.0, 1.0, 0.0], zoom, ortho: false }
+        }
     }
+}
+
+/// An orthographic view camera turned perspective, keeping the size of the point-of-interest
+/// plane on screen; a perspective camera is returned unchanged.
+pub fn persp_from(c: &ViewCam, w: f64) -> ViewCam {
+    if !c.ortho {
+        return *c;
+    }
+    let zoom = effectcraft_geom::default_camera_zoom(w);
+    let (eye, poi) = (Vec3::from(c.eye), Vec3::from(c.poi));
+    let forward = (poi - eye).normalize();
+    ViewCam { eye: arr(poi - forward * (zoom / c.zoom.max(1e-9))), poi: c.poi, down: c.down, zoom, ortho: false }
+}
+
+/// A view camera that sees exactly what `cam` sees.
+pub fn view_cam_of(cam: &CameraState) -> ViewCam {
+    ViewCam { eye: arr(cam.eye), poi: arr(cam.eye + cam.forward() * cam.zoom), down: arr(cam.down()), zoom: cam.zoom, ortho: cam.ortho }
 }
 
 pub fn arr(v: Vec3) -> [f64; 3] {
@@ -547,8 +642,9 @@ pub fn arr(v: Vec3) -> [f64; 3] {
 }
 
 /// Per-comp 3D view state of the viewer (current view + edited view cameras).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Views3D {
+    /// The view of the active position.
     pub current: View3D,
     /// The view before the last switch (View ▸ Switch to Last 3D View).
     #[serde(default)]
@@ -556,31 +652,104 @@ pub struct Views3D {
     /// Edited view cameras (views not present use their defaults).
     #[serde(default)]
     pub cams: BTreeMap<View3D, ViewCam>,
-    /// The views of the extra panes of a 2- or 4-view layout (pane 1 to 3, i.e. index 0 to 2);
-    /// panes not present show their default ([`Views3D::DEFAULT_PANES`]).
+    /// The stored views of layout positions 0 to 3; positions not present show their default
+    /// ([`Views3D::DEFAULT_PANES`]). The active position's view lives in `current` instead.
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// The layout position that `current` belongs to.
+    #[serde(default = "Views3D::home_pos")]
+    pub active: u8,
+    /// Views whose camera is locked against edits (views not present are unlocked).
+    #[serde(default)]
+    pub locks: BTreeMap<View3D, bool>,
+    /// The cameras presets were saved with (to tell a changed preset from a fresh one).
+    #[serde(default)]
+    pub bases: BTreeMap<View3D, ViewCam>,
+}
+
+impl Default for Views3D {
+    fn default() -> Self {
+        Views3D {
+            current: View3D::default(),
+            last: View3D::default(),
+            cams: BTreeMap::new(),
+            panes: Vec::new(),
+            active: Self::HOME as u8,
+            locks: BTreeMap::new(),
+            bases: BTreeMap::new(),
+        }
+    }
 }
 
 impl Views3D {
-    /// Views the extra panes of a multi-view layout start with: Top, Front and Right.
-    pub const DEFAULT_PANES: [View3D; 3] = [View3D::Top, View3D::Front, View3D::Right];
-    /// The view of extra pane `i` (0 = the first beside the main view).
-    pub fn pane(&self, i: usize) -> View3D {
-        self.panes.get(i).or_else(|| Self::DEFAULT_PANES.get(i)).copied().unwrap_or_default()
+    /// Views the positions start with: Top, Front, Right and the Active Camera.
+    pub const DEFAULT_PANES: [View3D; 4] = [View3D::Top, View3D::Front, View3D::Right, View3D::ActiveCamera];
+    /// The position that is active by default.
+    pub const HOME: usize = 3;
+    fn home_pos() -> u8 {
+        Self::HOME as u8
     }
-    /// Choose the view of extra pane `i` (ignored past the third).
-    pub fn set_pane(&mut self, i: usize, v: View3D) {
-        if i >= Self::DEFAULT_PANES.len() {
+    /// The stored view of position `pos`.
+    pub fn pane(&self, pos: usize) -> View3D {
+        self.panes.get(pos).or_else(|| Self::DEFAULT_PANES.get(pos)).copied().unwrap_or_default()
+    }
+    /// Store the view of position `pos` (ignored past the fourth).
+    pub fn set_pane(&mut self, pos: usize, v: View3D) {
+        if pos >= Self::DEFAULT_PANES.len() {
             return;
         }
-        while self.panes.len() <= i {
+        while self.panes.len() <= pos {
             self.panes.push(Self::DEFAULT_PANES[self.panes.len()]);
         }
-        self.panes[i] = v;
+        self.panes[pos] = v;
+    }
+    /// The active layout position.
+    pub fn active(&self) -> usize {
+        usize::from(self.active).min(Self::HOME)
+    }
+    /// The view shown at position `pos` (`current` at the active position).
+    pub fn view_at(&self, pos: usize) -> View3D {
+        if pos == self.active() { self.current } else { self.pane(pos) }
+    }
+    /// Choose the view of position `pos`; at the active position this switches `current`.
+    pub fn set_view_at(&mut self, pos: usize, v: View3D) {
+        if pos == self.active() {
+            self.last = self.current;
+            self.current = v;
+        } else {
+            self.set_pane(pos, v);
+        }
+    }
+    /// Make position `pos` the active one: the current view stays at its position.
+    pub fn activate(&mut self, pos: usize) {
+        if pos > Self::HOME {
+            return;
+        }
+        let old = self.active();
+        self.set_pane(old, self.current);
+        self.current = self.pane(pos);
+        self.active = pos as u8;
+    }
+    /// The positions a layout (1, 2 or 4 views) shows.
+    pub fn shown(&self, layout: u8) -> Vec<usize> {
+        match layout {
+            1 => vec![self.active()],
+            2 => vec![0, Self::HOME],
+            _ => vec![0, 1, 2, 3],
+        }
+    }
+    pub fn is_locked(&self, v: View3D) -> bool {
+        self.locks.get(&v).copied().unwrap_or(false)
+    }
+    pub fn set_locked(&mut self, v: View3D, on: bool) {
+        self.locks.insert(v, on);
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
-        self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+        self.cams.get(&v).or_else(|| self.bases.get(&v)).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+    }
+    /// A preset whose camera was moved since it was saved.
+    pub fn is_changed(&self, v: View3D) -> bool {
+        matches!(v, View3D::Preset(_)) && matches!((self.cams.get(&v), self.bases.get(&v)), (Some(c), Some(b)) if c != b)
     }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {
@@ -597,15 +766,17 @@ pub struct Rig {
     pub poi: Vec3,
     pub zoom: f64,
     pub ortho: bool,
+    /// Screen-down hint (camera layers use `(0, 1, 0)`).
+    pub down: Vec3,
 }
 
 impl Rig {
     pub fn from_view(v: &ViewCam) -> Rig {
-        Rig { eye: Vec3::from(v.eye), poi: Vec3::from(v.poi), zoom: v.zoom, ortho: v.ortho }
+        Rig { eye: Vec3::from(v.eye), poi: Vec3::from(v.poi), zoom: v.zoom, ortho: v.ortho, down: Vec3::from(v.down) }
     }
-    /// The camera this rig looks through (screen-down hint world Y, as the tools use).
+    /// The camera this rig looks through (its own screen-down hint: world Y for camera layers).
     pub fn state(&self) -> CameraState {
-        CameraState { view: basis_view(self.eye, self.poi - self.eye, vec3(0.0, 1.0, 0.0)), eye: self.eye, zoom: self.zoom, ortho: self.ortho, dof: None }
+        CameraState { view: basis_view(self.eye, self.poi - self.eye, self.down), eye: self.eye, zoom: self.zoom, ortho: self.ortho, dof: None }
     }
     /// Returns the camera's forward, right and down unit vectors.
     fn frame(&self) -> (Vec3, Vec3, Vec3) {

@@ -312,7 +312,8 @@ fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
 }
 
 fn view_p(p: &Value, cmd: &str) -> Result<View3D> {
-    let v = str_p(p, "view").ok_or_else(|| bad(cmd, "missing `view` (activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3)"))?;
+    let v = str_p(p, "view")
+        .ok_or_else(|| bad(cmd, "missing `view` (activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|frontLeft|frontRight)"))?;
     View3D::from_id(v).ok_or_else(|| bad(cmd, format!("unknown view `{v}`")))
 }
 
@@ -365,6 +366,8 @@ view_cmd!(view_custom1, View3D::Custom1);
 view_cmd!(view_custom2, View3D::Custom2);
 view_cmd!(view_custom3, View3D::Custom3);
 view_cmd!(view_default, View3D::Default);
+view_cmd!(view_front_left, View3D::FrontLeft);
+view_cmd!(view_front_right, View3D::FrontRight);
 
 fn last_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -661,7 +664,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
             pos + fwd * zoom
         };
         let used = if fallback { Some(pw.apply(poi)).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) } else { pivot };
-        let mut rig = Rig { eye: pos, poi, zoom, ortho: false };
+        let mut rig = Rig { eye: pos, poi, zoom, ortho: false, down: vec3(0.0, 1.0, 0.0) };
         apply(&mut rig, true, local_pivot, mode);
         set_at(l, "transform/position", t, KV::Vec3(camera::arr(rig.eye)));
         if two {
@@ -906,7 +909,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch 3D View",
             [],
             None,
-            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|frontLeft|frontRight, comp?}",
             has_comp,
             set_3d_view
         ),
@@ -915,7 +918,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set View of Pane",
             [],
             None,
-            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|frontLeft|frontRight, comp?}",
             has_comp,
             set_pane_view
         ),
@@ -930,6 +933,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("view.3d.custom1", "Custom View 1", ["View", "Switch 3D View"], Some("F11"), "{comp?}", has_comp, view_custom1),
         cmd!("view.3d.custom2", "Custom View 2", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_custom2),
         cmd!("view.3d.custom3", "Custom View 3", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_custom3),
+        cmd!("view.3d.frontLeft", "Front Left 45°", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_front_left),
+        cmd!("view.3d.frontRight", "Front Right 45°", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_front_right),
         cmd!("view.3d.last", "Switch to Last 3D View", ["View"], None, "{comp?}", has_comp, last_view),
         cmd!("view.lookAtSelected", "Look at Selected Layers", ["View"], Some("Cmd+Alt+Shift+\\"), "{comp?, layers?}", super::has_layers, |s, p| look_at(
             s, p, false
