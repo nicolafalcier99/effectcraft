@@ -347,6 +347,23 @@ fn navigate_p(p: &Value) -> bool {
     p.get("navigate").and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// The camera the Active Camera view sees at time `t` (the default camera without a camera layer).
+pub(super) fn active_view_cam(s: &Session, cid: ItemId, t: Tick) -> Result<ViewCam> {
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let ctx = EvalCtx {
+        project: &s.project,
+        comp_id: cid,
+        comp,
+        time: t,
+        expr: s.expr.as_deref(),
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    Ok(camera::view_cam_of(&camera::active_camera(&ctx)))
+}
+
 /// The view a camera command edits at position `pos` showing `v`. `ActiveCamera` means the camera
 /// layer. Viewer navigation (`navigate`) never edits that layer: the pane becomes a Custom view
 /// that starts where the camera is. `orbit` on a fixed view does the same from that view.
@@ -356,19 +373,7 @@ fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool
         if !navigate {
             return Ok(v);
         }
-        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-        let ctx = EvalCtx {
-            project: &s.project,
-            comp_id: cid,
-            comp,
-            time: t,
-            expr: s.expr.as_deref(),
-            footage: None,
-            property_overrides: &[],
-            media_overrides: &[],
-            reads: None,
-        };
-        camera::view_cam_of(&camera::active_camera(&ctx))
+        active_view_cam(s, cid, t)?
     } else if orbit && v.is_fixed() {
         camera::persp_from(&views(s, cid).cam(v, w, h), w)
     } else {

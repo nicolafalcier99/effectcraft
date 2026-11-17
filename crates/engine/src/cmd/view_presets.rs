@@ -4,10 +4,11 @@
 
 use effectcraft_render::three_d::View3D;
 use effectcraft_render::three_d::camera::ViewCam;
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::three_d::{switch_view_at, view_target, views};
+use super::three_d::{active_view_cam, switch_view_at, view_target, views};
 use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, str_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -107,7 +108,12 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = b_p(p, "replace").unwrap_or(false);
     let (w, h) = comp_wh(s, cid)?;
     let (pos, shown) = view_target(s, cid, p, CMD)?;
-    let cam = views(s, cid).cam(shown, w, h);
+    let cam = if shown == View3D::ActiveCamera {
+        let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
+        active_view_cam(s, cid, t)?
+    } else {
+        views(s, cid).cam(shown, w, h)
+    };
     let existing = s.prefs.three_d.view_presets.iter().position(|v| v.name == name);
     let id = match existing {
         Some(_) if !replace => return Err(bad(CMD, format!("a preset named “{name}” exists"))),

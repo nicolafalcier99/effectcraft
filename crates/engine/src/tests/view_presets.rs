@@ -85,3 +85,22 @@ fn navigation_setting_defaults_to_effectcraft() {
     s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "aeBlender"})).unwrap();
     assert_eq!(s.prefs.three_d.navigation, "aeBlender");
 }
+
+#[test]
+fn saving_the_active_camera_view_stores_what_the_camera_sees() {
+    let mut s = session(640, 360);
+    s.execute("layer.newCamera", json!({"position": [100.0, 50.0, -600.0], "poi": [320.0, 180.0, 0.0]})).unwrap();
+    s.execute("view.activatePane", json!({"position": 3})).unwrap();
+    assert_eq!(vs(&s).view_at(3), View3D::ActiveCamera);
+    let id = s.execute("view.savePreset", json!({"name": "Cam"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.execute("view.applyPreset", json!({"id": id, "position": 0})).unwrap();
+    let c = vs(&s).cam(View3D::Preset(id), 640.0, 360.0);
+    assert!((c.eye[0] - 100.0).abs() < 1e-6 && (c.eye[1] - 50.0).abs() < 1e-6 && (c.eye[2] + 600.0).abs() < 1e-6, "eye {:?}", c.eye);
+    let want: [f64; 3] = [220.0, 130.0, 600.0];
+    let n = (want[0] * want[0] + want[1] * want[1] + want[2] * want[2]).sqrt();
+    let got = [c.poi[0] - c.eye[0], c.poi[1] - c.eye[1], c.poi[2] - c.eye[2]];
+    let gn = (got[0] * got[0] + got[1] * got[1] + got[2] * got[2]).sqrt();
+    for i in 0..3 {
+        assert!((got[i] / gn - want[i] / n).abs() < 1e-6, "forward {got:?}");
+    }
+}
