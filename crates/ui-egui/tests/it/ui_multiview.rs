@@ -244,3 +244,24 @@ fn in_a_2d_comp_the_side_panes_stay_passive() {
     assert_eq!(h.state().session.state.selected_layers, selected, "the press did nothing (a click there would deselect)");
     assert!(h.state().auto.find(&format!("viewer.pane.0.anchor.{solid}")).is_none(), "no layer controls in a passive pane");
 }
+
+/// With View ▸ Show Rulers on, a side pane is framed on the same area the rulers leave the active
+/// pane, so the axis arrow aimed at in a side pane is the arrow the same press grabs (DESIGN §7).
+#[test]
+fn with_rulers_on_the_arrow_aimed_at_in_a_side_pane_is_grabbed() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "view.rulers", json!({"value": true})).unwrap();
+    // A floor layer, so the Top pane sees its face.
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 90.0})).unwrap();
+    settle(&mut h);
+    assert!(h.state().ui.viewer.rulers);
+    let x = centre(&h, &format!("viewer.pane.0.gizmo.{solid}.x"));
+    let p0 = pos3(&mut h, solid, "position");
+    // Along the arrow and a little across it: the arrow keeps the move on X, a free drag would not.
+    drag_with(&mut h, x, x + egui::vec2(40.0, 12.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 0, "the Top pane became active");
+    let p1 = pos3(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 5.0, "moved along X: {p0:?} -> {p1:?}");
+    assert!((p1[1] - p0[1]).abs() < 1e-9 && (p1[2] - p0[2]).abs() < 1e-9, "only X changed: {p0:?} -> {p1:?}");
+}

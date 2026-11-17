@@ -142,8 +142,8 @@ pub(super) fn sync_framing(app: &mut EffectcraftApp, cid: ItemId) {
 
 /// The picture's mapping in `area` for a comp of `comp` (width, height) pixels: fitted with 20
 /// points around it (Fit up to 100% stops at 100%), at `frame`'s magnification and pan, and
-/// returns the fit magnification too. The active pane and the inactive ones are framed alike, so
-/// a pane's picture stays put when it becomes active.
+/// returns the fit magnification too. The active pane and the inactive ones are framed alike, on
+/// the area the rulers leave them, so a pane's picture stays put when it becomes active.
 pub(super) fn fit_map(area: Rect, comp: [f32; 2], frame: PaneFrame, fit_up_to_100: bool, ppp: f32) -> (ViewerMap, f32) {
     let [cw, ch] = comp;
     let fit = ((area.width() - 40.0) / cw).min((area.height() - 40.0) / ch).max(0.01);

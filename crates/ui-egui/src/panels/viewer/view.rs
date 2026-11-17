@@ -1,5 +1,5 @@
 use super::tools::draw_rigs;
-use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, widgets};
+use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, vt, widgets};
 
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
 /// the active pane's rectangle, where the viewer's pipeline runs. In a comp with 3D layers an
@@ -62,9 +62,11 @@ pub(super) fn aux_views(
     for (pos, r) in panes.into_iter().filter(|(pos, _)| *pos != active) {
         let v = views.view_at(pos);
         p.rect_filled(r, 0.0, bg);
-        // Framed as the pane will be when it is active, so its picture stays put then.
+        // Framed as the pane will be when it is active, on the area the rulers leave it, so its
+        // picture and layer controls stay put then. The rulers' strip stays empty here.
+        let inner = vt::inset(app, r);
         let frame = app.ui.viewer.pane_frames.get(pos).copied().unwrap_or_default();
-        let (map, _) = multiview::fit_map(r, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
+        let (map, _) = multiview::fit_map(inner, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
         let cr = Rect::from_min_size(map.origin, vec2(cw * map.zoom, ch * map.zoom));
         let scale = (map.zoom * ppp).min(1.0) as f64;
         // The Active Camera pane renders through the comp's own camera; the others through their
@@ -94,7 +96,7 @@ pub(super) fn aux_views(
                 tex
             }
         };
-        let pp = p.with_clip_rect(r);
+        let pp = p.with_clip_rect(inner);
         let b = comp.background;
         pp.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
         pp.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
