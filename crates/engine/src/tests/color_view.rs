@@ -29,13 +29,14 @@ fn default_3d_view_ignores_camera_layers() {
     let cam = s.view_camera(cid).unwrap();
     let zoom = effectcraft_geom::default_camera_zoom(64.0);
     assert!((cam.eye.z + zoom).abs() < 1e-9 && (cam.eye.x - 32.0).abs() < 1e-9 && !cam.ortho, "{:?}", cam.eye);
-    // Orbitable like a custom view; Reset 3D View restores it; Last view goes back.
+    // Orbiting turns the pane into a Custom view; Reset 3D View restores where it started; Last view goes back to Default.
     s.execute("camera.orbit", json!({"yaw": 30})).unwrap();
+    assert_eq!(s.state.views3d[&cid].current, View3D::Scratch(3));
     assert!((s.view_camera(cid).unwrap().eye.x - 32.0).abs() > 1.0);
     s.execute("view.reset3DView", json!({})).unwrap();
     assert!((s.view_camera(cid).unwrap().eye.x - 32.0).abs() < 1e-9);
     s.execute("view.3d.last", json!({})).unwrap();
-    assert_eq!(s.state.views3d[&cid].current, View3D::ActiveCamera);
+    assert_eq!(s.state.views3d[&cid].current, View3D::Default);
     assert_eq!(s.execute("view.set3DView", json!({"view": "Default"})).unwrap()["view"], "default");
 }
 

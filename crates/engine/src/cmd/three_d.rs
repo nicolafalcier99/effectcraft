@@ -317,13 +317,71 @@ fn view_p(p: &Value, cmd: &str) -> Result<View3D> {
     View3D::from_id(v).ok_or_else(|| bad(cmd, format!("unknown view `{v}`")))
 }
 
-fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
+/// Choose the view of layout position `pos`; nothing changes when it already shows `v`.
+fn switch_view_at(s: &mut Session, cid: ItemId, pos: usize, v: View3D) {
     let vs = views(s, cid);
-    if vs.current != v {
-        vs.last = vs.current;
-        vs.current = v;
+    if vs.view_at(pos) != v {
+        vs.set_view_at(pos, v);
     }
+}
+
+fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
+    let pos = views(s, cid).active();
+    switch_view_at(s, cid, pos, v);
     json!({"view": v.id()})
+}
+
+/// The layout position a camera command acts on: `position` (0 to 3), else the active one.
+fn view_target(s: &mut Session, cid: ItemId, p: &Value, cmd: &str) -> Result<(usize, View3D)> {
+    let vs = views(s, cid);
+    match p.get("position").filter(|v| !v.is_null()) {
+        None => Ok((vs.active(), vs.current)),
+        Some(v) => {
+            let pos = v.as_u64().filter(|n| *n <= 3).ok_or_else(|| bad(cmd, "position: 0 to 3"))? as usize;
+            Ok((pos, vs.view_at(pos)))
+        }
+    }
+}
+
+fn navigate_p(p: &Value) -> bool {
+    p.get("navigate").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The view a camera command edits at position `pos` showing `v`. `ActiveCamera` means the camera
+/// layer. Viewer navigation (`navigate`) never edits that layer: the pane becomes a Custom view
+/// that starts where the camera is. `orbit` on a fixed view does the same from that view.
+#[allow(clippy::too_many_arguments)]
+fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool, orbit: bool, w: f64, t: Tick) -> Result<View3D> {
+    let start = if v == View3D::ActiveCamera {
+        if !navigate {
+            return Ok(v);
+        }
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        let ctx = EvalCtx {
+            project: &s.project,
+            comp_id: cid,
+            comp,
+            time: t,
+            expr: s.expr.as_deref(),
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        camera::view_cam_of(&camera::active_camera(&ctx))
+    } else if orbit && v.is_fixed() {
+        camera::persp_from(&views(s, cid).cam(v, w, w), w)
+    } else {
+        return Ok(v);
+    };
+    let sc = View3D::Scratch(pos as u8);
+    let vs = views(s, cid);
+    vs.bases.insert(sc, start);
+    vs.cams.insert(sc, start);
+    if vs.view_at(pos) != sc {
+        vs.set_view_at(pos, sc);
+    }
+    Ok(sc)
 }
 
 fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
@@ -332,19 +390,49 @@ fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(switch_view(s, cid, v))
 }
 
-/// The view of one pane of the View Layout: pane 0 is the main view (the same as Switch 3D View),
-/// panes 1 to 3 are the extra views of a 2- or 4-view layout. UI state, not part of the project.
+/// The view of one layout position. `pane` 0 is the active position (the same as Switch 3D View),
+/// panes 1 to 3 are positions 0 to 2; `position` (0 to 3) names a position directly.
+/// UI state, not part of the project.
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.setPaneView";
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.setPaneView")?;
-    let pane = p.get("pane").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
-    if pane == 0 {
-        switch_view(s, cid, v);
-    } else {
-        views(s, cid).set_pane(pane - 1, v);
-    }
+    let v = view_p(p, CMD)?;
+    let active = views(s, cid).active();
+    let (pane, pos) = match (p.get("position").filter(|v| !v.is_null()), p.get("pane").filter(|v| !v.is_null())) {
+        (Some(x), _) => {
+            let pos = x.as_u64().filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))? as usize;
+            (pos + 1, pos)
+        }
+        (None, Some(x)) => {
+            let pane = x.as_u64().filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "pane: 0 (active) to 3"))? as usize;
+            (pane, if pane == 0 { active } else { pane - 1 })
+        }
+        (None, None) => return Err(bad(CMD, "pane: 0 (active) to 3, or position: 0 to 3")),
+    };
+    switch_view_at(s, cid, pos, v);
     let vs = views(s, cid);
-    Ok(json!({"pane": pane, "view": v.id(), "views": [vs.current.id(), vs.pane(0).id(), vs.pane(1).id(), vs.pane(2).id()]}))
+    Ok(json!({
+        "pane": pane,
+        "position": pos,
+        "view": v.id(),
+        "views": [vs.current.id(), vs.pane(0).id(), vs.pane(1).id(), vs.pane(2).id()],
+        "positions": (0..4).map(|i| vs.view_at(i).id()).collect::<Vec<_>>(),
+        "active": vs.active(),
+    }))
+}
+
+/// Make a layout position the active one (the viewer's pane that menus and shortcuts act on).
+fn activate_pane(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.activatePane";
+    let cid = comp_id(s, p)?;
+    let pos = p.get("position").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))? as usize;
+    let n = s.state.view_layout.max(1);
+    let vs = views(s, cid);
+    if !vs.shown(n).contains(&pos) {
+        return Err(bad(CMD, format!("position {pos} is not shown in the {n}-view layout")));
+    }
+    vs.activate(pos);
+    Ok(json!({"position": pos, "view": vs.current.id()}))
 }
 
 macro_rules! view_cmd {
@@ -453,6 +541,10 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "view": vs.current.id(),
         "label": vs.current.label(),
+        "active": vs.active(),
+        "positions": (0..4).map(|i| vs.view_at(i).id()).collect::<Vec<_>>(),
+        "locked": vs.is_locked(vs.current),
+        "changed": vs.is_changed(vs.current),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
         "camera": {"eye": [cam.eye.x, cam.eye.y, cam.eye.z], "forward": [f.x, f.y, f.z], "zoom": cam.zoom, "ortho": cam.ortho},
         "activeCameraLayer": active,
@@ -580,9 +672,10 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let (w, h) = (comp.width as f64, comp.height as f64);
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
+    let (pos, shown) = view_target(s, cid, p, cmd)?;
     let mode = ToolMode::parse(p, op, cmd)?;
     let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
+    let cur = edit_view(s, cid, pos, shown, navigate_p(p), matches!(op, ToolOp::Orbit(..)), w, t)?;
     // One step of the tool; a step that would leave a non-finite camera is dropped.
     let apply = |r: &mut Rig, layer: bool, pivot: Option<Vec3>, mode: ToolMode| {
         let before = *r;
@@ -609,7 +702,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
         apply(&mut r, false, pivot, mode);
         let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), zoom: r.zoom, ..vc };
         views(s, cid).cams.insert(cur, nc);
-        return Ok(json!({"view": cur.id(), "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
+        return Ok(json!({"view": cur.id(), "position": pos, "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
     }
     let cam = match p.get("layer") {
         Some(v) => super::resolve_layer(&comp, v).filter(|id| comp.layer(*id).is_some_and(|l| l.is_camera())),
@@ -786,13 +879,14 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
     let r = ((hi - lo).length() * 0.5).max(1.0);
     let (w, h) = (comp.width as f64, comp.height as f64);
     let fit = w.min(h);
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
     if !comp.has_3d() {
         // 2D: frame the layers in the viewer (zoom and pan to their comp-space bounds).
         let rect = [lo.x, lo.y, hi.x, hi.y];
         super::frontend(s, "view.lookAt", &json!({"rect": rect}))?;
         return Ok(json!({"rect": rect}));
     }
+    let (pos, shown) = view_target(s, cid, p, cmd)?;
+    let cur = edit_view(s, cid, pos, shown, navigate_p(p), false, w, t)?;
     if cur != View3D::ActiveCamera {
         let vs = views(s, cid);
         let mut vc = vs.cam(cur, w, h);
@@ -805,7 +899,7 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
         }
         vc.poi = camera::arr(c);
         vs.cams.insert(cur, vc);
-        return Ok(json!({"view": cur.id(), "eye": vc.eye, "poi": vc.poi, "zoom": vc.zoom}));
+        return Ok(json!({"view": cur.id(), "position": pos, "eye": vc.eye, "poi": vc.poi, "zoom": vc.zoom}));
     }
     let cam = comp.active_camera(t).map(|l| l.id).ok_or_else(|| bad(cmd, "the comp has no camera layer: switch to a 3D view (View ▸ Switch 3D View)"))?;
     s.edit(if all { "Look at All Layers" } else { "Look at Selected Layers" }, None, |proj, _| {
@@ -918,9 +1012,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set View of Pane",
             [],
             None,
-            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|frontLeft|frontRight, comp?}",
+            "{pane?: 0 (active position) | 1 | 2 | 3 (= position pane-1), position?: 0..3 (names a position directly), view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|frontLeft|frontRight, comp?} → {pane, position, view, views, positions, active}",
             has_comp,
             set_pane_view
+        ),
+        cmd!(
+            "view.activatePane",
+            "Activate Pane",
+            [],
+            None,
+            "{position: 0..3 (a position the current layout shows), comp?} → {position, view}",
+            has_comp,
+            activate_pane
         ),
         cmd!("view.3d.activeCamera", "Active Camera", ["View", "Switch 3D View"], Some("F12"), "{comp?}", has_comp, view_active),
         cmd!("view.3d.default", "Default", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_default),
@@ -936,10 +1039,24 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("view.3d.frontLeft", "Front Left 45°", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_front_left),
         cmd!("view.3d.frontRight", "Front Right 45°", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_front_right),
         cmd!("view.3d.last", "Switch to Last 3D View", ["View"], None, "{comp?}", has_comp, last_view),
-        cmd!("view.lookAtSelected", "Look at Selected Layers", ["View"], Some("Cmd+Alt+Shift+\\"), "{comp?, layers?}", super::has_layers, |s, p| look_at(
-            s, p, false
-        )),
-        cmd!("view.lookAtAll", "Look at All Layers", ["View"], None, "{comp?}", has_comp, |s, p| look_at(s, p, true)),
+        cmd!(
+            "view.lookAtSelected",
+            "Look at Selected Layers",
+            ["View"],
+            Some("Cmd+Alt+Shift+\\"),
+            "{comp?, layers?, position?: 0..3 (default the active position), navigate?: bool (viewer navigation: never edits the camera layer)}",
+            super::has_layers,
+            |s, p| look_at(s, p, false)
+        ),
+        cmd!(
+            "view.lookAtAll",
+            "Look at All Layers",
+            ["View"],
+            None,
+            "{comp?, position?: 0..3 (default the active position), navigate?: bool (viewer navigation: never edits the camera layer)}",
+            has_comp,
+            |s, p| look_at(s, p, true)
+        ),
         cmd!("camera.fromView", "Create Camera from 3D View", ["Layer", "Camera"], None, "{comp?}", has_comp, camera_from_view),
         cmd!("view.reset3DView", "Reset 3D View", ["View"], None, "{comp?}", has_comp, reset_view),
         cmd!("view.set3DViewCamera", "Set 3D View Camera", [], None, "{view, eye? [x,y,z], poi? [x,y,z], zoom?}", has_comp, set_view_camera),
@@ -948,7 +1065,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Orbit Camera",
             [],
             None,
-            "{yaw|dx deg, pitch|dy deg, mode?: aroundCursor|aroundScene|aroundCameraPoi (default; alias aroundCameraTarget), cursor? [x,y] comp px, point? [x,y,z] pivot, layer?, merge?} — current 3D view (camera layer in Active Camera); returns `pivot`, the world point used (null when the tool works about the point of interest)",
+            "{yaw|dx deg, pitch|dy deg, mode?: aroundCursor|aroundScene|aroundCameraPoi (default; alias aroundCameraTarget), cursor? [x,y] comp px, point? [x,y,z] pivot, layer?, merge?, position?: 0..3 (default the active position), navigate?: bool} — the view of that position (camera layer in Active Camera); orbiting a fixed view turns its pane into a Custom view; navigate: true never edits the camera layer, the pane becomes a Custom view instead; returns `pivot`, the world point used (null when the tool works about the point of interest)",
             has_comp,
             orbit
         ),
@@ -957,7 +1074,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pan Camera",
             [],
             None,
-            "{dx, dy (comp px), mode?: underCursor|cameraPoi (default; alias toCameraTarget), cursor? [x,y], point? [x,y,z], layer?, merge?} — returns `pivot` (null: the point of interest)",
+            "{dx, dy (comp px), mode?: underCursor|cameraPoi (default; alias toCameraTarget), cursor? [x,y], point? [x,y,z], layer?, merge?, position?: 0..3, navigate?: bool (never edits the camera layer)} — returns `pivot` (null: the point of interest)",
             has_comp,
             pan
         ),
@@ -966,10 +1083,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dolly Camera",
             [],
             None,
-            "{amount (px, + = forward), mode?: towardsCursor|toCursor|toCameraPoi (alias toCameraTarget; default: along the view axis), cursor? [x,y], point? [x,y,z], layer?, merge?} — returns `pivot` (null: the point of interest or, without mode, the view axis)",
+            "{amount (px, + = forward), mode?: towardsCursor|toCursor|toCameraPoi (alias toCameraTarget; default: along the view axis), cursor? [x,y], point? [x,y,z], layer?, merge?, position?: 0..3, navigate?: bool (never edits the camera layer)} — returns `pivot` (null: the point of interest or, without mode, the view axis)",
             has_comp,
             dolly
         ),
-        query!("view.get3D", "3D View State", "{comp?} → current 3D view, view camera, active camera layer, lights", get_3d),
+        query!(
+            "view.get3D",
+            "3D View State",
+            "{comp?} → current 3D view, active position, view of each position, locked, changed, view camera, active camera layer, lights",
+            get_3d
+        ),
     ]
 }

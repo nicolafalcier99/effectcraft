@@ -619,3 +619,78 @@ fn layout_panes_choose_their_view() {
     let old: Views3D = serde_json::from_value(json!({"current": "Front"})).unwrap();
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
 }
+
+fn vs3d(s: &Session) -> effectcraft_render::three_d::Views3D {
+    s.state.views3d.get(&s.active_comp_id().unwrap()).cloned().unwrap_or_default()
+}
+
+#[test]
+fn activate_pane_moves_current_and_menus_follow() {
+    let mut s = session();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.activatePane", json!({"position": 0})).unwrap();
+    assert_eq!(vs3d(&s).current, View3D::Top);
+    s.execute("view.3d.left", json!({})).unwrap();
+    let vs = vs3d(&s);
+    assert_eq!((vs.view_at(0), vs.view_at(3)), (View3D::Left, View3D::ActiveCamera));
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    assert_eq!(vs3d(&s).active(), 0, "position 0 is shown in the 2-view layout");
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.activatePane", json!({"position": 1})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    assert_eq!(vs3d(&s).active(), 3, "top-right is not shown in 2 views: the right pane takes over");
+    assert!(s.execute("view.activatePane", json!({"position": 2})).is_err());
+    s.execute("view.layout", json!({"views": 1})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let vs = vs3d(&s);
+    assert_eq!((vs.active(), vs.view_at(0)), (3, View3D::Left), "4 -> 1 -> 4 keeps every position's view");
+}
+
+#[test]
+fn orbiting_a_fixed_view_turns_its_pane_into_custom() {
+    let mut s = session();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let front_before = vs3d(&s).cam(View3D::Front, 640.0, 360.0);
+    s.execute("camera.orbit", json!({"yaw": 20.0, "pitch": 0.0, "position": 1})).unwrap();
+    let vs = vs3d(&s);
+    assert_eq!(vs.view_at(1), View3D::Scratch(1));
+    assert_eq!(vs.cam(View3D::Front, 640.0, 360.0), front_before, "the preset is unchanged");
+    assert!(!vs.cam(View3D::Scratch(1), 640.0, 360.0).ortho);
+    s.execute("camera.pan", json!({"dx": 15.0, "dy": 0.0, "position": 0})).unwrap();
+    assert_eq!(vs3d(&s).view_at(0), View3D::Top, "pan is framing: Top stays Top");
+    s.execute("view.activatePane", json!({"position": 1})).unwrap();
+    s.execute("view.reset3DView", json!({})).unwrap();
+    let vs = vs3d(&s);
+    assert_eq!(vs.cam(View3D::Scratch(1), 640.0, 360.0), vs.bases[&View3D::Scratch(1)], "reset returns to where it left Front");
+}
+
+#[test]
+fn navigating_the_active_camera_makes_a_custom_view_and_leaves_the_camera() {
+    let mut s = session();
+    let cam = s.execute("layer.newCamera", json!({"position": [320, 180, -300], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let before = prop(&s, cam, "transform/position");
+    let undo_depth = s.history.undo.len();
+    s.execute("camera.orbit", json!({"yaw": 25.0, "navigate": true})).unwrap();
+    assert_eq!(prop(&s, cam, "transform/position"), before, "the camera layer did not move");
+    assert_eq!(s.history.undo.len(), undo_depth, "no undo step");
+    let vs = vs3d(&s);
+    assert_eq!(vs.current, View3D::Scratch(3));
+    let start = vs.bases[&View3D::Scratch(3)].state();
+    assert!((start.eye - effectcraft_geom::vec3(320.0, 180.0, -300.0)).length() < 1e-6, "Custom started from the camera's eye");
+    // Without `navigate` (scripts, the toolbar camera tools) the camera layer moves as today.
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 25.0})).unwrap();
+    assert_ne!(prop(&s, cam, "transform/position"), before);
+}
+
+#[test]
+fn camera_commands_target_a_position_without_activating_it() {
+    let mut s = session();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.setPaneView", json!({"position": 2, "view": "custom1"})).unwrap();
+    let before = vs3d(&s).cam(View3D::Custom1, 640.0, 360.0);
+    s.execute("camera.dolly", json!({"amount": 50.0, "position": 2})).unwrap();
+    let vs = vs3d(&s);
+    assert_ne!(vs.cam(View3D::Custom1, 640.0, 360.0), before);
+    assert_eq!(vs.active(), 3);
+}
