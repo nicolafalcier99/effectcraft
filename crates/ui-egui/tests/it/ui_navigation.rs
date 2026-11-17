@@ -531,3 +531,35 @@ fn a_stale_z_tap_never_picks_the_zoom_tool_later() {
     cmd_z(&mut h);
     assert_eq!(h.state().ui.tool, Tool::Selection, "menu open");
 }
+
+fn front_cam(h: &Harness<'_, EffectcraftApp>) -> effectcraft_render::three_d::ViewCam {
+    views(h).cam(View3D::Front, 640.0, 360.0)
+}
+
+/// F over another panel is that panel's (After Effects: Reveal Mask Feather), not the viewer's.
+#[test]
+fn f_over_another_panel_does_not_frame() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let f0 = front_cam(&h);
+    let other = h.state().auto.query("timeline.").into_iter().next().map(|e| egui::pos2(e.rect[0] + 2.0, e.rect[1] + 2.0));
+    let at = other.unwrap_or(egui::pos2(2.0, 990.0));
+    h.event(egui::Event::PointerMoved(at));
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert_eq!(front_cam(&h), f0);
+}
+
+/// Once the viewer is no longer drawn its old rectangles frame nothing.
+#[test]
+fn f_over_the_old_viewer_rectangle_does_not_frame_once_it_is_closed() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let at = centre(&h, "viewer.pane.1");
+    let f0 = front_cam(&h);
+    let ctx = egui::Context::default();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel.close", json!({"panel": "Composition"})).unwrap();
+    h.run_steps(6);
+    h.event(egui::Event::PointerMoved(at));
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert_eq!(front_cam(&h), f0);
+}

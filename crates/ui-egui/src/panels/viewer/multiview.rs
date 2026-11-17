@@ -56,6 +56,8 @@ pub(crate) fn layout_rects(full: Rect, layout: u8, shown: &[usize]) -> Vec<(usiz
 #[derive(Clone, Debug)]
 struct Panes {
     comp: u64,
+    /// The pass that drew them (`cumulative_pass_nr`).
+    pass: u64,
     active: usize,
     /// Every shown pane: its layout position, its rectangle and, for an inactive pane, the
     /// mapping of its picture (the active pane's is the viewer's own [`ViewerMap`]).
@@ -68,13 +70,17 @@ fn panes_id() -> egui::Id {
     egui::Id::unique("viewer-panes")
 }
 
+/// The panes the viewer drew in this pass or the one before: once it is no longer drawn (closed,
+/// another tab in its dock slot) its old rectangles are nobody's.
 fn published(ctx: &egui::Context) -> Option<Panes> {
-    ctx.data(|d| d.get_temp(panes_id()))
+    let now = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<Panes>(panes_id())).filter(|p| now.saturating_sub(p.pass) <= 1)
 }
 
 /// Record this pass's panes of comp `comp` (see [`Panes`]).
 pub(super) fn publish(ctx: &egui::Context, comp: ItemId, active: usize, panes: Vec<(usize, Rect, Option<ViewerMap>)>, corners: Vec<Rect>) {
-    ctx.data_mut(|d| d.insert_temp(panes_id(), Panes { comp: comp.0, active, panes, corners }));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(panes_id(), Panes { comp: comp.0, pass, active, panes, corners }));
 }
 
 fn shown_id(pos: usize) -> egui::Id {
