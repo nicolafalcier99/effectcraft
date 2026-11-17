@@ -782,6 +782,13 @@ fn tilt(v: Vec3, az: f64, deg: f64) -> Vec3 {
     e1 * (a * c - b * s) + e2 * (a * s + b * c) + e3 * v.dot(e3)
 }
 
+/// Whether a view looking along `fwd` (unit) with screen-down `down` (unit) is rolled: its down is
+/// not the world's down (+Y) as seen on its screen. A view looking straight down or up is not.
+fn rolled(fwd: Vec3, down: Vec3) -> bool {
+    let level = vec3(0.0, 1.0, 0.0) - fwd * fwd.y;
+    level.length() > 1e-9 && down.dot(level.normalize()) < 1.0 - 1e-9
+}
+
 /// The azimuth an eye straight above (`off_y` < 0) or below the point of interest leaves along,
 /// so the picture tilts the way its screen's down (`down`, horizontal there) points: above, the
 /// eye moves toward the screen's bottom edge; below, away from it (0 for Top and Bottom).
@@ -820,17 +827,17 @@ impl Rig {
         [self.eye, self.poi].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) && self.zoom.is_finite()
     }
     /// Orbit the eye around the point of interest: `yaw` about world Y, `pitch` about the
-    /// camera's right axis (degrees). Pitch is limited short of straight up/down. The screen's
-    /// down direction turns with the eye, so the picture keeps its roll: a view looking straight
-    /// down or up (Top, Bottom) turns about its middle with a sideways orbit and comes to eye
-    /// level the right way up.
+    /// camera's right axis (degrees). Pitch is limited short of straight up/down. The picture
+    /// keeps its roll: a level view stays level (screen-down hint `(0, 1, 0)`), a view looking
+    /// straight down or up (Top, Bottom) turns about its middle with a sideways orbit and comes
+    /// to eye level the right way up, and a rolled view's down turns with the eye.
     pub fn orbit(&mut self, yaw: f64, pitch: f64) {
         if self.ortho {
             return;
         }
         let off = self.eye - self.poi;
         let dist = off.length().max(1e-6);
-        let (_, _, down) = self.frame();
+        let (fwd, _, down) = self.frame();
         let cur_pitch = (off.y / dist).clamp(-1.0, 1.0).asin().to_degrees();
         let new_pitch = (cur_pitch + pitch).clamp(-89.0, 89.0);
         let horiz = vec3(off.x, 0.0, off.z);
@@ -840,8 +847,10 @@ impl Rig {
         let (sp, cp) = new_pitch.to_radians().sin_cos();
         let (sa, ca) = az.to_radians().sin_cos();
         self.eye = self.poi + vec3(sa * cp, sp, -ca * cp) * dist;
-        // The same turn as the eye's: about world Y, then in the eye's vertical plane.
-        self.down = tilt(turn_about_y(down, yaw), az, new_pitch - cur_pitch);
+        // Off the pole now, a view with no roll is the world's down on screen (the same picture as
+        // turning its down with the eye); a rolled one gets the eye's turn: about world Y, then in
+        // the eye's vertical plane.
+        self.down = if rolled(fwd, down) { tilt(turn_about_y(down, yaw), az, new_pitch - cur_pitch) } else { vec3(0.0, 1.0, 0.0) };
     }
     /// Pan in the image plane by (`dx`, `dy`) comp pixels (as seen at the point of interest).
     pub fn pan(&mut self, dx: f64, dy: f64) {

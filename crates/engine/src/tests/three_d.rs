@@ -751,3 +751,16 @@ fn a_sideways_orbit_of_top_or_bottom_turns_the_picture_and_never_turns_it_upside
         assert_eq!(vs3d(&s).bases[&View3D::Scratch(0)], start, "{flat:?}: the starting camera is the flat view's");
     }
 }
+
+/// A view orbited by a script and then given a camera from elsewhere (`view.set3DViewCamera`) is
+/// level: orbiting a level view leaves its screen-down the world's.
+#[test]
+fn a_camera_set_on_an_orbited_view_is_level() {
+    let mut s = session();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0, "pitch": -20.0})).unwrap();
+    s.execute("view.set3DViewCamera", json!({"view": "custom1", "eye": [1500.0, 180.0, 0.0], "poi": [320.0, 180.0, 0.0]})).unwrap();
+    let c = vs3d(&s).cam(View3D::Custom1, 640.0, 360.0).state();
+    let d = c.down();
+    assert!((d.y - 1.0).abs() < 1e-9, "a level look from the side has the world's down on screen: {d:?}");
+}

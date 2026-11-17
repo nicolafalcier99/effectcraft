@@ -1055,3 +1055,45 @@ fn bottom_view_pans_like_top() {
         assert!((r.eye - before).dot(s.right()) < 0.0, "{v:?}");
     }
 }
+
+/// The roll of a view: the angle (degrees) between its screen's down and the world's down (+Y)
+/// as seen on its screen.
+fn roll_of(c: &super::camera::ViewCam) -> f64 {
+    let s = c.state();
+    let (f, d) = (s.forward(), s.down());
+    let level = (vec3(0.0, 1.0, 0.0) - f * f.y).normalize();
+    d.cross(level).length().atan2(d.dot(level)).to_degrees()
+}
+
+fn rig_cam(r: &Rig) -> super::camera::ViewCam {
+    super::camera::ViewCam { eye: super::camera::arr(r.eye), poi: super::camera::arr(r.poi), down: super::camera::arr(r.down), zoom: r.zoom, ortho: r.ortho }
+}
+
+/// An orbit keeps a level view on the world's down: its screen-down hint stays `(0, 1, 0)`, so a
+/// camera set on the view later (scripts) is level too.
+#[test]
+fn an_orbit_keeps_a_level_view_on_the_world_s_down() {
+    let mut r = Rig::from_view(&default_view_cam(View3D::Custom1, 1920.0, 1080.0));
+    for (yaw, pitch) in [(37.0, -15.0), (120.0, 40.0), (-200.0, -70.0)] {
+        r.orbit(yaw, pitch);
+        assert_eq!(r.down, vec3(0.0, 1.0, 0.0), "after {yaw} {pitch}");
+        assert!(roll_of(&rig_cam(&r)) < 1e-6);
+    }
+}
+
+/// A rolled view (a Custom view made from a rolled camera) keeps its roll through orbits.
+#[test]
+fn an_orbit_keeps_a_rolled_view_s_roll() {
+    let mut c = default_view_cam(View3D::Custom1, 1920.0, 1080.0);
+    let s = c.state();
+    let (f, d) = (s.forward(), s.down());
+    let (sn, cs) = 30f64.to_radians().sin_cos();
+    c.down = super::camera::arr(d * cs + f.cross(d) * sn);
+    assert!((roll_of(&c) - 30.0).abs() < 1e-6);
+    let mut r = Rig::from_view(&c);
+    for (yaw, pitch) in [(90.0, 0.0), (0.0, 25.0), (180.0, 0.0), (-45.0, -40.0)] {
+        r.orbit(yaw, pitch);
+        let roll = roll_of(&rig_cam(&r));
+        assert!((roll - 30.0).abs() < 1e-6, "after {yaw} {pitch}: roll {roll}");
+    }
+}
