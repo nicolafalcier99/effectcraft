@@ -294,6 +294,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         phase_dblclick(app, &ectx, &resp, &mut v);
     }
     phase_tail(app, ui, &ectx, &mut v);
+    multiview::active_corners(app, ui, cid);
     multiview::active_border(app, &ctx, &v.p);
 }
 
@@ -2176,6 +2177,7 @@ use geometry::{
 use geometry::{box_corners, project_clipped};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
+pub(crate) use multiview::{toggle_menu as toggle_view_menu, view_menu};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
 #[cfg(test)]

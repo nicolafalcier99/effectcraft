@@ -179,10 +179,9 @@ fn the_locked_viewer_never_activates_a_pane() {
 #[test]
 fn the_view_selector_of_a_side_pane_does_not_activate_it() {
     let (mut h, _) = harness(4, "effectcraft");
-    let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
-    // Position 0's selector (the pane ids number them from 1).
-    click_id(&mut h, "viewer.view.1.type");
-    click_id(&mut h, &format!("viewer.view.1.typeItem.{left}"));
+    click_id(&mut h, "viewer.pane.0.view");
+    click_id(&mut h, "viewer.pane.0.menu.flat");
+    click_id(&mut h, "viewer.pane.0.menu.item.left");
     settle(&mut h);
     assert_eq!(views(&h).active(), 3, "still the bottom-right pane");
     assert_eq!(views(&h).view_at(0), View3D::Left);

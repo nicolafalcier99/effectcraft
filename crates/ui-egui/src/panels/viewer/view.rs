@@ -1,6 +1,6 @@
 use super::navigate;
 use super::tools::draw_rigs;
-use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, vt, widgets};
+use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, multiview, pos2, three_d, vec2, vt};
 use crate::frames::FrameKey;
 
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
@@ -33,7 +33,9 @@ pub(super) fn aux_views(
         app.auto.add(&format!("viewer.pane.{pos}"), *r, &label);
     }
     if panes.len() < 2 {
-        multiview::publish(&ctx, cid, active, vec![(active, main, None)], vec![]);
+        multiview::close_idle_menus(&ctx, &[]);
+        let corners = if comp.has_3d() { vec![multiview::lock_rect(main)] } else { vec![] };
+        multiview::publish(&ctx, cid, active, vec![(active, main, None)], corners);
         return main;
     }
     scroll_inactive(app, ui, comp, cid, &panes, active);
@@ -61,9 +63,9 @@ pub(super) fn aux_views(
         reads: None,
     };
     let selected = app.session.state.selected_layers.clone();
-    let mut picked: Option<(usize, View3D)> = None;
     let mut shown = vec![(active, main, None)];
     let mut corners = vec![];
+    let mut menus = vec![];
     for (pos, r) in panes.into_iter().filter(|(pos, _)| *pos != active) {
         let v = views.view_at(pos);
         p.rect_filled(r, 0.0, bg);
@@ -119,19 +121,20 @@ pub(super) fn aux_views(
         // its side panes passive pictures, as before.
         if comp.has_3d() {
             ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
-            corners.push(selector_rect(r));
-            if let Some(chosen) = pane_selector(app, ui, pos, r, v) {
-                picked = Some((pos, chosen));
-            }
+            corners.extend(multiview::selector_rect(r));
+            corners.push(multiview::lock_rect(r));
+            menus.push(pos);
+            // A pick of the menu is carried out there (`view.setPaneView`).
+            multiview::pane_corners(app, ui, pos, r, v, true);
         }
         shown.push((pos, r, Some(map)));
     }
-    multiview::publish(&ctx, cid, active, shown, corners);
-    if let Some((pos, v)) = picked
-        && let Err(e) = app.session.execute("view.setPaneView", json!({"position": pos, "view": v.id(), "comp": cid.0}))
-    {
-        app.ui.status = e.to_string();
+    if comp.has_3d() {
+        corners.push(multiview::lock_rect(main));
     }
+    // A menu is drawn only for an inactive pane: the others close, or they would stay open.
+    multiview::close_idle_menus(&ctx, &menus);
+    multiview::publish(&ctx, cid, active, shown, corners);
     main
 }
 
@@ -225,43 +228,6 @@ fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: crat
         }
         FrameImage::CpuF16(_) => None,
     }
-}
-
-/// Where a pane's view selector sits: its top-left corner.
-fn selector_rect(pane: Rect) -> Rect {
-    Rect::from_min_size(pane.min + vec2(6.0, 6.0), vec2(124.0, 20.0))
-}
-
-/// The view selector in the top-left corner of the inactive pane at layout position `pos`, a
-/// popup of every 3D view like the toolbar's 3D View menu. Returns the view chosen this frame.
-fn pane_selector(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, area: Rect, current: View3D) -> Option<View3D> {
-    let t = app.tokens;
-    let r = selector_rect(area);
-    // Its automation ids number the panes from 1 (position 0 is pane 1).
-    let pane = pos + 1;
-    let pid = egui::Id::unique(("viewer-pane-view", pane));
-    let response = widgets::dropdown(ui, r, &super::view3d_label(app, current), &t, pid);
-    if response.clicked() {
-        let open = widgets::popup_is_open(ui, pid);
-        ui.data_mut(|d| d.insert_temp(pid.with("open"), !open));
-    }
-    app.auto.add_response(&format!("viewer.view.{pane}.type"), &response, "View of pane");
-    if !widgets::popup_is_open(ui, pid) {
-        return None;
-    }
-    let chosen = widgets::popup_list(ui, pid, r.left_bottom() + vec2(0.0, 2.0), r, View3D::ALL.len(), 0, |ui| {
-        ui.set_min_width(124.0);
-        let mut chosen = None;
-        for (k, v) in View3D::ALL.iter().enumerate() {
-            let item = ui.selectable_label(*v == current, super::view3d_label(app, *v));
-            app.auto.add(&format!("viewer.view.{pane}.typeItem.{k}"), item.rect, v.label());
-            if item.clicked() {
-                chosen = Some(*v);
-            }
-        }
-        chosen
-    });
-    chosen.filter(|v| *v != current)
 }
 
 /// View ▸ Split with New Locked Viewer: the locked viewer on the left of the Composition panel

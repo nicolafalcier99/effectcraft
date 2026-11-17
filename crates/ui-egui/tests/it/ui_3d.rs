@@ -262,16 +262,16 @@ fn each_layout_pane_chooses_its_own_view() {
     let mut h = four_views();
     let present = |h: &Harness<'_, EffectcraftApp>, view: &str| h.state().auto.find(&format!("viewer.view.{view}")).is_some();
     let has_camera = |h: &Harness<'_, EffectcraftApp>, view: &str| h.state().auto.query(&format!("viewer.view.{view}.camera.")).len() == 1;
-    for p in 1..=3 {
-        assert!(h.state().auto.find(&format!("viewer.view.{p}.type")).is_some(), "pane {p} has a selector");
+    for p in 0..3 {
+        assert!(h.state().auto.find(&format!("viewer.pane.{p}.view")).is_some(), "position {p} has a selector");
     }
     assert!(present(&h, "front") && has_camera(&h, "front"));
     // Pane 2 (the Front view) becomes the Left view.
-    let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
-    click_id(&mut h, "viewer.view.2.type");
-    click_id(&mut h, &format!("viewer.view.2.typeItem.{left}"));
+    click_id(&mut h, "viewer.pane.1.view");
+    click_id(&mut h, "viewer.pane.1.menu.flat");
+    click_id(&mut h, "viewer.pane.1.menu.item.left");
     settle(&mut h);
-    assert_eq!(h.state().auto.find("viewer.view.2.type").unwrap().label, "View of pane");
+    assert_eq!(h.state().auto.find("viewer.pane.1.view").unwrap().label, "View of pane");
     assert!(present(&h, "left") && has_camera(&h, "left"), "pane 2 shows the Left view with its wireframe");
     assert!(!present(&h, "front"), "pane 2 no longer shows Front");
     assert!(present(&h, "top") && present(&h, "right"), "the other panes keep their views");

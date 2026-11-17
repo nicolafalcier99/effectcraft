@@ -11,7 +11,7 @@
 use effectcraft_engine::geom::vec3;
 use effectcraft_engine::project::{ItemId, Layer};
 use effectcraft_engine::render::EvalCtx;
-use effectcraft_engine::render::three_d::{CameraState, Views3D};
+use effectcraft_engine::render::three_d::{CameraState, View3D, Views3D};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -278,6 +278,201 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         }
     }
     VIEW_CAM.with(|c| c.set(viewer_cam));
+}
+
+/// What a row of the view menu chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuPick {
+    /// A view; [`view_menu`] has already shown it in the position.
+    View(View3D),
+    /// A saved view preset (by id).
+    Preset(u32),
+    /// "Save Current View as Preset…".
+    SaveAs,
+}
+
+/// The popup id of the view menu with automation `prefix`.
+fn menu_id(prefix: &str) -> egui::Id {
+    egui::Id::unique(("view-menu", prefix))
+}
+
+/// Open or close the view menu with automation `prefix` (its button's click).
+pub(crate) fn toggle_menu(ctx: &egui::Context, prefix: &str) {
+    egui::Popup::toggle_id(ctx, menu_id(prefix));
+}
+
+/// Close the menus of the layout positions in 0..4 that `drawn` does not list: a menu that is not
+/// drawn would stay open in egui's memory and hold the keyboard shortcuts (`any_menu_open`), or
+/// reappear open later (a pane that became active, or a layout without it).
+pub(super) fn close_idle_menus(ctx: &egui::Context, drawn: &[usize]) {
+    for pos in (0..4).filter(|p| !drawn.contains(p)) {
+        egui::Popup::close_id(ctx, menu_id(&format!("viewer.pane.{pos}.menu")));
+    }
+}
+
+/// The view menu of layout position `pos` (showing `current`), below or above `anchor` when open:
+/// the views of View ▸ Switch 3D View, the flat views and saved presets in submenus, the pane's
+/// own "Custom" view once it exists (DESIGN §7b). Rows register `{prefix}.item.{viewId}`,
+/// `{prefix}.flat`, `{prefix}.presets` and `{prefix}.saveAs`. A view row runs `view.setPaneView`.
+pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, prefix: &str, anchor: Rect, current: View3D, pos: usize) -> Option<MenuPick> {
+    use crate::i18n::tr;
+    let ctx = ui.ctx().clone();
+    let id = menu_id(prefix);
+    if !egui::Popup::is_id_open(&ctx, id) {
+        return None;
+    }
+    let scratch = View3D::Scratch(pos as u8);
+    let has_scratch = current == scratch
+        || app
+            .session
+            .active_comp_id()
+            .and_then(|c| app.session.state.views3d.get(&c))
+            .is_some_and(|v| v.cams.contains_key(&scratch) || v.bases.contains_key(&scratch));
+    let presets: Vec<(u32, String)> = app.session.prefs.three_d.view_presets.iter().map(|p| (p.id, p.name.clone())).collect();
+    let row = |app: &mut EffectcraftApp, ui: &mut egui::Ui, v: View3D| {
+        let r = ui.selectable_label(v == current, super::view3d_label(app, v));
+        app.auto.add(&format!("{prefix}.item.{}", v.id()), r.rect, v.label());
+        r.clicked().then_some(MenuPick::View(v))
+    };
+    let shown = egui::Popup::new(id, ctx.clone(), anchor, ui.layer_id())
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(crate::widgets::menu_style)
+        .gap(0.0)
+        .open_memory(None)
+        .show(|ui| {
+            ui.set_min_width(150.0);
+            let mut pick = None;
+            for v in [View3D::ActiveCamera, View3D::Default, View3D::FrontLeft, View3D::FrontRight, View3D::Custom1, View3D::Custom2, View3D::Custom3] {
+                pick = row(app, ui, v).or(pick);
+            }
+            let flat = ui.menu_button(tr("Flat Views"), |ui| {
+                let mut pick = None;
+                for v in View3D::FLAT {
+                    pick = row(app, ui, v).or(pick);
+                }
+                pick
+            });
+            app.auto.add(&format!("{prefix}.flat"), flat.response.rect, "Flat Views");
+            pick = flat.inner.flatten().or(pick);
+            if !presets.is_empty() {
+                let list = ui.menu_button(tr("My Presets"), |ui| {
+                    let mut pick = None;
+                    for (pid, name) in &presets {
+                        let r = ui.selectable_label(current == View3D::Preset(*pid), name);
+                        app.auto.add(&format!("{prefix}.item.preset{pid}"), r.rect, name);
+                        if r.clicked() {
+                            pick = Some(MenuPick::Preset(*pid));
+                        }
+                    }
+                    pick
+                });
+                app.auto.add(&format!("{prefix}.presets"), list.response.rect, "My Presets");
+                pick = list.inner.flatten().or(pick);
+            }
+            if has_scratch {
+                pick = row(app, ui, scratch).or(pick);
+            }
+            ui.separator();
+            let save = ui.button(tr("Save Current View as Preset…"));
+            app.auto.add(&format!("{prefix}.saveAs"), save.rect, "Save Current View as Preset…");
+            if save.clicked() {
+                pick = Some(MenuPick::SaveAs);
+            }
+            pick
+        })?;
+    let pick = shown.inner?;
+    if let MenuPick::View(v) = pick
+        && let Err(e) = app.session.execute("view.setPaneView", json!({"position": pos, "view": v.id()}))
+    {
+        app.ui.status = e.to_string();
+    }
+    Some(pick)
+}
+
+/// The lock button's size, in points.
+const LOCK: f32 = 16.0;
+
+/// Where pane `pane`'s lock button sits: its top-right corner.
+pub(super) fn lock_rect(pane: Rect) -> Rect {
+    Rect::from_min_size(pos2(pane.max.x - 6.0 - LOCK, pane.min.y + 6.0), vec2(LOCK, LOCK))
+}
+
+/// Where the view button of an inactive pane sits: its top-left corner, as wide as the room left
+/// of the lock allows (None when that is too little to read).
+pub(super) fn selector_rect(pane: Rect) -> Option<Rect> {
+    let w = (pane.width() - 6.0 - 6.0 - LOCK - 6.0).min(124.0);
+    (w >= 40.0).then(|| Rect::from_min_size(pane.min + vec2(6.0, 6.0), vec2(w, 20.0)))
+}
+
+/// A padlock of `LOCK` points in `r`, drawn with shapes (closed when `locked`, shackle open
+/// otherwise); click it to lock or unlock the view of layout position `pos` (`view.lock`).
+/// Registers `viewer.pane.{pos}.lock`. True when it was clicked.
+pub(crate) fn lock_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, r: Rect, locked: bool) -> bool {
+    use crate::i18n::tr;
+    let t = app.tokens;
+    let tip = if locked { tr("Unlock view") } else { tr("Lock view") };
+    let resp = ui.interact(r, egui::Id::unique(("viewer-pane-lock", pos)), egui::Sense::click()).on_hover_text(tip.to_string());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+    let p = ui.painter();
+    p.rect_filled(r, 3.0, Color32::from_black_alpha(if resp.hovered() { 170 } else { 110 }));
+    let ink = if locked { t.accent } else { Color32::from_white_alpha(220) };
+    let stroke = Stroke::new(1.5, ink);
+    let c = r.center();
+    let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(8.0, 6.0));
+    p.rect_filled(body, 1.0, ink);
+    // The shackle: a half circle over the body; unlocked it lifts and its right leg floats free.
+    let lift = if locked { 0.0 } else { 2.0 };
+    let top = pos2(c.x, body.min.y - lift);
+    let arc: Vec<egui::Pos2> = (0..=8)
+        .map(|i| {
+            let a = std::f32::consts::PI * (1.0 + i as f32 / 8.0);
+            top + vec2(2.75 * a.cos(), 2.75 * a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(arc, stroke));
+    p.line_segment([pos2(c.x - 2.75, top.y), pos2(c.x - 2.75, body.min.y)], stroke);
+    if locked {
+        p.line_segment([pos2(c.x + 2.75, top.y), pos2(c.x + 2.75, body.min.y)], stroke);
+    }
+    app.auto.add_response(&format!("viewer.pane.{pos}.lock"), &resp, tip);
+    let clicked = resp.clicked();
+    if clicked && let Err(e) = app.session.execute("view.lock", json!({"position": pos})) {
+        app.ui.status = e.to_string();
+    }
+    clicked
+}
+
+/// The corner controls of the pane at layout position `pos` in `pane`, showing `current`: its
+/// lock on the top right, and, with `selector`, its view button (`viewer.pane.{pos}.view`, menu
+/// `viewer.pane.{pos}.menu`) on the top left. Only what fits inside the pane is drawn and
+/// registered. Returns what the menu picked.
+pub(super) fn pane_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, pane: Rect, current: View3D, selector: bool) -> Option<MenuPick> {
+    let ctx = ui.ctx().clone();
+    let views = app.session.active_comp_id().and_then(|c| app.session.state.views3d.get(&c).cloned()).unwrap_or_default();
+    if pane.width() >= LOCK + 12.0 && pane.height() >= LOCK + 12.0 {
+        lock_button(app, ui, pos, lock_rect(pane), views.is_locked(current));
+    }
+    let r = selector.then(|| selector_rect(pane)).flatten()?;
+    let prefix = format!("viewer.pane.{pos}.menu");
+    let label = super::view3d_label(app, current);
+    let response = crate::widgets::dropdown(ui, r, &label, &app.tokens, egui::Id::unique(("viewer-pane-view", pos)));
+    if response.clicked() {
+        toggle_menu(&ctx, &prefix);
+    }
+    app.auto.add_response(&format!("viewer.pane.{pos}.view"), &response, "View of pane");
+    view_menu(app, ui, &prefix, r, current, pos)
+}
+
+/// The active pane's lock, drawn after the viewer's own input so it stays on top there.
+pub(super) fn active_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId) {
+    if !app.session.project.comp(cid).is_some_and(|c| c.has_3d()) {
+        return;
+    }
+    let Some(shown) = published(ui.ctx()).filter(|s| s.comp == cid.0 && s.pass == ui.ctx().cumulative_pass_nr()) else { return };
+    let Some(&(pos, r, _)) = shown.panes.iter().find(|(pos, ..)| *pos == shown.active) else { return };
+    let view = app.session.state.views3d.get(&cid).map_or_else(|| Views3D::default().view_at(pos), |v| v.view_at(pos));
+    pane_corners(app, ui, pos, r, view, false);
 }
 
 /// The active pane's thin accent border while the layout shows more than one pane. Drawn last,

@@ -957,18 +957,16 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         }
         x = r.max.x + 4.0;
         let cid = app.session.active_comp_id();
-        let cur = cid.and_then(|c| app.session.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
+        let views = cid.and_then(|c| app.session.state.views3d.get(&c)).cloned().unwrap_or_default();
+        let (cur, pos) = (views.current, views.active());
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
         let response = widgets::dropdown(ui, r, &crate::panels::viewer::view3d_label(app, cur), &t, egui::Id::unique("vw-cam"));
         if response.clicked() {
-            toggle_popup(ui, "vw-cam-pop");
+            crate::panels::viewer::toggle_view_menu(ui.ctx(), "viewer.view3d");
         }
         app.auto.add_response("viewer.view3d", &response, "3D View");
-        use effectcraft_engine::render::three_d::View3D;
-        let items: Vec<(String, bool)> = View3D::ALL.iter().map(|v| (crate::panels::viewer::view3d_label(app, *v), *v == cur)).collect();
-        if let Some(i) = popup(app, ui, "vw-cam-pop", r, &items, "view3dItem") {
-            let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
-        }
+        // The same menu as a side pane's, for the active pane.
+        crate::panels::viewer::view_menu(app, ui, "viewer.view3d", r, cur, pos);
         x = r.max.x + 4.0;
         x = layout_switch(app, ui, x, cy, &t);
         // Extended Viewer (Settings ▸ 3D): custom views and Draft 3D show past the comp frame.

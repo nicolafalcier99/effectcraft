@@ -63,7 +63,7 @@ mod ui_marker_names;
 mod ui_media_browser_cache;
 mod ui_media_browser_copy_path;
 mod ui_menus;
-mod ui_multiview;
+pub(crate) mod ui_multiview;
 mod ui_navigation;
 mod ui_new_primitive;
 mod ui_object_matte;
@@ -115,6 +115,8 @@ mod ui_tracker;
 mod ui_unreadable_footage;
 mod ui_video_preview_off;
 mod ui_view_layout;
+
+mod ui_view_controls;
 mod ui_viewer;
 mod ui_viewer_trackpad;
 mod ui_viewers;
