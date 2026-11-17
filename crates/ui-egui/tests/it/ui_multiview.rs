@@ -265,3 +265,43 @@ fn with_rulers_on_the_arrow_aimed_at_in_a_side_pane_is_grabbed() {
     assert!((p1[0] - p0[0]).abs() > 5.0, "moved along X: {p0:?} -> {p1:?}");
     assert!((p1[1] - p0[1]).abs() < 1e-9 && (p1[2] - p0[2]).abs() < 1e-9, "only X changed: {p0:?} -> {p1:?}");
 }
+
+#[test]
+fn side_panes_draw_frames_from_the_cache() {
+    let (mut h, _) = harness(4, "effectcraft");
+    settle(&mut h);
+    for p in [0, 1, 2] {
+        let k = effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, p).unwrap_or_else(|| panic!("pane {p} drew a cached frame"));
+        assert!(h.state().frames.is_cached(&k), "pane {p}");
+    }
+    let old = effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, 0).unwrap();
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "left"})).unwrap();
+    h.step();
+    // The pane still draws its last picture: the new view was queued, not rendered on the UI thread
+    // (a worker may already have finished it, so the queue's length is not a steady signal).
+    assert_eq!(effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, 0), Some(old));
+    settle(&mut h);
+    let new = effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, 0).unwrap();
+    assert_ne!(new, old, "the pane moved on to the new view's frame once it landed");
+    assert!(h.state().frames.is_cached(&new));
+}
+
+#[test]
+#[ignore = "speed check, run by hand in Task 13"]
+fn four_view_frame_time() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.execute("comp.open", json!({"comp": "3D Showcase"})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    let mut ms = vec![];
+    for f in 0..60 {
+        h.state_mut().session.execute("time.set", json!({"time": f as f64 / 24.0})).unwrap();
+        let t = std::time::Instant::now();
+        h.step();
+        ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    ms.sort_by(f64::total_cmp);
+    println!("4-view step median {:.1} ms, p90 {:.1} ms", ms[30], ms[54]);
+}

@@ -2116,6 +2116,7 @@ mod frame;
 mod geometry;
 mod gesture;
 mod multiview;
+pub use multiview::shown_frame_key;
 mod shapes;
 mod tools;
 mod view;

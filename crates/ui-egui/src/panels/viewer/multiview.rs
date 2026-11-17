@@ -17,6 +17,7 @@ use serde_json::json;
 
 use super::{VIEW_CAM, ViewerMap, axis_drag, cam_state, gv2, layer_outline, layer_quad, map_id, parent_world_inverse, project_segment, snap_to_pixels};
 use crate::EffectcraftApp;
+use crate::frames::FrameKey;
 use crate::state::PaneFrame;
 
 /// Space between neighbouring panes, in points.
@@ -74,6 +75,27 @@ fn published(ctx: &egui::Context) -> Option<Panes> {
 /// Record this pass's panes of comp `comp` (see [`Panes`]).
 pub(super) fn publish(ctx: &egui::Context, comp: ItemId, active: usize, panes: Vec<(usize, Rect, Option<ViewerMap>)>, corners: Vec<Rect>) {
     ctx.data_mut(|d| d.insert_temp(panes_id(), Panes { comp: comp.0, active, panes, corners }));
+}
+
+fn shown_id(pos: usize) -> egui::Id {
+    egui::Id::unique(("viewer-pane-shown", pos))
+}
+
+/// Record the key of the picture the side pane at `pos` drew this pass (`None`: nothing yet).
+pub(super) fn note_shown(ctx: &egui::Context, pos: usize, key: Option<FrameKey>) {
+    ctx.data_mut(|d| match key {
+        Some(k) => {
+            d.insert_temp(shown_id(pos), k);
+        }
+        None => {
+            d.remove::<FrameKey>(shown_id(pos));
+        }
+    });
+}
+
+/// The cache key of the picture the side pane at layout position `pos` drew in the last pass.
+pub fn shown_frame_key(ctx: &egui::Context, pos: usize) -> Option<FrameKey> {
+    ctx.data(|d| d.get_temp(shown_id(pos)))
 }
 
 /// The layout position of the pane under screen point `p`, as the viewer last laid them out.

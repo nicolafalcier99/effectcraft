@@ -1,5 +1,6 @@
 use super::tools::draw_rigs;
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, vt, widgets};
+use crate::frames::FrameKey;
 
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
 /// the active pane's rectangle, where the viewer's pipeline runs. In a comp with 3D layers an
@@ -73,33 +74,30 @@ pub(super) fn aux_views(
         // view camera.
         let through_active = v == View3D::ActiveCamera;
         let cam = if through_active { three_d::active_camera(&ectx) } else { views.cam(v, comp.width as f64, comp.height as f64).state() };
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (app.session.revision, cid.0, t.0, pos, scale.to_bits(), format!("{cam:?}")).hash(&mut h);
-            h.finish()
-        };
+        let (key, img) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, cam);
+        // A pane keeps drawing its last picture until the frame it asked for lands.
         let id = egui::Id::unique(("viewer-aux", pos));
-        let cached: Option<(u64, egui::TextureHandle)> = ctx.data(|d| d.get_temp(id));
-        let tex = match cached {
-            Some((k, tex)) if k == key => tex,
-            _ => {
-                let opts = effectcraft_engine::render::RenderOpts {
-                    scale,
-                    view: (comp.has_3d() && !through_active).then_some(cam),
-                    draft: true,
-                    ..Default::default()
-                };
-                let img = app.session.render(cid, t, opts);
-                let tex = crate::frames::load_fitted(&ctx, format!("viewer-aux-{pos}"), crate::frames::to_color_image(&img), egui::TextureOptions::LINEAR);
-                ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
-                tex
-            }
+        let cached: Option<(FrameKey, egui::TextureHandle)> = ctx.data(|d| d.get_temp(id));
+        let drawn = match (img, cached) {
+            (Some(_), Some((k, tex))) if k == key => Some((k, tex)),
+            (Some(img), cached) => match pane_image(app, img) {
+                Some(ci) => {
+                    let tex = crate::frames::load_fitted(&ctx, format!("viewer-aux-{pos}"), ci, egui::TextureOptions::LINEAR);
+                    ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
+                    Some((key, tex))
+                }
+                None => cached,
+            },
+            (None, cached) => cached,
         };
+        multiview::note_shown(&ctx, pos, drawn.as_ref().map(|(k, _)| *k));
+        let tex = drawn.map(|(_, t)| t);
         let pp = p.with_clip_rect(inner);
         let b = comp.background;
         pp.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
-        pp.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        if let Some(tex) = &tex {
+            pp.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
         pp.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         if share && app.ui.viewer.safe_margins {
             for k in [0.9, 0.8] {
@@ -133,6 +131,21 @@ pub(super) fn aux_views(
         app.ui.status = e.to_string();
     }
     main
+}
+
+/// A side pane's frame as pixels: CPU frames as they are, half-float and GPU frames converted
+/// (a GPU frame is read back; `None` when that fails).
+fn pane_image(app: &EffectcraftApp, img: crate::frames::FrameImage) -> Option<egui::ColorImage> {
+    use crate::frames::FrameImage;
+    match crate::panels::viewers::cpu_passive_image(app, img, None) {
+        FrameImage::Cpu(c) => Some((*c).clone()),
+        FrameImage::Gpu(f) => {
+            let bytes = app.gpu.as_ref()?.read_display(&f)?;
+            let px = bytes.as_chunks::<4>().0.iter().map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
+            Some(egui::ColorImage::new([f.width as usize, f.height as usize], px))
+        }
+        FrameImage::CpuF16(_) => None,
+    }
 }
 
 /// Where a pane's view selector sits: its top-left corner.

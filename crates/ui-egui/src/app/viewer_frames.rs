@@ -202,6 +202,31 @@ impl EffectcraftApp {
         self.session.state.region_of_interest.or(self.ui.viewer.extended)
     }
 
+    /// The frame of `comp` a side pane shows through the 3D view camera `cam` at `scale`: the
+    /// cached picture when there is one, else `None` with the frame queued on the background
+    /// renderer (not urgent: the active pane's frame goes first). The key is returned either way.
+    /// Side panes draw as drafts of the whole frame (no region of interest).
+    pub fn pane_frame(
+        &self,
+        comp: ItemId,
+        frame: i64,
+        scale: f64,
+        cam: effectcraft_engine::render::three_d::CameraState,
+    ) -> (FrameKey, Option<frames::FrameImage>) {
+        use std::hash::{Hash, Hasher};
+        let opts = RenderOpts { view: Some(cam), draft: true, roi: None, ..self.frame_opts(comp, scale) };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{cam:?}").hash(&mut h);
+        let key = FrameKey { frame, view: h.finish() | 1, opts: frames::opts_hash(&opts) ^ self.roto_model_stamp(), ..self.frame_series(comp, scale) };
+        if let Some(img) = self.frames.get(&key) {
+            return (key, Some(img));
+        }
+        if let Some(c) = self.session.project.comp(comp) {
+            self.frames.request(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts);
+        }
+        (key, None)
+    }
+
     /// Request a prefetch frame render (no-op if cached/in flight).
     pub fn request_frame(&self, comp: ItemId, frame: i64, scale: f64) {
         self.request_frame_with(comp, frame, scale, frames::Frames::request);
