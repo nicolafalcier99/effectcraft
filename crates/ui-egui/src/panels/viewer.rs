@@ -1084,6 +1084,7 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     app.ui.viewer.interacting = resp.dragged();
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
+    navigate::note_press(ui);
     // Pen tool: each press places a vertex (dragging pulls Bezier tangents); pressing on the
     // first vertex closes the path, pressing an open path's last vertex resumes it.
     if app.ui.tool == Tool::Pen
@@ -1122,7 +1123,8 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
     ui.data_mut(|d| d.remove::<Gesture>(v.gid));
     // Movement from before the press (in its frame) is not part of the drag.
     let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { egui::Vec2::ZERO } else { i.pointer.delta() });
-    if d != egui::Vec2::ZERO && d.x.is_finite() && d.y.is_finite() {
+    // (With the After Effects + Blender keys it pans the view itself.)
+    if !navigate::middle_drag(app, ui, v, d) && d != egui::Vec2::ZERO && d.x.is_finite() && d.y.is_finite() {
         app.ui.viewer.pan = [app.ui.viewer.pan[0] + d.x, app.ui.viewer.pan[1] + d.y];
     }
     v.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1171,6 +1173,7 @@ fn led_by_a_moved_ancestor(comp: &Comp, layers: &[MoveLayer]) -> Vec<bool> {
 /// Starts the gesture a new primary drag begins (pan, move, scale, a handle, a vertex, a marquee),
 /// unless an overlay claimed the press.
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
+    let cid = v.cid;
     let comp_rect = v.comp_rect;
     let zoom = v.zoom;
     let map = v.map;
@@ -1209,8 +1212,20 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
     {
         let cpt = map.to_comp(pos);
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-        let tool = if space_pan { Tool::Hand } else { app.ui.tool };
+        // After Effects + Blender keys: Z held since the press is the Zoom tool held, and Space, Z
+        // or Alt + right-drag navigate the view wherever the press lands.
+        let z = navigate::z_held(app, ui, comp);
+        let tool = if space_pan {
+            Tool::Hand
+        } else if z {
+            Tool::Zoom
+        } else {
+            app.ui.tool
+        };
+        let pane = multiview::active_pos(app, cid);
+        let held = navigate::held_drag(app, ui, cid, pane, space_pan, z, map.to_comp(press));
         let g = match tool {
+            _ if held.is_some() => held,
             Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
             // Region of Interest armed: the drag draws it.
             _ if app.ui.viewer.roi_draw => Some(Gesture::Overlay(ov::Drag::Roi { start: map.to_comp(press), keep: [None, None] })),
@@ -1311,7 +1326,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             }),
             // The cursor variants turn about / pan at / dolly towards the point under the press;
             // the engine resolves it on the first step and the drag keeps it (`pivot`).
-            t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),
+            t if t.is_camera() => navigate::camera_tool(app, cid, pane, tool, map.to_comp(press)),
             Tool::Selection if super::tracker::hit_at(&track_hits, press).is_some() => {
                 let hit = super::tracker::hit_at(&track_hits, press);
                 track_cur.zip(hit).and_then(|((tl, tu), hit)| {
@@ -1412,6 +1427,9 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
                     let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
                     (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src })
+                } else if let Some(g) = navigate::empty_drag(app, cid, pane, mods, map.to_comp(press)) {
+                    // After Effects + Blender keys: Option + drag on empty space orbits the view.
+                    Some(g)
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
@@ -1476,35 +1494,6 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
-/// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
-/// known, the point it works about. Returns the point the first step found, for the drag to keep.
-fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
-    let (id, mode) = tool.camera_command()?;
-    if d == egui::Vec2::ZERO {
-        return None;
-    }
-    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
-    let mut params = match id {
-        "camera.orbit" => json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4}),
-        "camera.pan" => json!({"dx": dx, "dy": dy}),
-        _ => json!({"amount": -dy * 2.0}),
-    };
-    params["mode"] = json!(mode);
-    params["merge"] = json!(merge);
-    params["cursor"] = json!(cursor);
-    if let Some(pv) = pivot {
-        params["point"] = json!(pv);
-    }
-    match app.session.execute(id, params) {
-        // Keep the point the first step found for the rest of the drag.
-        Ok(r) if pivot.is_none() => r["pivot"].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])),
-        Ok(_) => None,
-        Err(e) => {
-            app.ui.status = e.to_string();
-            None
-        }
-    }
-}
 
 /// Continues the viewer gesture that `phase_dragstart` began, applying the pointer's movement to it.
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -1593,11 +1582,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
                 }
             }
-            Gesture::Camera { tool, cursor, pivot } => {
-                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
-                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
-                }
-            }
+            cam @ Gesture::Camera { .. } => navigate::drag(app, ui, v, cam, resp.drag_delta(), &merge),
             Gesture::Create { tool, start } => {
                 if let Some(d) = shape_drag(app, tool, start, cpt, mods) {
                     draw_shape_ghost(&painter, &map, app, &d, &t);
@@ -2117,6 +2102,7 @@ mod geometry;
 mod gesture;
 mod multiview;
 pub use multiview::shown_frame_key;
+pub(crate) mod navigate;
 mod shapes;
 mod tools;
 mod view;

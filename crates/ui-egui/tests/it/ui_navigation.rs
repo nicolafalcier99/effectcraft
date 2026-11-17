@@ -1,0 +1,259 @@
+//! Settings ▸ 3D ▸ Navigation ▸ After Effects + Blender keys (DESIGN §6, §8): held keys and mouse
+//! buttons move the view of the pane they press in. Option + drag on empty space orbits, Space and
+//! the middle button pan, Z held before the press and Alt + right-drag dolly, Shift keeps a drag on
+//! one direction. Navigation never moves the camera layer, a locked view ignores it, the toolbar's
+//! camera tools still move the camera layer as in After Effects, and 2D comps are unchanged.
+
+use effectcraft_engine::render::three_d::View3D;
+use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::state::Tool;
+use egui::{Key, Modifiers, PointerButton};
+use egui_kittest::Harness;
+use serde_json::json;
+
+use crate::ui_multiview::{centre, drag_with, empty_point, harness, pos3, settle, views};
+
+fn eye(h: &Harness<'_, EffectcraftApp>, v: View3D) -> [f64; 3] {
+    views(h).cam(v, 640.0, 360.0).eye
+}
+
+#[test]
+fn option_drag_on_empty_space_orbits_and_on_the_layer_duplicates() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let empty = empty_point(&h, 3);
+    let e0 = eye(&h, View3D::Custom1);
+    drag_with(&mut h, empty, empty + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e0, "orbited");
+    let n = h.state().session.active_comp().unwrap().layers.len();
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, a + egui::vec2(20.0, 20.0), a + egui::vec2(60.0, 20.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(h.state().session.active_comp().unwrap().layers.len(), n + 1, "Option-drag on the layer duplicates it");
+}
+
+#[test]
+fn space_z_and_middle_drags_move_the_view_camera() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let c = empty_point(&h, 3);
+    for (button, keys) in [(PointerButton::Primary, vec![Key::Space]), (PointerButton::Primary, vec![Key::Z]), (PointerButton::Middle, vec![])] {
+        let e0 = eye(&h, View3D::Custom1);
+        drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), button, Modifiers::NONE, &keys, &[]);
+        assert_ne!(eye(&h, View3D::Custom1), e0, "{button:?} {keys:?}");
+    }
+    assert_eq!(h.state().ui.viewer.pan, [0.0, 0.0], "the flat picture did not pan");
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Z held for a drag did not pick the Zoom tool");
+}
+
+#[test]
+fn shift_keeps_an_orbit_level_and_alt_right_drag_dollies() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let c = empty_point(&h, 3);
+    let y0 = eye(&h, View3D::Custom1)[1];
+    let e0 = eye(&h, View3D::Custom1);
+    drag_with(&mut h, c, c + egui::vec2(60.0, 20.0), PointerButton::Primary, Modifiers::ALT | Modifiers::SHIFT, &[], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e0, "orbited");
+    assert!((eye(&h, View3D::Custom1)[1] - y0).abs() < 1e-6, "Shift kept the orbit horizontal: the eye's height is unchanged");
+    let dist = |h: &Harness<'_, EffectcraftApp>| {
+        let c = views(h).cam(View3D::Custom1, 640.0, 360.0);
+        (0..3).map(|i| (c.eye[i] - c.poi[i]).powi(2)).sum::<f64>().sqrt()
+    };
+    let d0 = dist(&h);
+    drag_with(&mut h, c, c + egui::vec2(0.0, -40.0), PointerButton::Secondary, Modifiers::ALT, &[], &[]);
+    assert!((dist(&h) - d0).abs() > 1.0, "Alt + right-drag dollied");
+}
+
+#[test]
+fn a_locked_view_ignores_navigation_but_layers_still_drag() {
+    let (mut h, solid) = harness(4, "aeBlender");
+    // A floor layer, so the Top pane sees its face: seen edge-on, the box's handles fold onto the
+    // anchor point and a drag there grabs a handle that can't scale, so nothing would move.
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 90.0})).unwrap();
+    h.state_mut().session.execute("view.lock", json!({"position": 0, "value": true})).unwrap();
+    settle(&mut h);
+    let top0 = views(&h).cam(View3D::Top, 640.0, 360.0);
+    let c = empty_point(&h, 0);
+    drag_with(&mut h, c, c + egui::vec2(30.0, 0.0), PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).cam(View3D::Top, 640.0, 360.0), top0);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a, a + egui::vec2(30.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_ne!(pos3(&mut h, solid, "position"), p0);
+}
+
+#[test]
+fn navigating_the_active_camera_view_never_moves_the_camera_layer() {
+    let (mut h, _) = harness(1, "aeBlender");
+    assert_eq!(views(&h).current, View3D::ActiveCamera);
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    let p0 = pos3(&mut h, cam, "position");
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(h.state().ui.viewer.pan, [40.0, 0.0], "pan on Active Camera slides the picture");
+    assert_eq!(views(&h).current, View3D::ActiveCamera, "still looking through the camera");
+    drag_with(&mut h, c, c + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(views(&h).current, View3D::Scratch(3), "orbit made this pane's Custom view");
+    assert_eq!(pos3(&mut h, cam, "position"), p0, "the camera layer never moved");
+}
+
+#[test]
+fn the_toolbar_camera_tools_still_move_the_real_camera_unless_locked() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    let p0 = pos3(&mut h, cam, "position");
+    h.state_mut().ui.tool = Tool::Orbit;
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_ne!(pos3(&mut h, cam, "position"), p0, "the Orbit Camera tool moved the camera layer, as in AE");
+    assert_eq!(views(&h).current, View3D::ActiveCamera);
+    h.state_mut().session.execute("view.lock", json!({"view": "activeCamera", "value": true})).unwrap();
+    let p1 = pos3(&mut h, cam, "position");
+    drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(pos3(&mut h, cam, "position"), p1, "a locked view blocks the camera tools");
+    assert!(h.state().ui.status.contains("locked"), "{}", h.state().ui.status);
+}
+
+#[test]
+fn orbiting_active_camera_without_a_camera_layer_starts_from_the_default_camera() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    h.state_mut().session.execute("edit.clear", json!({"layers": [cam]})).unwrap();
+    settle(&mut h);
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(views(&h).current, View3D::Scratch(3));
+    assert!(h.state().ui.status.is_empty(), "no error: {}", h.state().ui.status);
+    // The toolbar's Orbit Camera tool on Active Camera with no camera layer: today's one-line message.
+    h.state_mut().session.execute("view.3d.activeCamera", json!({})).unwrap();
+    h.state_mut().ui.tool = Tool::Orbit;
+    drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert!(h.state().ui.status.contains("camera"), "{}", h.state().ui.status);
+}
+
+#[test]
+fn two_d_comps_are_unchanged() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    h.state_mut().session.execute("edit.clear", json!({"layers": [cam]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    settle(&mut h);
+    let o = empty_point(&h, 3);
+    drag_with(&mut h, o, o + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(views(&h).current, View3D::ActiveCamera, "no 3D: Option-drag on empty space does today's thing, no orbit");
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(30.0, 0.0), PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(h.state().ui.viewer.pan, [30.0, 0.0], "middle-drag pans the picture, as today");
+}
+
+// ---- beyond the brief: the controller's rulings for this task
+
+/// On the Active Camera view a dolly (Z held for a drag, Alt + right-drag) magnifies the picture,
+/// as a pan slides it: the view stays through the camera and the camera layer stays put.
+#[test]
+fn on_the_active_camera_view_a_dolly_magnifies_the_picture() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    let p0 = pos3(&mut h, cam, "position");
+    let c = empty_point(&h, 3);
+    for (button, mods, keys) in [(PointerButton::Primary, Modifiers::NONE, vec![Key::Z]), (PointerButton::Secondary, Modifiers::ALT, vec![])] {
+        h.state_mut().ui.viewer.zoom = None;
+        h.state_mut().ui.viewer.pan = [0.0, 0.0];
+        h.run_steps(2);
+        let fit = effectcraft_ui_egui::panels::viewer::last_fit(&h.ctx);
+        drag_with(&mut h, c, c + egui::vec2(0.0, -40.0), button, mods, &keys, &[]);
+        let zoom = h.state().ui.viewer.zoom.unwrap_or_else(|| panic!("{button:?}: the picture was magnified"));
+        assert!(zoom > fit * 1.05, "{button:?}: dragging up magnifies ({fit} -> {zoom})");
+        assert_eq!(views(&h).current, View3D::ActiveCamera, "{button:?}");
+        assert_eq!(pos3(&mut h, cam, "position"), p0, "{button:?}: the camera layer never moved");
+    }
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Z held for a drag did not pick the Zoom tool");
+}
+
+/// A locked view ignores every hold-key and mouse-button navigation (they do what they do
+/// without the AE + Blender keys; Z held is the Zoom tool's drag, which does nothing).
+#[test]
+fn a_locked_view_ignores_every_navigation_drag() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    h.state_mut().session.execute("view.lock", json!({"view": "custom1", "value": true})).unwrap();
+    settle(&mut h);
+    let c0 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    let c = empty_point(&h, 3);
+    for (button, mods, keys) in [
+        (PointerButton::Primary, Modifiers::ALT, vec![]),
+        (PointerButton::Primary, Modifiers::NONE, vec![Key::Space]),
+        (PointerButton::Primary, Modifiers::NONE, vec![Key::Z]),
+        (PointerButton::Middle, Modifiers::NONE, vec![]),
+        (PointerButton::Middle, Modifiers::ALT, vec![]),
+        (PointerButton::Secondary, Modifiers::ALT, vec![]),
+    ] {
+        drag_with(&mut h, c, c + egui::vec2(30.0, 30.0), button, mods, &keys, &[]);
+        assert_eq!(views(&h).cam(View3D::Custom1, 640.0, 360.0), c0, "{button:?} {mods:?} {keys:?}");
+        assert_eq!(views(&h).current, View3D::Custom1, "{button:?} {mods:?} {keys:?}");
+    }
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Z held for a drag did not pick the Zoom tool");
+}
+
+/// Z works like Spacebar with the AE + Blender keys: a tap (released with no drag) still picks the
+/// Zoom tool, on its release. With the EffectCraft keys it picks it as it goes down, as before.
+#[test]
+fn a_z_tap_still_picks_the_zoom_tool() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.key_down(Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "held: not yet");
+    h.key_up(Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom, "tapped");
+    let (mut h, _) = harness(1, "effectcraft");
+    h.key_down(Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom, "as it goes down");
+    h.key_up(Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom);
+}
+
+/// A right-click without movement still opens the viewer's menu; an Alt + right-drag dollies
+/// without opening it (DESIGN §6).
+#[test]
+fn a_right_click_still_opens_the_menu() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let c = empty_point(&h, 3);
+    let e0 = eye(&h, View3D::Custom1);
+    drag_with(&mut h, c, c + egui::vec2(0.0, -40.0), PointerButton::Secondary, Modifiers::ALT, &[], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e0, "dollied");
+    assert!(h.state().auto.find("viewer.context.settings").is_none(), "a drag opens no menu");
+    let e1 = eye(&h, View3D::Custom1);
+    // (Press and release one frame apart: a frame is a quarter second here, and a press held
+    // longer than egui's click time is a drag.)
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerMoved(c));
+        h.input_mut().events.push(egui::Event::PointerButton { pos: c, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(h.state().auto.find("viewer.context.settings").is_some(), "a right-click opens the menu");
+    assert_eq!(eye(&h, View3D::Custom1), e1, "and moves nothing");
+}
+
+/// The lock blocks the toolbar's camera tools with the EffectCraft keys too (DESIGN §8), once per
+/// press.
+#[test]
+fn a_locked_view_blocks_the_camera_tools_with_the_effectcraft_keys_too() {
+    let (mut h, _) = harness(1, "effectcraft");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    h.state_mut().session.execute("view.lock", json!({"view": "activeCamera", "value": true})).unwrap();
+    let p0 = pos3(&mut h, cam, "position");
+    h.state_mut().ui.tool = Tool::Dolly;
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(pos3(&mut h, cam, "position"), p0);
+    assert!(h.state().ui.status.contains("locked"), "{}", h.state().ui.status);
+}

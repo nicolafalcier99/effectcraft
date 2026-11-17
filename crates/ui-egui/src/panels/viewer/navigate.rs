@@ -1,0 +1,258 @@
+//! Navigating a 3D view with held keys and mouse buttons: the "After Effects + Blender keys"
+//! choice of Settings ▸ 3D ▸ Navigation (DESIGN §6). In the active pane (a press makes the pane
+//! under the pointer active first, `multiview`) Option + drag on empty space orbits the pane's
+//! view, Space + drag and the middle button pan it, Z held before the press + drag and Alt +
+//! right-drag dolly it, and Shift keeps an orbit or a pan on one direction. The commands carry
+//! `navigate: true`, so the camera layer never moves: an orbit of the Active Camera view makes the
+//! pane's Custom view, and a pan or dolly there slides or magnifies the picture as today. A locked
+//! view (§8), a 2D comp and the "EffectCraft" choice keep today's viewer. The toolbar's camera tools
+//! keep moving the camera layer on the Active Camera view, as in After Effects, but not on a locked
+//! view.
+
+use effectcraft_engine::project::{Comp, ItemId};
+use effectcraft_engine::render::three_d::{View3D, Views3D};
+use egui::{Vec2, vec2};
+use serde_json::json;
+
+use super::{EffectcraftApp, Gesture, Tool, Vw, drag_merge_key, multiview};
+
+/// The status a camera tool dragged in a locked view shows.
+pub(crate) const LOCKED_MSG: &str = "This view is locked";
+
+/// How far (points) a navigation drag with Shift held moves before it picks its one direction.
+const SHIFT_DECIDE: f32 = 4.0;
+
+/// The After Effects + Blender keys are on for `comp`: Settings ▸ 3D ▸ Navigation says so and the
+/// comp has 3D layers (a 2D comp keeps today's viewer whatever the setting).
+pub(crate) fn scheme_on(app: &EffectcraftApp, comp: &Comp) -> bool {
+    app.session.prefs.three_d.navigation == "aeBlender" && comp.has_3d()
+}
+
+/// The view at layout position `pos` of comp `cid` that held keys and mouse buttons navigate.
+/// `None` means "behave exactly as today": the scheme is off, the comp is 2D or the view is locked.
+pub(crate) fn nav_view(app: &EffectcraftApp, cid: ItemId, pos: usize) -> Option<View3D> {
+    if !scheme_on(app, app.session.project.comp(cid)?) {
+        return None;
+    }
+    let v = view_at(app, cid, pos);
+    (!app.session.state.views3d.get(&cid).is_some_and(|vs| vs.is_locked(v))).then_some(v)
+}
+
+/// The view shown at layout position `pos` of comp `cid`.
+fn view_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> View3D {
+    app.session.state.views3d.get(&cid).map_or_else(|| Views3D::default().view_at(pos), |vs| vs.view_at(pos))
+}
+
+fn z_press_id() -> egui::Id {
+    egui::Id::unique("viewer-nav-z-at-press")
+}
+
+/// On the frame a pointer button goes down, remember whether Z is held: only Z held before the
+/// press makes a drag dolly (Z pressed once a layer drag is under way is an axis key, DESIGN §7).
+pub(super) fn note_press(ui: &egui::Ui) {
+    let (pressed, z) = ui.input(|i| (i.pointer.any_pressed(), i.key_down(egui::Key::Z)));
+    if pressed {
+        let z = z && !ui.ctx().egui_wants_keyboard_input();
+        ui.data_mut(|d| d.insert_temp(z_press_id(), z));
+    }
+}
+
+/// Z was held as the button of the drag starting now went down, with the scheme on and no text
+/// being edited: the drag is the Zoom tool's, held. It dollies the view, or on a locked view does
+/// nothing, as a Zoom tool drag does.
+pub(super) fn z_held(app: &EffectcraftApp, ui: &egui::Ui, comp: &Comp) -> bool {
+    scheme_on(app, comp) && app.session.state.text_edit.is_none() && ui.data(|d| d.get_temp::<bool>(z_press_id())).unwrap_or(false)
+}
+
+fn camera_drag(tool: Tool, position: usize, navigate: bool, cursor: [f64; 2]) -> Gesture {
+    Gesture::Camera { tool, cursor, pivot: None, position, shift_axis: None, total: Vec2::ZERO, navigate }
+}
+
+/// The variant of `base`'s camera tool (Orbit, Pan or Dolly) picked in its toolbar slot's fly-out:
+/// held-key navigation turns, pans and dollies the way that tool does (about the cursor, the scene
+/// or the point of interest).
+fn variant(app: &EffectcraftApp, base: Tool) -> Tool {
+    Tool::SLOTS.iter().position(|slot| slot.contains(&base)).and_then(|si| app.ui.slot_tools.get(si).copied()).filter(|t| t.camera_group() == base.camera_group()).unwrap_or(base)
+}
+
+/// The navigation a drag starting now in the pane at `pos` asks for before the tool's own gesture,
+/// wherever the press lands and with any tool: Space pans, Z held since the press (`z`) and Alt +
+/// right-drag dolly. `None` leaves the drag to the tool, as today; so does Space on the Active
+/// Camera view, whose picture the Hand tool slides.
+pub(super) fn held_drag(app: &EffectcraftApp, ui: &egui::Ui, cid: ItemId, pos: usize, space: bool, z: bool, cursor: [f64; 2]) -> Option<Gesture> {
+    let alt_right = ui.input(|i| i.modifiers.alt && i.pointer.secondary_down());
+    let tool = if space {
+        Tool::PanCamera
+    } else if z || alt_right {
+        Tool::Dolly
+    } else {
+        return None;
+    };
+    let view = nav_view(app, cid, pos)?;
+    (tool != Tool::PanCamera || view != View3D::ActiveCamera).then(|| camera_drag(variant(app, tool), pos, true, cursor))
+}
+
+/// Option + drag with the Selection tool on empty space (the press hit no layer, gizmo arrow,
+/// handle, path point, guide, keyframe or track point: the caller tried those first) orbits the
+/// view of the pane at `pos`. The Active Camera view turns into the pane's Custom view.
+pub(super) fn empty_drag(app: &EffectcraftApp, cid: ItemId, pos: usize, mods: egui::Modifiers, cursor: [f64; 2]) -> Option<Gesture> {
+    (mods.alt && nav_view(app, cid, pos).is_some()).then(|| camera_drag(variant(app, Tool::Orbit), pos, true, cursor))
+}
+
+/// The toolbar's Orbit, Pan or Dolly Camera tool dragged in the pane at `pos`: it moves the view,
+/// or the camera layer on the Active Camera view (After Effects). On a locked view it starts
+/// nothing and says so, once per press, whatever the navigation setting (DESIGN §8).
+/// `cursor` is the press in comp pixels: the cursor variants work about the point under it.
+pub(super) fn camera_tool(app: &mut EffectcraftApp, cid: ItemId, pos: usize, tool: Tool, cursor: [f64; 2]) -> Option<Gesture> {
+    if app.session.state.views3d.get(&cid).is_some_and(|vs| vs.is_locked(vs.view_at(pos))) {
+        app.ui.status = crate::i18n::tr(LOCKED_MSG).to_string();
+        return None;
+    }
+    Some(camera_drag(tool, pos, false, cursor))
+}
+
+/// One frame of a `Gesture::Camera` drag: `d` is the pointer's movement this frame. A failed
+/// command ends the gesture with its message, so the status is not set again every frame.
+pub(super) fn drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, g: Gesture, d: Vec2, merge: &str) {
+    let Gesture::Camera { tool, cursor, pivot, position, shift_axis, total, navigate } = g else { return };
+    // Shift keeps an orbit or a pan on one direction; a dolly has only one.
+    let group = tool.camera_group();
+    let (d, shift_axis, total) = if navigate && group != Some(2) { one_direction(d, v.mods.shift, shift_axis, total) } else { (d, shift_axis, total) };
+    let through_camera = navigate && group != Some(0) && view_at(app, v.cid, position) == View3D::ActiveCamera;
+    let done = if through_camera {
+        picture(app, ui, v, tool, d);
+        Ok(None)
+    } else {
+        send(app, Step { tool, pos: position, navigate, cursor, pivot }, d, v.zoom, merge)
+    };
+    match done {
+        Ok(found) => {
+            // The first step's point is kept for the rest of the drag.
+            let pivot = pivot.or(found);
+            ui.data_mut(|m| m.insert_temp(v.gid, Gesture::Camera { tool, cursor, pivot, position, shift_axis, total, navigate }));
+        }
+        Err(e) => {
+            app.ui.status = e;
+            ui.data_mut(|m| m.remove::<Gesture>(v.gid));
+        }
+    }
+}
+
+/// A middle-drag (with Alt or not) in the active pane pans its view; `d` is this frame's movement.
+/// False when it is today's picture pan instead: the scheme is off, the comp is 2D, the view is
+/// locked, or it is the Active Camera view, whose picture slides.
+pub(super) fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, d: Vec2) -> bool {
+    let pos = multiview::active_pos(app, v.cid);
+    if nav_view(app, v.cid, pos).is_none_or(|view| view == View3D::ActiveCamera) {
+        return false;
+    }
+    // Shift's direction, kept from the press on.
+    let id = egui::Id::unique("viewer-nav-middle");
+    let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
+    let (axis, total, pivot) = if pressed { (None, Vec2::ZERO, None) } else { ui.data(|m| m.get_temp::<(Option<bool>, Vec2, Option<[f64; 3]>)>(id)).unwrap_or_default() };
+    let (d, axis, total) = one_direction(d, v.mods.shift, axis, total);
+    let cursor = ui.input(|i| i.pointer.press_origin()).map_or([v.cw as f64 / 2.0, v.ch as f64 / 2.0], |at| v.map.to_comp(at));
+    match send(app, Step { tool: variant(app, Tool::PanCamera), pos, navigate: true, cursor, pivot }, d, v.zoom, &drag_merge_key(ui)) {
+        Ok(found) => ui.data_mut(|m| m.insert_temp(id, (axis, total, pivot.or(found)))),
+        Err(e) => app.ui.status = e,
+    }
+    true
+}
+
+/// What one navigation step moves: the view at layout position `pos`, the way camera tool `tool`
+/// does; `navigate` never edits the camera layer. `cursor` is where the drag began (comp pixels)
+/// and `pivot` the point an earlier step of the drag found.
+#[derive(Clone, Copy)]
+struct Step {
+    tool: Tool,
+    pos: usize,
+    navigate: bool,
+    cursor: [f64; 2],
+    pivot: Option<[f64; 3]>,
+}
+
+/// Move the view at layout position `pos` (the camera layer, for a toolbar tool on the Active
+/// Camera view) by the pointer movement `d`, the way camera tool `tool` does, with today's factors:
+/// an orbit turns 0.4° per point, a pan and a dolly follow the picture's magnification `zoom`.
+/// The point this step worked about comes back, so the drag can keep it.
+fn send(app: &mut EffectcraftApp, step: Step, d: Vec2, zoom: f32, merge: &str) -> Result<Option<[f64; 3]>, String> {
+    let Step { tool, pos, navigate, cursor, pivot } = step;
+    if d == Vec2::ZERO || !d.x.is_finite() || !d.y.is_finite() {
+        return Ok(None);
+    }
+    let Some((id, mode)) = tool.camera_command() else { return Ok(None) };
+    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
+    let mut params = match id {
+        "camera.orbit" => json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4}),
+        "camera.pan" => json!({"dx": dx, "dy": dy}),
+        _ => json!({"amount": -dy * 2.0}),
+    };
+    params["mode"] = json!(mode);
+    params["cursor"] = json!(cursor);
+    if let Some(pv) = pivot {
+        params["point"] = json!(pv);
+    }
+    params["position"] = json!(pos);
+    params["navigate"] = json!(navigate);
+    params["merge"] = json!(merge);
+    let r = app.session.execute(id, params).map_err(|e| e.to_string())?;
+    Ok(r["pivot"].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])))
+}
+
+/// A pan or dolly of the Active Camera view slides or magnifies the picture, today's picture pan
+/// and zoom (DESIGN §6): the view stays through the camera and the camera layer stays put. A dolly
+/// magnifies about where the drag began, by the mouse wheel's factor (dragging up enlarges).
+fn picture(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, tool: Tool, d: Vec2) {
+    if !d.x.is_finite() || !d.y.is_finite() {
+        return;
+    }
+    let viewer = &mut app.ui.viewer;
+    if tool.camera_group() == Some(1) {
+        viewer.pan = [viewer.pan[0] + d.x, viewer.pan[1] + d.y];
+        return;
+    }
+    let Some(at) = ui.input(|i| i.pointer.press_origin()).filter(|_| d.y != 0.0) else { return };
+    let nz = (v.zoom * (-d.y / 300.0).exp()).clamp(0.01, 32.0);
+    let before = v.map.to_comp(at);
+    let origin = at - vec2(before[0] as f32 * nz, before[1] as f32 * nz);
+    let pan = origin + vec2(v.cw * nz / 2.0, v.ch * nz / 2.0) - v.area.center();
+    viewer.zoom = Some(nz);
+    viewer.pan = [pan.x, pan.y];
+}
+
+/// This frame's movement `d` of a navigation drag with Shift (`shift`) kept on one direction:
+/// the one the drag has moved along most once it has moved [`SHIFT_DECIDE`] points with Shift held
+/// (`axis`: `Some(true)` = horizontal; `total` = the movement since Shift went down). Until then it
+/// holds still, and then catches up along that direction. Releasing Shift frees the drag again.
+fn one_direction(d: Vec2, shift: bool, axis: Option<bool>, total: Vec2) -> (Vec2, Option<bool>, Vec2) {
+    let along = |v: Vec2, horizontal: bool| if horizontal { vec2(v.x, 0.0) } else { vec2(0.0, v.y) };
+    if !shift {
+        return (d, None, Vec2::ZERO);
+    }
+    let total = total + d;
+    match axis {
+        Some(horizontal) => (along(d, horizontal), axis, total),
+        None if total.length() >= SHIFT_DECIDE => {
+            let horizontal = total.x.abs() >= total.y.abs();
+            (along(total, horizontal), Some(horizontal), total)
+        }
+        None => (Vec2::ZERO, None, total),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_picks_a_direction_after_four_points_and_catches_up() {
+        let (d, axis, total) = one_direction(vec2(2.0, 1.0), true, None, Vec2::ZERO);
+        assert_eq!((d, axis), (Vec2::ZERO, None), "undecided: holds still");
+        let (d, axis, total) = one_direction(vec2(2.0, 1.0), true, axis, total);
+        assert_eq!((d, axis, total), (vec2(4.0, 0.0), Some(true), vec2(4.0, 2.0)), "decided horizontal, with the held-back movement");
+        let (d, axis, _) = one_direction(vec2(1.0, 5.0), true, axis, total);
+        assert_eq!((d, axis), (vec2(1.0, 0.0), Some(true)), "stays horizontal");
+        assert_eq!(one_direction(vec2(1.0, 5.0), false, axis, total), (vec2(1.0, 5.0), None, Vec2::ZERO), "released: free again");
+        assert_eq!(one_direction(vec2(0.0, -4.0), true, None, Vec2::ZERO).0, vec2(0.0, -4.0), "vertical");
+    }
+}
