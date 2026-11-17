@@ -57,11 +57,37 @@ pub(super) fn note_press(ui: &egui::Ui) {
     }
 }
 
-/// Z was held as the button of the drag starting now went down, with the scheme on and no text
-/// being edited: the drag is the Zoom tool's, held. It dollies the view, or on a locked view does
-/// nothing, as a Zoom tool drag does.
-pub(super) fn z_held(app: &EffectcraftApp, ui: &egui::Ui, comp: &Comp) -> bool {
-    scheme_on(app, comp) && app.session.state.text_edit.is_none() && ui.data(|d| d.get_temp::<bool>(z_press_id())).unwrap_or(false)
+/// Z picks the Zoom tool on its release (a tap), so that held it can dolly the view: the scheme
+/// is on for the active comp and no on-canvas text is being edited (`menus::shortcuts`).
+pub(crate) fn z_taps(app: &EffectcraftApp) -> bool {
+    app.session.state.text_edit.is_none() && app.session.active_comp().is_some_and(|c| scheme_on(app, c))
+}
+
+/// Z was held as the button of the drag starting now went down, while [`z_taps`]: the drag is the
+/// Zoom tool's, held. It dollies the view, or on a locked view does nothing, as a Zoom tool drag
+/// does.
+pub(super) fn z_held(app: &EffectcraftApp, ui: &egui::Ui) -> bool {
+    z_taps(app) && ui.data(|d| d.get_temp::<bool>(z_press_id())).unwrap_or(false)
+}
+
+/// Z is down now while [`z_taps`], outside a text field: it is the Zoom tool held, so a press is
+/// the Zoom tool's, as when Z picked the tool going down.
+fn zoom_key_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    z_taps(app) && ctx.input(|i| i.key_down(egui::Key::Z)) && !ctx.egui_wants_keyboard_input()
+}
+
+/// The tool a press acts with now: the Zoom tool while Z is held as it ([`zoom_key_held`]), else
+/// the selected tool.
+pub(crate) fn tool_for_press(app: &EffectcraftApp, ctx: &egui::Context) -> Tool {
+    if zoom_key_held(app, ctx) { Tool::Zoom } else { app.ui.tool }
+}
+
+/// Spacebar (the Hand tool) or Z ([`zoom_key_held`], the Zoom tool) is held: a press is
+/// navigation's, so the press-time tool actions (the Pen's vertex, the Type tool's text) and the
+/// overlays that take presses (track points, eyedroppers) step aside for it. Asked before the press
+/// too: egui gives a press to what took presses on the pass before.
+pub(crate) fn nav_key_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    crate::panels::space_hand(ctx) || zoom_key_held(app, ctx)
 }
 
 fn camera_drag(tool: Tool, position: usize, navigate: bool, cursor: [f64; 2]) -> Gesture {

@@ -17,6 +17,15 @@ fn eye(h: &Harness<'_, EffectcraftApp>, v: View3D) -> [f64; 3] {
     views(h).cam(v, 640.0, 360.0).eye
 }
 
+fn layer_count(h: &Harness<'_, EffectcraftApp>) -> usize {
+    h.state().session.active_comp().unwrap().layers.len()
+}
+
+fn mask_count(h: &Harness<'_, EffectcraftApp>, layer: u64) -> usize {
+    let comp = h.state().session.active_comp().unwrap();
+    comp.layer(effectcraft_engine::project::LayerId(layer)).unwrap().masks().map_or(0, |m| m.groups().count())
+}
+
 #[test]
 fn option_drag_on_empty_space_orbits_and_on_the_layer_duplicates() {
     let (mut h, solid) = harness(1, "aeBlender");
@@ -256,4 +265,38 @@ fn a_locked_view_blocks_the_camera_tools_with_the_effectcraft_keys_too() {
     drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
     assert_eq!(pos3(&mut h, cam, "position"), p0);
     assert!(h.state().ui.status.contains("locked"), "{}", h.state().ui.status);
+}
+
+/// Z held for a drag is the Zoom tool held from the press on, as Spacebar is the Hand tool: with
+/// the Type tool the press starts no text layer, and the drag dollies.
+#[test]
+fn z_held_with_the_type_tool_dollies_and_makes_no_text_layer() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    h.state_mut().ui.tool = Tool::Type;
+    h.run_steps(2);
+    let (n, e0) = (layer_count(&h), eye(&h, View3D::Custom1));
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[Key::Z], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e0, "dollied");
+    assert_eq!(layer_count(&h), n, "no text layer");
+    assert!(h.state().session.state.text_edit.is_none(), "no text editing");
+}
+
+/// … and with the Pen tool the press places no vertex: no mask, no shape path, nothing to undo.
+#[test]
+fn z_held_with_the_pen_tool_dollies_and_adds_no_mask() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(2);
+    let (n, masks, undo, e0) = (layer_count(&h), mask_count(&h, solid), h.state().session.history.undo.len(), eye(&h, View3D::Custom1));
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[Key::Z], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e0, "dollied");
+    assert_eq!(layer_count(&h), n, "no shape layer");
+    assert_eq!(mask_count(&h, solid), masks, "no mask on the selected layer");
+    assert_eq!(h.state().session.history.undo.len(), undo, "nothing to undo");
 }

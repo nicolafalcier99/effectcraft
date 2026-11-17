@@ -1085,10 +1085,13 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
     navigate::note_press(ui);
+    // Space, or Z with the After Effects + Blender keys, held: the press is navigation's, not the
+    // tool's (the Hand or Zoom tool, held).
+    let nav_key = navigate::nav_key_held(app, &ctx);
     // Pen tool: each press places a vertex (dragging pulls Bezier tangents); pressing on the
     // first vertex closes the path, pressing an open path's last vertex resumes it.
     if app.ui.tool == Tool::Pen
-        && !space_pan
+        && !nav_key
         && resp.hovered()
         && ui.input(|i| i.pointer.primary_pressed())
         && let Some(pos) = ui.input(|i| i.pointer.press_origin())
@@ -1103,7 +1106,7 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         ui.data_mut(|d| d.remove::<Gesture>(egui::Id::unique("viewer-gesture")));
     }
     // On-canvas text editing (Type tool, double-click a text layer) owns its clicks and drags.
-    let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, space_pan);
+    let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, nav_key);
     v.key_hits = key_hits;
     v.motion_frames = motion_frames;
     v.paths = paths;
@@ -1214,7 +1217,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         // After Effects + Blender keys: Z held since the press is the Zoom tool held, and Space, Z
         // or Alt + right-drag navigate the view wherever the press lands.
-        let z = navigate::z_held(app, ui, comp);
+        let z = navigate::z_held(app, ui);
         let tool = if space_pan {
             Tool::Hand
         } else if z {

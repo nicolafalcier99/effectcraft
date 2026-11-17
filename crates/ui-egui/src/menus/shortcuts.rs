@@ -167,13 +167,6 @@ fn z_tap_id() -> egui::Id {
     egui::Id::unique("z-tap")
 }
 
-/// Plain Z works like Spacebar with the After Effects + Blender keys (Settings ▸ 3D ▸ Navigation)
-/// in a comp with 3D layers: held for a viewer drag it dollies the view (DESIGN §6), and a tap
-/// runs its shortcut (the Zoom tool) on the release. Not while on-canvas text editing has the keys.
-fn z_taps(app: &EffectcraftApp) -> bool {
-    app.session.state.text_edit.is_none() && app.session.active_comp().is_some_and(|c| crate::panels::viewer::navigate::scheme_on(app, c))
-}
-
 /// The modifiers held when this frame's input began: the state the last pass ended with, if it
 /// ran this (egui keeps only the state after the frame's events). Records this pass's state.
 pub(super) fn modifiers_at_start(ctx: &egui::Context) -> Option<egui::Modifiers> {
@@ -375,8 +368,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     if ctx.input(|i| i.pointer.any_down()) || crate::framework::widget_has_keyboard(ctx) {
         ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
     }
-    // A drag while Z is held navigates (`z_taps`): its release won't pick the Zoom tool. A click
-    // doesn't count, a tap being a press and release with no drag between.
+    // A drag while Z is held navigates (After Effects + Blender keys): its release won't pick the
+    // Zoom tool. A click doesn't count, a tap being a press and release with no drag between.
     if ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.egui_wants_keyboard_input() {
         ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
@@ -416,14 +409,16 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
-        // Plain Z the same way while `z_taps`; otherwise it runs as it goes down, as before, and a
-        // release is no shortcut.
+        // Plain Z the same way with the After Effects + Blender keys (Settings ▸ 3D ▸ Navigation)
+        // in a comp with 3D layers, outside text editing (`navigate::z_taps`): held for a viewer
+        // drag it dollies the view (DESIGN §6), a tap picks the Zoom tool on the release.
+        // Otherwise it runs as it goes down, as before, and a release is no shortcut.
         if key == egui::Key::Z && (!pressed || !mods.any()) {
             if !pressed {
                 if !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false) {
                     continue;
                 }
-            } else if z_taps(app) {
+            } else if crate::panels::viewer::navigate::z_taps(app) {
                 if app.dialog.is_none() {
                     ctx.data_mut(|d| d.insert_temp(z_tap_id(), true));
                 }
