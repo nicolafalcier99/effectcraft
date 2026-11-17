@@ -159,6 +159,32 @@ fn snapshot() {
     }
 }
 
+/// MV.13: the 4-view layout as a person sees it, with AE + Blender keys: one pane on a saved
+/// preset, one locked pane, and a selected 3D layer showing arrows, rings and scale handles.
+#[test]
+#[ignore = "renders with wgpu; run with --ignored (set EC_SNAPSHOT_DIR to keep PNGs)"]
+fn four_views_look() {
+    let _device = crate::gpu_test::lock();
+    let dir = std::env::var("EC_SNAPSHOT_DIR").ok();
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.execute("comp.open", json!({"comp": "3D Showcase"})).unwrap();
+    s.execute("time.set", json!({"time": 5.0})).unwrap();
+    s.execute("layer.select", json!({"layers": ["Card Blue"]})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "aeBlender"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 25.0, "position": 1})).unwrap();
+    s.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap();
+    s.execute("view.lock", json!({"position": 2, "value": true})).unwrap();
+    s.execute("view.activatePane", json!({"position": 0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_pixels_per_point(1.0).wgpu().build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    let img = h.render_serialized().expect("render");
+    if let Some(d) = &dir {
+        img.save(format!("{d}/ui3d_four_views.png")).unwrap();
+    }
+}
+
 /// Settings ▸ 3D ▸ Extended Viewer: a custom 3D view renders the pasteboard around the comp
 /// frame, and 3D layers reaching past the frame draw pixels there.
 #[test]
