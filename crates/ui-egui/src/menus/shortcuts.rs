@@ -385,7 +385,8 @@ fn drop_stale_z_tap(ctx: &egui::Context) {
 }
 
 /// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs).
-/// While a layer is dragged X, Y and Z are its axis keys (DESIGN §7); Z with a modifier (Cmd+Z)
+/// While a layer is dragged in a comp with 3D layers X, Y and Z are its axis keys (DESIGN §7; in a
+/// 2D comp they keep their shortcuts, §4); Z with a modifier (Cmd+Z)
 /// is no tap, so its release won't pick the Zoom tool; F frames the selected layers in the view
 /// under the pointer with the After Effects + Blender keys.
 fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
@@ -396,7 +397,7 @@ fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mod
         ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
     let axis_key = matches!(key, egui::Key::X | egui::Key::Y | egui::Key::Z) && !mods.command && !mods.ctrl && !mods.alt;
-    if axis_key && crate::panels::viewer::dragging_layers(ctx) {
+    if axis_key && crate::panels::viewer::dragging_layers(app, ctx) {
         return true;
     }
     key == egui::Key::F && !mods.any() && app.dialog.is_none() && crate::panels::viewer::navigate::frame_under_pointer(app, ctx)

@@ -158,6 +158,95 @@ fn two_d_comps_are_unchanged() {
     assert_eq!(h.state().ui.viewer.pan, [30.0, 0.0], "middle-drag pans the picture, as today");
 }
 
+/// Turn the harness's comp 2D: no camera layer, the solid not 3D.
+fn make_2d(h: &mut Harness<'_, EffectcraftApp>, solid: u64) {
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    h.state_mut().session.execute("edit.clear", json!({"layers": [cam]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    assert!(!h.state().session.active_comp().unwrap().has_3d());
+    settle(h);
+}
+
+/// In a comp with no 3D layer, X, Y and Z pressed during a layer drag are what they are in the
+/// official app, under either navigation setting: the drag stays free and each key's shortcut
+/// runs (Y picks the Pan Behind tool, Z the Zoom tool).
+#[test]
+fn in_a_2d_comp_x_y_and_z_during_a_layer_drag_keep_their_shortcuts() {
+    for nav in ["aeBlender", "effectcraft"] {
+        let (mut h, solid) = harness(1, nav);
+        make_2d(&mut h, solid);
+        for (key, tool) in [(Key::X, Tool::Selection), (Key::Y, Tool::PanBehind), (Key::Z, Tool::Zoom)] {
+            h.state_mut().ui.tool = Tool::Selection;
+            h.run_steps(2);
+            let a = centre(&h, &format!("viewer.anchor.{solid}"));
+            let p0 = pos3(&mut h, solid, "position");
+            drag_with(&mut h, a, a + egui::vec2(40.0, 30.0), PointerButton::Primary, Modifiers::NONE, &[], &[key]);
+            let p1 = pos3(&mut h, solid, "position");
+            assert!((p1[0] - p0[0]).abs() > 5.0 && (p1[1] - p0[1]).abs() > 5.0, "{nav} {key:?}: a free drag: {p0:?} -> {p1:?}");
+            assert_eq!(h.state().ui.tool, tool, "{nav} {key:?}: the key's shortcut ran");
+        }
+    }
+}
+
+/// The active pane's accent border is drawn in a comp with 3D layers only: a 2D comp's 4-view
+/// layout looks as in the official app.
+#[test]
+fn a_2d_comp_draws_no_active_pane_border() {
+    let (mut h, solid) = harness(4, "aeBlender");
+    let border = |h: &Harness<'_, EffectcraftApp>| {
+        let [x, y, w, hh] = h.state().auto.find("viewer.pane.3").expect("the active pane").rect;
+        let pane = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, hh));
+        let accent = h.state().tokens.accent;
+        h.output().shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Rect(r) => r.rect.distance_to_pos(pane.min) < 0.5 && (r.rect.max - pane.max).length() < 0.5 && r.stroke.color == accent,
+            _ => false,
+        })
+    };
+    assert!(border(&h), "a 3D comp's active pane has its border");
+    make_2d(&mut h, solid);
+    assert!(!border(&h), "a 2D comp has none");
+}
+
+/// X held since before the press is no axis key (DESIGN §7: pressed after the drag starts): the
+/// drag stays free. Let go and pressed again during the drag, it keeps the drag on X.
+#[test]
+fn x_held_before_the_press_leaves_the_drag_free_until_pressed_again() {
+    for nav in ["aeBlender", "effectcraft"] {
+        let (mut h, solid) = harness(1, nav);
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        settle(&mut h);
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let p0 = pos3(&mut h, solid, "position");
+        drag_with(&mut h, a, a + egui::vec2(40.0, 25.0), PointerButton::Primary, Modifiers::NONE, &[Key::X], &[]);
+        let p1 = pos3(&mut h, solid, "position");
+        assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0, "{nav}: a free drag: {p0:?} -> {p1:?}");
+        // Held from before the press, let go and pressed again mid-drag: on X from then on.
+        settle(&mut h);
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        h.event(egui::Event::PointerMoved(a));
+        h.step();
+        h.key_down(Key::X);
+        h.step();
+        h.event(egui::Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        for (i, k) in [(1, None), (2, None), (3, Some(false)), (4, Some(true)), (5, None), (6, None)] {
+            h.event(egui::Event::PointerMoved(a + egui::vec2(40.0, 25.0) * (i as f32 / 6.0)));
+            match k {
+                Some(true) => h.key_down(Key::X),
+                Some(false) => h.key_up(Key::X),
+                None => {}
+            }
+            h.step();
+        }
+        h.event(egui::Event::PointerButton { pos: a + egui::vec2(40.0, 25.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.key_up(Key::X);
+        h.run_steps(3);
+        let p2 = pos3(&mut h, solid, "position");
+        assert!((p2[0] - p1[0]).abs() > 1.0 && p2[1..] == p1[1..], "{nav}: on X once pressed again: {p1:?} -> {p2:?}");
+    }
+}
+
 // ---- beyond the brief: the controller's rulings for this task
 
 /// On the Active Camera view a dolly (Z held for a drag, Alt + right-drag) magnifies the picture,

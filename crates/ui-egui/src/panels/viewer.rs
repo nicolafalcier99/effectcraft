@@ -54,9 +54,11 @@ fn preset_label(app: &EffectcraftApp, id: u32) -> String {
     if changed { format!("{} \u{2022}", p.name) } else { p.name.clone() }
 }
 
-/// A layer drag (a `Gesture::Move`) is in progress: X, Y and Z are then its axis keys.
-pub(crate) fn dragging_layers(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))).is_some_and(|g| matches!(g, Gesture::Move { .. }))
+/// A layer drag (a `Gesture::Move`) is in progress in a comp with 3D layers: X, Y and Z are then
+/// its axis keys. In a 2D comp they keep their shortcuts, as in the official app (DESIGN §4).
+pub(crate) fn dragging_layers(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    app.session.active_comp().is_some_and(Comp::has_3d)
+        && ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))).is_some_and(|g| matches!(g, Gesture::Move { .. }))
 }
 
 /// Viewer mapping published each frame (for the control channel and other panels).
@@ -309,7 +311,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     phase_tail(app, ui, &ectx, &mut v);
     multiview::active_corners(app, ui, cid);
-    multiview::active_border(app, &ctx, &v.p);
+    multiview::active_border(app, &ctx, &v.p, cid);
 }
 
 fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw<'_>) {
@@ -1116,6 +1118,7 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
     navigate::note_press(ui);
+    note_axis_keys_at_press(ui);
     // Space, or Z with the After Effects + Blender keys, held: the press is navigation's, not the
     // tool's (the Hand or Zoom tool, held).
     let nav_key = navigate::nav_key_held(app, &ctx);
@@ -1543,16 +1546,43 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
 /// position and weights.
 type AxisWeights = (usize, Vec<MoveLayer>);
 
-/// The world axis (0 X, 1 Y, 2 Z) a layer drag is held to: the first of X, Y, Z held down, unless
-/// a text field or on-canvas text editing has the keys or a command key makes it a shortcut.
-fn held_axis(app: &EffectcraftApp, ctx: &egui::Context) -> Option<usize> {
-    if ctx.egui_wants_keyboard_input() || app.session.state.text_edit.is_some() {
+/// The axis keys of a layer drag: X, Y and Z.
+const AXIS_KEYS: [egui::Key; 3] = [egui::Key::X, egui::Key::Y, egui::Key::Z];
+
+/// The egui data key of which axis keys were held as the pointer button went down.
+fn axis_keys_at_press_id() -> egui::Id {
+    egui::Id::unique("viewer-axis-keys-at-press")
+}
+
+/// On the frame a pointer button goes down, remember which of X, Y and Z are held: a key held
+/// since before the press is no axis key for the drag it starts (DESIGN §7: pressed after the drag
+/// starts) until it is let go and pressed again.
+fn note_axis_keys_at_press(ui: &egui::Ui) {
+    let (pressed, held) = ui.input(|i| (i.pointer.any_pressed(), AXIS_KEYS.map(|k| i.key_down(k))));
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(axis_keys_at_press_id(), held));
+    }
+}
+
+/// The world axis (0 X, 1 Y, 2 Z) a layer drag in `comp` is held to: the first of X, Y, Z pressed
+/// since the drag's press and held down. None in a comp with no 3D layer (the keys are their
+/// shortcuts there, DESIGN §4), while a text field or on-canvas text editing has the keys, or when
+/// a command key makes it a shortcut.
+fn held_axis(app: &EffectcraftApp, ctx: &egui::Context, comp: &Comp) -> Option<usize> {
+    if !comp.has_3d() || ctx.egui_wants_keyboard_input() || app.session.state.text_edit.is_some() {
         return None;
     }
-    ctx.input(|i| {
-        let plain = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
-        plain.then(|| [egui::Key::X, egui::Key::Y, egui::Key::Z].iter().position(|k| i.key_down(*k))).flatten()
-    })
+    let (down, plain) = ctx.input(|i| (AXIS_KEYS.map(|k| i.key_down(k)), !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt));
+    // A key held since the press is forgotten once let go, so pressing it again counts.
+    let mut since_press = ctx.data(|d| d.get_temp::<[bool; 3]>(axis_keys_at_press_id())).unwrap_or_default();
+    for (before, now) in since_press.iter_mut().zip(down) {
+        *before = *before && now;
+    }
+    ctx.data_mut(|d| d.insert_temp(axis_keys_at_press_id(), since_press));
+    if !plain {
+        return None;
+    }
+    down.iter().zip(since_press).position(|(now, before)| *now && !before)
 }
 
 /// `layers` with their weights along world (or, `object`, own) axis `axis`, worked out once when the key goes down so
@@ -1610,7 +1640,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let mut d = one_axis(raw, mods.shift);
                 // X, Y or Z held (first of them in that order) keeps the drag on that world axis
                 // (DESIGN §7; the Axes switch picks the world's or the layer's own axes), with no snapping; releasing it returns to the free drag.
-                let layers = match held_axis(app, &ctx) {
+                let layers = match held_axis(app, &ctx, ectx.comp) {
                     Some(axis) => axis_weights(ui, ectx, &layers, axis, map.zoom, app.session.prefs.three_d.axis_space == "object"),
                     None => {
                         ui.data_mut(|dd| dd.remove::<AxisWeights>(egui::Id::unique("viewer-axis-weights")));

@@ -525,9 +525,13 @@ pub(super) fn active_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: I
     pane_corners(app, ui, pos, r, view, false);
 }
 
-/// The active pane's thin accent border while the layout shows more than one pane. Drawn last,
-/// over the pane's picture and overlays.
-pub(super) fn active_border(app: &EffectcraftApp, ctx: &egui::Context, painter: &egui::Painter) {
+/// The active pane's thin accent border while the layout shows more than one pane of comp `cid`,
+/// a comp with 3D layers (a 2D comp's viewer has none, as before). Drawn last, over the pane's
+/// picture and overlays.
+pub(super) fn active_border(app: &EffectcraftApp, ctx: &egui::Context, painter: &egui::Painter, cid: ItemId) {
+    if !app.session.project.comp(cid).is_some_and(|c| c.has_3d()) {
+        return;
+    }
     let Some(shown) = published(ctx).filter(|s| s.panes.len() > 1) else { return };
     if let Some((_, r, _)) = shown.panes.iter().find(|(pos, ..)| *pos == shown.active) {
         painter.rect_stroke(*r, 0.0, Stroke::new(1.5, app.tokens.accent), StrokeKind::Inside);
