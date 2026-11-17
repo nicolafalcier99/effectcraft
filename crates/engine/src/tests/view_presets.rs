@@ -1,0 +1,87 @@
+use crate::Session;
+use effectcraft_render::three_d::View3D;
+use serde_json::json;
+
+fn session(w: u32, h: u32) -> Session {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": w, "height": h, "duration": 2})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s
+}
+fn vs(s: &Session) -> effectcraft_render::three_d::Views3D {
+    s.state.views3d.get(&s.active_comp_id().unwrap()).cloned().unwrap_or_default()
+}
+
+#[test]
+fn lock_toggles_per_view_and_active_camera_starts_locked() {
+    let mut s = session(640, 360);
+    assert_eq!(
+        s.execute("view.lock", json!({})).unwrap()["locked"],
+        json!(true),
+        "toggling the active pane (Active Camera, unlocked like every view) locks it"
+    );
+    assert_eq!(s.execute("view.lock", json!({"position": 0, "value": true})).unwrap()["view"], json!("top"));
+    assert!(vs(&s).is_locked(View3D::Top));
+    s.execute("view.setPaneView", json!({"position": 1, "view": "top"})).unwrap();
+    assert!(vs(&s).is_locked(vs(&s).view_at(1)), "the lock belongs to the view");
+    let top0 = vs(&s).cam(View3D::Top, 640.0, 360.0);
+    s.execute("camera.pan", json!({"dx": 20.0, "dy": 0.0, "position": 0})).unwrap();
+    assert_ne!(vs(&s).cam(View3D::Top, 640.0, 360.0), top0, "scripts and menus still move a locked view (the lock is a viewer-input check)");
+}
+
+#[test]
+fn save_apply_update_rename_delete_a_preset() {
+    let mut s = session(1920, 1080);
+    s.execute("camera.orbit", json!({"yaw": 30.0, "position": 1})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": " Hero ", "position": 1})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_eq!(id, 1);
+    assert_eq!(vs(&s).view_at(1), View3D::Preset(1));
+    assert!(s.execute("view.savePreset", json!({"name": "Hero", "position": 1})).is_err());
+    assert!(s.execute("view.savePreset", json!({"name": "  "})).is_err());
+    assert_eq!(s.execute("view.presets", json!({})).unwrap(), json!([{"id": 1, "name": "Hero"}]));
+    s.execute("camera.orbit", json!({"yaw": 10.0, "position": 1})).unwrap();
+    assert!(vs(&s).is_changed(View3D::Preset(1)));
+    s.execute("view.applyPreset", json!({"id": 1, "position": 1})).unwrap();
+    assert!(!vs(&s).is_changed(View3D::Preset(1)), "picking a preset goes back to its saved angle");
+    s.execute("camera.orbit", json!({"yaw": 10.0, "position": 1})).unwrap();
+    s.execute("view.updatePreset", json!({"position": 1})).unwrap();
+    assert!(!vs(&s).is_changed(View3D::Preset(1)));
+    s.execute("view.renamePreset", json!({"id": 1, "name": "Hero 2"})).unwrap();
+    assert_eq!(s.execute("view.presets", json!({})).unwrap(), json!([{"id": 1, "name": "Hero 2"}]));
+    s.execute("view.deletePreset", json!({"id": 1})).unwrap();
+    assert_eq!(vs(&s).view_at(1), View3D::Default);
+    assert!(s.execute("view.applyPreset", json!({"id": 1})).is_err());
+}
+
+#[test]
+fn preset_ids_are_max_plus_one_and_replace_keeps_the_id() {
+    let mut s = session(640, 360);
+    s.execute("view.savePreset", json!({"name": "A"})).unwrap();
+    s.execute("view.savePreset", json!({"name": "B"})).unwrap();
+    s.execute("view.deletePreset", json!({"id": 1})).unwrap();
+    assert_eq!(s.execute("view.savePreset", json!({"name": "C"})).unwrap()["id"], json!(3));
+    assert_eq!(s.execute("view.savePreset", json!({"name": "B", "replace": true})).unwrap()["id"], json!(2));
+}
+
+#[test]
+fn a_preset_keeps_its_angle_on_another_comp_size() {
+    let mut s = session(1920, 1080);
+    s.execute("view.activatePane", json!({"position": 1})).unwrap();
+    s.execute("view.3d.frontLeft", json!({})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": "FL"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Reel", "width": 1080, "height": 1920, "duration": 2})).unwrap();
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let c = vs(&s).cam(View3D::Preset(id as u32), 1080.0, 1920.0);
+    let fl = effectcraft_render::three_d::camera::default_view_cam(View3D::FrontLeft, 1080.0, 1920.0);
+    for i in 0..3 {
+        assert!((c.eye[i] - fl.eye[i]).abs() < 1e-6 && (c.poi[i] - fl.poi[i]).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn navigation_setting_defaults_to_effectcraft() {
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "threeD.navigation"})).unwrap(), json!("effectcraft"));
+    s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "aeBlender"})).unwrap();
+    assert_eq!(s.prefs.three_d.navigation, "aeBlender");
+}

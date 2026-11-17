@@ -1,0 +1,204 @@
+//! Per-view locks and saved 3D view presets (Settings ▸ 3D ▸ View Presets). A lock is a viewer
+//! input check, so these commands never block `camera.*` or `view.*`. Presets live in the
+//! settings, relative to the comp, so one lands on the same angle in any comp size.
+
+use effectcraft_render::three_d::View3D;
+use effectcraft_render::three_d::camera::ViewCam;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::three_d::{switch_view_at, view_target, views};
+use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, str_p};
+use crate::{EngineError, Result, Session, cmd, query};
+
+/// A saved view: camera in units of `u` (the default camera's zoom for the comp width) around
+/// the comp centre.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewPreset {
+    pub id: u32,
+    pub name: String,
+    pub eye: [f64; 3],
+    pub poi: [f64; 3],
+    pub down: [f64; 3],
+    pub zoom: f64,
+    pub ortho: bool,
+}
+
+fn unit(w: f64) -> f64 {
+    effectcraft_geom::default_camera_zoom(w)
+}
+
+/// The preset's camera in a comp of `w` x `h`.
+pub fn preset_cam(p: &ViewPreset, w: f64, h: f64) -> ViewCam {
+    let u = unit(w);
+    let c = [w / 2.0, h / 2.0, 0.0];
+    let at = |v: [f64; 3]| [c[0] + v[0] * u, c[1] + v[1] * u, c[2] + v[2] * u];
+    ViewCam { eye: at(p.eye), poi: at(p.poi), down: p.down, zoom: if p.ortho { p.zoom } else { p.zoom * u }, ortho: p.ortho }
+}
+
+/// Store `c` (a camera in a comp of `w` x `h`) as a preset.
+pub fn preset_from_cam(id: u32, name: &str, c: &ViewCam, w: f64, h: f64) -> ViewPreset {
+    let u = unit(w);
+    let ctr = [w / 2.0, h / 2.0, 0.0];
+    let rel = |v: [f64; 3]| [(v[0] - ctr[0]) / u, (v[1] - ctr[1]) / u, (v[2] - ctr[2]) / u];
+    ViewPreset { id, name: name.to_string(), eye: rel(c.eye), poi: rel(c.poi), down: c.down, zoom: if c.ortho { c.zoom } else { c.zoom / u }, ortho: c.ortho }
+}
+
+fn comp_wh(s: &Session, cid: effectcraft_project::ItemId) -> Result<(f64, f64)> {
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    Ok((comp.width as f64, comp.height as f64))
+}
+
+fn id_p(p: &Value, cmd: &str) -> Result<u32> {
+    p.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(cmd, "missing `id`"))
+}
+
+fn save_settings(s: &mut Session) {
+    s.prefs_changed();
+    s.save_prefs();
+}
+
+fn find(s: &Session, id: u32) -> Option<usize> {
+    s.prefs.three_d.view_presets.iter().position(|v| v.id == id)
+}
+
+fn lock(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.lock";
+    let cid = comp_id(s, p)?;
+    let v = match str_p(p, "view") {
+        Some(id) => View3D::from_id(id).ok_or_else(|| bad(CMD, format!("unknown view `{id}`")))?,
+        None => view_target(s, cid, p, CMD)?.1,
+    };
+    let vs = views(s, cid);
+    let on = b_p(p, "value").unwrap_or(!vs.is_locked(v));
+    vs.set_locked(v, on);
+    Ok(json!({"view": v.id(), "locked": on}))
+}
+
+/// Show preset `id` at `pos`, going to its saved angle.
+fn show_preset(s: &mut Session, cid: effectcraft_project::ItemId, pos: usize, id: u32, cam: ViewCam) {
+    let v = View3D::Preset(id);
+    let vs = views(s, cid);
+    vs.bases.insert(v, cam);
+    vs.cams.remove(&v);
+    switch_view_at(s, cid, pos, v);
+}
+
+fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.applyPreset";
+    let cid = comp_id(s, p)?;
+    let id = id_p(p, CMD)?;
+    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
+    let (w, h) = comp_wh(s, cid)?;
+    let cam = preset_cam(&s.prefs.three_d.view_presets[i], w, h);
+    let (pos, _) = view_target(s, cid, p, CMD)?;
+    show_preset(s, cid, pos, id, cam);
+    Ok(json!({"view": View3D::Preset(id).id(), "position": pos}))
+}
+
+fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.savePreset";
+    let cid = comp_id(s, p)?;
+    let name = str_p(p, "name").map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return Err(bad(CMD, "name the preset"));
+    }
+    let replace = b_p(p, "replace").unwrap_or(false);
+    let (w, h) = comp_wh(s, cid)?;
+    let (pos, shown) = view_target(s, cid, p, CMD)?;
+    let cam = views(s, cid).cam(shown, w, h);
+    let existing = s.prefs.three_d.view_presets.iter().position(|v| v.name == name);
+    let id = match existing {
+        Some(_) if !replace => return Err(bad(CMD, format!("a preset named “{name}” exists"))),
+        Some(i) => {
+            let id = s.prefs.three_d.view_presets[i].id;
+            s.prefs.three_d.view_presets[i] = preset_from_cam(id, name, &cam, w, h);
+            id
+        }
+        None => {
+            let id = s.prefs.three_d.view_presets.iter().map(|v| v.id).max().unwrap_or(0).saturating_add(1);
+            s.prefs.three_d.view_presets.push(preset_from_cam(id, name, &cam, w, h));
+            id
+        }
+    };
+    // `bases` holds the camera as the setting will give it back, so the pane starts unchanged.
+    let saved = find(s, id).map(|i| preset_cam(&s.prefs.three_d.view_presets[i], w, h)).unwrap_or(cam);
+    show_preset(s, cid, pos, id, saved);
+    save_settings(s);
+    Ok(json!({"id": id}))
+}
+
+fn update_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.updatePreset";
+    let cid = comp_id(s, p)?;
+    let (w, h) = comp_wh(s, cid)?;
+    let (_, shown) = view_target(s, cid, p, CMD)?;
+    let View3D::Preset(id) = shown else {
+        return Err(bad(CMD, "the view is not a saved preset"));
+    };
+    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
+    let cam = views(s, cid).cam(shown, w, h);
+    let name = s.prefs.three_d.view_presets[i].name.clone();
+    s.prefs.three_d.view_presets[i] = preset_from_cam(id, &name, &cam, w, h);
+    let vs = views(s, cid);
+    vs.bases.insert(shown, cam);
+    vs.cams.remove(&shown);
+    save_settings(s);
+    Ok(json!({"id": id}))
+}
+
+fn rename_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.renamePreset";
+    let id = id_p(p, CMD)?;
+    let name = str_p(p, "name").map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return Err(bad(CMD, "name the preset"));
+    }
+    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
+    if s.prefs.three_d.view_presets.iter().any(|v| v.id != id && v.name == name) {
+        return Err(bad(CMD, format!("a preset named “{name}” exists")));
+    }
+    s.prefs.three_d.view_presets[i].name = name.to_string();
+    save_settings(s);
+    Ok(Value::Null)
+}
+
+fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.deletePreset";
+    let id = id_p(p, CMD)?;
+    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
+    s.prefs.three_d.view_presets.remove(i);
+    let v = View3D::Preset(id);
+    for vs in s.state.views3d.values_mut() {
+        for pos in 0..4 {
+            if vs.view_at(pos) == v {
+                vs.set_view_at(pos, View3D::Default);
+            }
+        }
+        if vs.last == v {
+            vs.last = View3D::Default;
+        }
+        vs.cams.remove(&v);
+        vs.bases.remove(&v);
+        vs.locks.remove(&v);
+    }
+    save_settings(s);
+    Ok(Value::Null)
+}
+
+fn list(s: &mut Session, _p: &Value) -> Result<Value> {
+    Ok(json!(s.prefs.three_d.view_presets.iter().map(|v| json!({"id": v.id, "name": v.name})).collect::<Vec<_>>()))
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!("view.lock", "Lock 3D View", [], None, "{view?, position?: 0..3, value?: bool (toggles without it), comp?} → {view, locked}", has_comp, lock),
+        cmd!("view.applyPreset", "Apply View Preset", [], None, "{id, position?: 0..3, comp?} → {view, position}", has_comp, apply_preset),
+        cmd!("view.savePreset", "Save View Preset", [], None, "{name, position?: 0..3, replace?: bool, comp?} → {id}", has_comp, save_preset),
+        cmd!("view.updatePreset", "Update View Preset", [], None, "{position?: 0..3, comp?} → {id}", has_comp, update_preset),
+        cmd!("view.renamePreset", "Rename View Preset", [], None, "{id, name}", always, rename_preset),
+        cmd!("view.deletePreset", "Delete View Preset", [], None, "{id}", always, delete_preset),
+        query!("view.presets", "View Presets", "{} → [{id, name}] in saved order", list),
+    ]
+}

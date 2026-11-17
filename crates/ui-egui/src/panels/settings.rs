@@ -76,6 +76,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
             Item::MemoryUse => memory_use_ui(app, ui, t),
             Item::Models(task) => models_ui(app, ui, t, acts, task),
             Item::PluginLibrary => library_ui(app, ui, t, acts),
+            // Drawn by the view-presets list (a later task); nothing to show here yet.
+            Item::ViewPresets => {}
             Item::AudioDevices { key } => {
                 let devices: Vec<String> = app.hooks.audio_devices.as_ref().map(|f| f()).unwrap_or_default();
                 let sel = get(key).as_str().unwrap_or("").to_string();

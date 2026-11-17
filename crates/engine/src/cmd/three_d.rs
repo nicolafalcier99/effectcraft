@@ -307,7 +307,7 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------------------------------------------------------------- 3D views
 
-fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
+pub(super) fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
     s.state.views3d.entry(cid).or_default()
 }
 
@@ -318,7 +318,7 @@ fn view_p(p: &Value, cmd: &str) -> Result<View3D> {
 }
 
 /// Choose the view of layout position `pos`; nothing changes when it already shows `v`.
-fn switch_view_at(s: &mut Session, cid: ItemId, pos: usize, v: View3D) {
+pub(super) fn switch_view_at(s: &mut Session, cid: ItemId, pos: usize, v: View3D) {
     let vs = views(s, cid);
     if vs.view_at(pos) != v {
         vs.set_view_at(pos, v);
@@ -332,7 +332,7 @@ fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
 }
 
 /// The layout position a camera command acts on: `position` (0 to 3), else the active one.
-fn view_target(s: &mut Session, cid: ItemId, p: &Value, cmd: &str) -> Result<(usize, View3D)> {
+pub(super) fn view_target(s: &mut Session, cid: ItemId, p: &Value, cmd: &str) -> Result<(usize, View3D)> {
     let vs = views(s, cid);
     match p.get("position").filter(|v| !v.is_null()) {
         None => Ok((vs.active(), vs.current)),

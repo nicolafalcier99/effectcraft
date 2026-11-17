@@ -246,6 +246,10 @@ page!(ThreeD {
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
     realtime_shadows: bool = true,
+    /// Viewer navigation: `effectcraft` or `aeBlender` (After Effects + Blender keys).
+    navigation: String = "effectcraft".into(),
+    /// Saved 3D view presets, in saved order.
+    view_presets: Vec<crate::cmd::view_presets::ViewPreset> = Vec::new(),
 });
 
 page!(

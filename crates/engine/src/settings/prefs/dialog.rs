@@ -59,6 +59,8 @@ pub enum Item {
     /// The Plug-in Library (`library.*`): the community catalog's packages, installed ones,
     /// install / update / remove.
     PluginLibrary,
+    /// Nick's saved view presets: rename, delete (`view.presets`, `view.renamePreset`, `view.deletePreset`).
+    ViewPresets,
 }
 
 /// One page of the Settings dialog.
@@ -339,6 +341,8 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.showReferenceAxes", "Show 3D Reference Axes", B, true),
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
+                s("threeD.navigation", "Navigation", Kind::Choice(&[("EffectCraft", "effectcraft"), ("After Effects + Blender keys", "aeBlender")]), true),
+                ViewPresets,
             ],
         },
         Page {
@@ -447,6 +451,7 @@ pub fn pages_json() -> Value {
                     Item::MemoryUse => json!({"memoryUse": "help.systemInfo → caches.budget / caches.inUse (what EffectCraft's caches may use, and use now)"}),
                     Item::BrowserStorage => json!({"browserStorage": "storage.info / storage.persist / storage.clear (web app)"}),
                     Item::PluginLibrary => json!({"pluginLibrary": "library.list / library.refresh / library.install / library.update / library.uninstall"}),
+                    Item::ViewPresets => json!({"viewPresets": "view.presets / view.renamePreset / view.deletePreset"}),
                     Item::Models(task) => {
                         let p = if *task == effectcraft_segment::Task::Face { "face" } else { "roto" };
                         json!({"models": format!("{p}.models / {p}.model.select / {p}.model.download / {p}.model.install / {p}.model.remove"), "key": format!("{p}.model")})
