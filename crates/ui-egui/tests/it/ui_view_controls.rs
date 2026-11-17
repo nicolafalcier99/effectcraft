@@ -254,3 +254,42 @@ fn the_settings_name_field_follows_a_rename_made_elsewhere() {
     h.run_steps(3);
     assert_eq!(label_of(&h, &field), "Hero 2");
 }
+
+#[test]
+fn the_layout_buttons_switch_between_one_two_and_four_views() {
+    let (mut h, _) = harness(1, "effectcraft");
+    let (first, last) = (views(&h).view_at(0), views(&h).view_at(3));
+    click_id(&mut h, "viewer.layout.4");
+    settle(&mut h);
+    assert_eq!(h.state().session.state.view_layout, 4);
+    for p in 0..4 {
+        assert!(h.state().auto.find(&format!("viewer.pane.{p}")).is_some(), "pane {p} is registered");
+    }
+    click_id(&mut h, "viewer.layout.2");
+    settle(&mut h);
+    assert_eq!(h.state().session.state.view_layout, 2);
+    click_id(&mut h, "viewer.layout.1");
+    settle(&mut h);
+    assert_eq!(h.state().session.state.view_layout, 1);
+    assert_eq!((views(&h).view_at(0), views(&h).view_at(3)), (first, last), "switching keeps every pane's view");
+}
+
+#[test]
+fn the_layout_buttons_show_in_2d_comps_too() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    let cam = h
+        .state()
+        .session
+        .active_comp_id()
+        .and_then(|c| h.state().session.project.comp(c).and_then(|c| c.layers.iter().find(|l| l.id.0 != solid).map(|l| l.id.0)))
+        .unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [cam]})).unwrap();
+    h.state_mut().session.execute("edit.clear", json!({})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find("viewer.view3d").is_none(), "this is a 2D comp");
+    assert!(h.state().auto.find("viewer.layout.1").is_some());
+    click_id(&mut h, "viewer.layout.4");
+    settle(&mut h);
+    assert_eq!(h.state().session.state.view_layout, 4);
+}
