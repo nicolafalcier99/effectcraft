@@ -236,3 +236,18 @@ fn picking_a_preset_from_the_menu_applies_it_and_settings_renames_it() {
     h.run_steps(3);
     assert_eq!(preset_names(&h), ["Wide"]);
 }
+
+/// A rename made elsewhere (the control channel) shows in the Settings field that is not being edited.
+#[test]
+fn the_settings_name_field_follows_a_rename_made_elsewhere() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let id = h.state_mut().session.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap()["id"].as_u64().unwrap();
+    h.state_mut().session.execute("prefs.open", json!({"page": "3d"})).unwrap();
+    settle(&mut h);
+    h.run_steps(4);
+    let field = format!("settings.3d.viewPresets.{id}.name");
+    assert_eq!(label_of(&h, &field), "Hero");
+    h.state_mut().session.execute("view.renamePreset", json!({"id": id, "name": "Hero 2"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(label_of(&h, &field), "Hero 2");
+}

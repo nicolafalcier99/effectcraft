@@ -93,9 +93,13 @@ pub fn settings_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for (id, name) in presets {
         ui.horizontal(|ui| {
             let draft_id = egui::Id::unique(("view-preset-name", id));
-            let mut text = ui.ctx().data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| name.clone());
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(240.0));
-            app.auto.add(&format!("settings.3d.viewPresets.{id}.name"), r.rect, &name);
+            let field_id = egui::Id::unique(("view-preset-field", id));
+            // The typed draft only exists while the field is being edited; otherwise it shows the
+            // preset's current name, whatever changed it.
+            let editing = ui.memory(|m| m.has_focus(field_id));
+            let mut text = if editing { ui.ctx().data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| name.clone()) } else { name.clone() };
+            let r = ui.add(egui::TextEdit::singleline(&mut text).id(field_id).desired_width(240.0));
+            app.auto.add(&format!("settings.3d.viewPresets.{id}.name"), r.rect, &text);
             if r.lost_focus() {
                 ui.ctx().data_mut(|d| d.remove::<String>(draft_id));
                 if text.trim() != name {
@@ -104,8 +108,10 @@ pub fn settings_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                         Err(e) => app.ui.status = e.to_string(),
                     }
                 }
-            } else {
+            } else if r.has_focus() {
                 ui.ctx().data_mut(|d| d.insert_temp(draft_id, text));
+            } else {
+                ui.ctx().data_mut(|d| d.remove::<String>(draft_id));
             }
             let r = ui.button(tr("Delete"));
             app.auto.add(&format!("settings.3d.viewPresets.{id}.delete"), r.rect, "Delete");
