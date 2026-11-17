@@ -77,26 +77,24 @@ pub(super) fn aux_views(
         let (key, img) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, cam);
         // A pane keeps drawing its last picture until the frame it asked for lands.
         let id = egui::Id::unique(("viewer-aux", pos));
-        let cached: Option<(FrameKey, egui::TextureHandle)> = ctx.data(|d| d.get_temp(id));
-        let drawn = match (img, cached) {
-            (Some(_), Some((k, tex))) if k == key => Some((k, tex)),
-            (Some(img), cached) => match pane_image(app, img) {
-                Some(ci) => {
-                    let tex = crate::frames::load_fitted(&ctx, format!("viewer-aux-{pos}"), ci, egui::TextureOptions::LINEAR);
-                    ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
-                    Some((key, tex))
-                }
-                None => cached,
-            },
-            (None, cached) => cached,
-        };
-        multiview::note_shown(&ctx, pos, drawn.as_ref().map(|(k, _)| *k));
-        let tex = drawn.map(|(_, t)| t);
+        let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+        if let Some(img) = img
+            && pane_step(key, pic.drawn.as_ref().map(|(k, _)| *k), pic.failed) == PaneStep::Convert
+        {
+            match pane_texture(app, &ctx, pos, img, pic.drawn.as_ref().map(|(_, t)| t)) {
+                Some(t) => pic.drawn = Some((key, t)),
+                // Not retried every UI frame: the next try waits for a different frame.
+                None => pic.failed = Some(key),
+            }
+            ctx.data_mut(|d| d.insert_temp(id, pic.clone()));
+        }
+        multiview::note_shown(&ctx, pos, pic.drawn.as_ref().map(|(k, _)| *k));
+        let tex = pic.drawn.map(|(_, t)| t.id());
         let pp = p.with_clip_rect(inner);
         let b = comp.background;
         pp.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
         if let Some(tex) = &tex {
-            pp.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            pp.image(*tex, cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
         pp.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         if share && app.ui.viewer.safe_margins {
@@ -133,16 +131,64 @@ pub(super) fn aux_views(
     main
 }
 
-/// A side pane's frame as pixels: CPU frames as they are, half-float and GPU frames converted
-/// (a GPU frame is read back; `None` when that fails).
-fn pane_image(app: &EffectcraftApp, img: crate::frames::FrameImage) -> Option<egui::ColorImage> {
+/// What a side pane drew last: the frame's key and its texture, and the key of a frame that could not be shown.
+#[derive(Clone, Default)]
+struct PanePicture {
+    drawn: Option<(FrameKey, PaneTex)>,
+    failed: Option<FrameKey>,
+}
+
+/// A side pane's texture: pixels uploaded to egui, or a GPU frame registered as a native
+/// egui-wgpu texture (no readback). The id of a GPU texture stays the pane's while it is updated.
+#[derive(Clone)]
+enum PaneTex {
+    Cpu(egui::TextureHandle),
+    /// The frame is held so its texture outlives the registration.
+    Gpu(egui::TextureId, #[allow(dead_code)] std::sync::Arc<effectcraft_gpu::DisplayFrame>),
+}
+
+impl PaneTex {
+    fn id(&self) -> egui::TextureId {
+        match self {
+            PaneTex::Cpu(h) => h.id(),
+            PaneTex::Gpu(id, _) => *id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PaneStep {
+    /// Draw what the pane has.
+    Keep,
+    /// Make a texture of the new frame.
+    Convert,
+}
+
+/// Whether a pane makes a texture of the frame `wanted` now: when it landed, is not
+/// drawn already (`drawn`) and did not fail to show before (`failed`: tried once per frame).
+fn pane_step(wanted: FrameKey, drawn: Option<FrameKey>, failed: Option<FrameKey>) -> PaneStep {
+    if drawn == Some(wanted) || failed == Some(wanted) { PaneStep::Keep } else { PaneStep::Convert }
+}
+
+/// The texture of a side pane's frame `img`; `old` is the pane's last texture (a GPU one is updated in place).
+/// CPU frames are uploaded; GPU frames become native egui-wgpu textures, never read back.
+fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: crate::frames::FrameImage, old: Option<&PaneTex>) -> Option<PaneTex> {
     use crate::frames::FrameImage;
     match crate::panels::viewers::cpu_passive_image(app, img, None) {
-        FrameImage::Cpu(c) => Some((*c).clone()),
+        FrameImage::Cpu(c) => Some(PaneTex::Cpu(crate::frames::load_fitted(ctx, format!("viewer-aux-{pos}"), (*c).clone(), egui::TextureOptions::LINEAR))),
         FrameImage::Gpu(f) => {
-            let bytes = app.gpu.as_ref()?.read_display(&f)?;
-            let px = bytes.as_chunks::<4>().0.iter().map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
-            Some(egui::ColorImage::new([f.width as usize, f.height as usize], px))
+            let rs = app.wgpu.as_ref()?;
+            let view = f.texture.create_view(&Default::default());
+            let sampler = || super::zoom_sampler(true);
+            let mut ren = rs.renderer.write();
+            let id = match old {
+                Some(PaneTex::Gpu(id, _)) => {
+                    ren.update_egui_texture_from_wgpu_texture_with_sampler_options(&rs.device, &view, sampler(), *id);
+                    *id
+                }
+                _ => ren.register_native_texture_with_sampler_options(&rs.device, &view, sampler()),
+            };
+            Some(PaneTex::Gpu(id, f))
         }
         FrameImage::CpuF16(_) => None,
     }
@@ -267,5 +313,28 @@ pub(crate) fn checker(p: &egui::Painter, r: Rect) {
         }
         y += s;
         row += 1;
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+
+    fn key(frame: i64) -> FrameKey {
+        FrameKey { revision: 1, content: 2, comp: 3, frame, scale: 1000, view: 5, opts: 6 }
+    }
+
+    #[test]
+    fn a_new_frame_is_converted_once() {
+        assert_eq!(pane_step(key(1), None, None), PaneStep::Convert);
+        assert_eq!(pane_step(key(1), Some(key(0)), None), PaneStep::Convert);
+        assert_eq!(pane_step(key(1), Some(key(1)), None), PaneStep::Keep);
+    }
+
+    #[test]
+    fn a_frame_that_failed_is_not_tried_every_ui_frame() {
+        assert_eq!(pane_step(key(1), Some(key(0)), Some(key(1))), PaneStep::Keep);
+        // A different frame is tried again.
+        assert_eq!(pane_step(key(2), Some(key(0)), Some(key(1))), PaneStep::Convert);
     }
 }
