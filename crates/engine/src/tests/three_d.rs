@@ -706,3 +706,48 @@ fn custom_start_equals_what_an_unstored_fixed_view_shows_on_a_non_square_comp() 
         assert_eq!(vs3d(&s).bases[&View3D::Scratch(pos as u8)], start, "{v:?}: the pane must not jump when it turns Custom");
     }
 }
+
+/// Orbiting the Top or Bottom pane sideways turns its picture about the middle, and the Custom view
+/// it makes stays the right way up: once off the pole the screen's down stays within 90° of the
+/// world's down (+Y), through more sideways orbits and tilts to eye level and back. The pane's
+/// starting camera stays the flat view's own, so Reset 3D View goes back to it exactly.
+#[test]
+fn a_sideways_orbit_of_top_or_bottom_turns_the_picture_and_never_turns_it_upside_down() {
+    let (w, h) = (640.0, 360.0);
+    // Pitch toward eye level: up from Top (looking down), down from Bottom (looking up).
+    for (flat, toward_level) in [(View3D::Top, 1.0), (View3D::Bottom, -1.0)] {
+        let mut s = session();
+        s.execute("view.layout", json!({"views": 4})).unwrap();
+        s.execute("view.setPaneView", json!({"position": 0, "view": flat.id()})).unwrap();
+        let shown = |s: &Session| {
+            let vs = vs3d(s);
+            vs.cam(vs.view_at(0), w, h).state()
+        };
+        // The screen angle of the comp's X axis, from the comp centre toward its right edge.
+        let x_axis = |s: &Session| {
+            let c = shown(s);
+            let a = c.project(w, h, effectcraft_geom::vec3(w / 2.0, h / 2.0, 0.0)).unwrap();
+            let b = c.project(w, h, effectcraft_geom::vec3(w / 2.0 + 100.0, h / 2.0, 0.0)).unwrap();
+            (b.y - a.y).atan2(b.x - a.x).to_degrees()
+        };
+        let before = x_axis(&s);
+        let turn = |s: &Session| (x_axis(s) - before + 540.0).rem_euclid(360.0) - 180.0;
+        s.execute("camera.orbit", json!({"yaw": 90.0, "pitch": 0.0, "position": 0})).unwrap();
+        assert_eq!(vs3d(&s).view_at(0), View3D::Scratch(0), "{flat:?}");
+        let turned = turn(&s);
+        assert!((turned.abs() - 90.0).abs() < 3.0, "{flat:?}: a 90° sideways orbit turns the picture a quarter turn, not {turned}°");
+        // A tilt alone leaves the pole without turning the picture.
+        let mut tilted = session();
+        tilted.execute("view.layout", json!({"views": 4})).unwrap();
+        tilted.execute("view.setPaneView", json!({"position": 0, "view": flat.id()})).unwrap();
+        tilted.execute("camera.orbit", json!({"yaw": 0.0, "pitch": 5.0 * toward_level, "position": 0})).unwrap();
+        assert!(turn(&tilted).abs() < 1.0, "{flat:?}: a tilt turned the picture {}°", turn(&tilted));
+        for (yaw, pitch) in [(0.0, 60.0), (90.0, 0.0), (0.0, 29.0), (135.0, 0.0), (0.0, -80.0), (-200.0, 0.0)] {
+            s.execute("camera.orbit", json!({"yaw": yaw, "pitch": pitch * toward_level, "position": 0})).unwrap();
+            let down = shown(&s).down();
+            assert!(down.y > 0.0, "{flat:?} after yaw {yaw} pitch {pitch}: the screen's down {down:?} is more than 90° from the world's");
+        }
+        let start = effectcraft_render::three_d::camera::persp_from(&vs3d(&s).cam(flat, w, h), w);
+        assert_eq!(vs3d(&s).bases[&View3D::Scratch(0)], start, "{flat:?}: the starting camera is the flat view's");
+    }
+}

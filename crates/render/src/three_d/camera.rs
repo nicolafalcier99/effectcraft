@@ -759,6 +759,37 @@ impl Views3D {
 
 // ---------------------------------------------------------------- camera tools
 
+/// The horizontal direction (sin a, 0, −cos a) of azimuth `a` degrees, as [`Rig::orbit`] measures
+/// it: 0 toward −Z, growing toward +X.
+fn azimuth_dir(a: f64) -> Vec3 {
+    let (s, c) = a.to_radians().sin_cos();
+    vec3(s, 0.0, -c)
+}
+
+/// `v` turned `deg` degrees about world Y, the way [`Rig::orbit`]'s azimuth grows.
+fn turn_about_y(v: Vec3, deg: f64) -> Vec3 {
+    let (s, c) = deg.to_radians().sin_cos();
+    vec3(v.x * c - v.z * s, v.y, v.x * s + v.z * c)
+}
+
+/// `v` turned `deg` degrees in the vertical plane of azimuth `az`, the way [`Rig::orbit`]'s pitch
+/// grows: from that azimuth's horizontal direction toward +Y.
+fn tilt(v: Vec3, az: f64, deg: f64) -> Vec3 {
+    let (e1, e2) = (azimuth_dir(az), vec3(0.0, 1.0, 0.0));
+    let e3 = e1.cross(e2);
+    let (a, b) = (v.dot(e1), v.dot(e2));
+    let (s, c) = deg.to_radians().sin_cos();
+    e1 * (a * c - b * s) + e2 * (a * s + b * c) + e3 * v.dot(e3)
+}
+
+/// The azimuth an eye straight above (`off_y` < 0) or below the point of interest leaves along,
+/// so the picture tilts the way its screen's down (`down`, horizontal there) points: above, the
+/// eye moves toward the screen's bottom edge; below, away from it (0 for Top and Bottom).
+fn pole_azimuth(down: Vec3, off_y: f64) -> f64 {
+    let h = if off_y < 0.0 { down } else { -down };
+    if h.x.hypot(h.z) > 1e-9 { h.x.atan2(-h.z).to_degrees() } else { 0.0 }
+}
+
 /// A camera as edited by the tools: position, point of interest, zoom (two-node form).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rig {
@@ -789,21 +820,28 @@ impl Rig {
         [self.eye, self.poi].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) && self.zoom.is_finite()
     }
     /// Orbit the eye around the point of interest: `yaw` about world Y, `pitch` about the
-    /// camera's right axis (degrees). Pitch is limited short of straight up/down.
+    /// camera's right axis (degrees). Pitch is limited short of straight up/down. The screen's
+    /// down direction turns with the eye, so the picture keeps its roll: a view looking straight
+    /// down or up (Top, Bottom) turns about its middle with a sideways orbit and comes to eye
+    /// level the right way up.
     pub fn orbit(&mut self, yaw: f64, pitch: f64) {
         if self.ortho {
             return;
         }
         let off = self.eye - self.poi;
         let dist = off.length().max(1e-6);
+        let (_, _, down) = self.frame();
         let cur_pitch = (off.y / dist).clamp(-1.0, 1.0).asin().to_degrees();
         let new_pitch = (cur_pitch + pitch).clamp(-89.0, 89.0);
         let horiz = vec3(off.x, 0.0, off.z);
         let hl = horiz.length();
-        let az = if hl > 1e-9 { off.x.atan2(-off.z).to_degrees() } else { 0.0 } + yaw;
+        let from = if hl > 1e-9 { off.x.atan2(-off.z).to_degrees() } else { pole_azimuth(down, off.y) };
+        let az = from + yaw;
         let (sp, cp) = new_pitch.to_radians().sin_cos();
         let (sa, ca) = az.to_radians().sin_cos();
         self.eye = self.poi + vec3(sa * cp, sp, -ca * cp) * dist;
+        // The same turn as the eye's: about world Y, then in the eye's vertical plane.
+        self.down = tilt(turn_about_y(down, yaw), az, new_pitch - cur_pitch);
     }
     /// Pan in the image plane by (`dx`, `dy`) comp pixels (as seen at the point of interest).
     pub fn pan(&mut self, dx: f64, dy: f64) {
@@ -853,6 +891,8 @@ impl Rig {
         let turn = |v: Vec3| rotate_about(rotate_about(v, axis, pitch), up, -yaw);
         self.eye = pivot + turn(self.eye - pivot);
         self.poi = pivot + turn(self.poi - pivot);
+        // The screen's down turns with the eye, so an orbit from Top or Bottom keeps the picture the right way up.
+        self.down = turn(self.down);
     }
     /// Pan Under Cursor: move the camera in its image plane so the world point `at` (the point
     /// under the cursor) follows the drag of (`dx`, `dy`) comp pixels. Falls back to [`Rig::pan`]

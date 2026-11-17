@@ -705,7 +705,8 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
         let mut r = Rig::from_view(&vc);
         let pivot = tool_pivot(s, cid, p, mode, &vc.state(), r.poi, t);
         apply(&mut r, false, pivot, mode);
-        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), zoom: r.zoom, ..vc };
+        // (an orbit turns the screen's down with the eye)
+        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), down: camera::arr(r.down), zoom: r.zoom, ..vc };
         views(s, cid).cams.insert(cur, nc);
         return Ok(json!({"view": cur.id(), "position": pos, "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
     }
