@@ -1,0 +1,318 @@
+//! The 3D gizmo's rotation rings and scale handles (DESIGN §7), in every pane: a ring turns the
+//! layer's X, Y or Z Rotation about its anchor point, a scale handle scales one axis (Shift: all
+//! three), each drag one undo step. A press takes the arrows first, then the scale handles, then
+//! the rings, then the box handles and the layer itself.
+
+use effectcraft_engine::render::three_d::View3D;
+use effectcraft_ui_egui::EffectcraftApp;
+use egui::{Modifiers, PointerButton, Pos2, Vec2};
+use egui_kittest::Harness;
+use serde_json::json;
+
+use crate::ui_multiview::{centre, drag_with, harness, pos3, settle, views};
+
+/// The value of the scalar property `transform/{prop}` of `layer`.
+fn rot(h: &mut Harness<'_, EffectcraftApp>, layer: u64, prop: &str) -> f64 {
+    h.state_mut().session.execute("prop.get", json!({"layer": layer, "path": format!("transform/{prop}")})).unwrap()["value"].as_f64().unwrap()
+}
+
+fn layer_count(h: &Harness<'_, EffectcraftApp>) -> usize {
+    h.state().session.active_comp().unwrap().layers.len()
+}
+
+/// `v` turned a quarter turn clockwise on screen (y points down).
+fn clockwise(v: Vec2) -> Vec2 {
+    egui::vec2(-v.y, v.x)
+}
+
+/// The screen angle of `v` in degrees (clockwise from the right, y pointing down).
+fn angle(v: Vec2) -> f64 {
+    (v.y as f64).atan2(v.x as f64).to_degrees()
+}
+
+fn has(h: &Harness<'_, EffectcraftApp>, id: &str) -> bool {
+    h.state().auto.find(id).is_some()
+}
+
+#[test]
+fn the_z_ring_turns_rotation_only_in_one_undo_step() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let around = a + (ring - a).rot90();
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, ring, around, egui::PointerButton::Primary, egui::Modifiers::NONE, &[], &[]);
+    let r = h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": "transform/rotation"})).unwrap()["value"].as_f64().unwrap();
+    assert!(r.abs() > 20.0, "turned {r}");
+    assert_eq!(pos3(&mut h, solid, "position"), p0, "did not move");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": "transform/rotation"})).unwrap()["value"].as_f64().unwrap(), 0.0);
+}
+
+#[test]
+fn a_scale_handle_scales_one_axis_and_shift_scales_all() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let out = x + (x - a).normalized() * 36.0;
+    drag_with(&mut h, x, out, egui::PointerButton::Primary, egui::Modifiers::NONE, &[], &[]);
+    let s = pos3(&mut h, solid, "scale");
+    assert!(s[0] > 130.0 && s[1] == 100.0 && s[2] == 100.0, "{s:?}");
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    drag_with(&mut h, x, x + (x - a).normalized() * 36.0, egui::PointerButton::Primary, egui::Modifiers::SHIFT, &[], &[]);
+    let s2 = pos3(&mut h, solid, "scale");
+    assert!(s2[1] > 100.0 && s2[2] > 100.0, "{s2:?}");
+}
+
+#[test]
+fn arrows_still_win_over_rings() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.x"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, x, x + egui::vec2(30.0, 0.0), egui::PointerButton::Primary, egui::Modifiers::NONE, &[], &[]);
+    assert_ne!(pos3(&mut h, solid, "position")[0], p0[0]);
+    assert_eq!(h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": "transform/rotationX"})).unwrap()["value"].as_f64().unwrap(), 0.0);
+}
+
+// ---- beyond the brief
+
+/// The Y and Z rings cross the X axis 45 points out, on the X arrow (60 points): a press there
+/// takes the arrow. Mirrored through the anchor point, where there is no arrow, the same press
+/// takes a ring.
+#[test]
+fn where_a_ring_crosses_an_arrow_the_arrow_wins() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let along = (centre(&h, &format!("viewer.gizmo.{solid}.x")) - a) * 0.75;
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a + along, a + along * 1.75, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let p1 = pos3(&mut h, solid, "position");
+    assert!(p1[0] - p0[0] > 5.0 && p1[1] == p0[1] && p1[2] == p0[2], "moved along X: {p0:?} -> {p1:?}");
+    for r in ["rotationX", "rotationY", "rotation"] {
+        assert_eq!(rot(&mut h, solid, r), 0.0, "{r}");
+    }
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, a - along, a + clockwise(-along), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(pos3(&mut h, solid, "position"), p0, "the ring turns, it does not move");
+    let turned = rot(&mut h, solid, "rotationY").abs() + rot(&mut h, solid, "rotation").abs();
+    assert!(turned > 20.0, "a ring took the mirrored press: {turned}");
+}
+
+/// A ring and a scale handle come before the box handles under them. At 100% in the Default view
+/// a 200 px layer at 45% has its top edge's handle on the rings (45 points out), and at 30% its
+/// right edge's handle on the X scale handle (the arrow is then 18 points, the handle 12 beyond).
+#[test]
+fn rings_and_scale_handles_win_over_the_box_handles_under_them() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [45.0, 45.0, 100.0]})).unwrap();
+    h.state_mut().ui.viewer.zoom = Some(1.0);
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let top = centre(&h, &format!("viewer.handle.{solid}.4"));
+    assert!((top.distance(a) - 45.0).abs() < 1.0, "the top edge's handle is 45 points up: {}", top.distance(a));
+    drag_with(&mut h, top, a + clockwise(top - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(pos3(&mut h, solid, "scale"), vec![45.0, 45.0, 100.0], "not scaled by the box handle");
+    let turned = rot(&mut h, solid, "rotationX").abs() + rot(&mut h, solid, "rotation").abs();
+    assert!(turned > 20.0, "a ring turned it: {turned}");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [30.0, 30.0, 100.0]})).unwrap();
+    settle(&mut h);
+    let right = centre(&h, &format!("viewer.handle.{solid}.5"));
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    assert!(right.distance(x) < 1.5, "the right edge's handle is under the X scale handle: {right:?} {x:?}");
+    // Shift: the gizmo's handle scales every axis, the box's edge handle only X.
+    drag_with(&mut h, x, x + (x - a).normalized() * 36.0, PointerButton::Primary, Modifiers::SHIFT, &[], &[]);
+    let s = pos3(&mut h, solid, "scale");
+    assert!(s[0] > 40.0 && s[1] > 40.0 && s[2] > 130.0, "the gizmo's handle scaled all three: {s:?}");
+}
+
+/// The layer turns the way the pointer goes round its anchor point: seen from the front, and seen
+/// from the back, where the Z axis points at the camera and Rotation runs the other way on screen.
+/// The hover over a ring shows the turning pointer.
+#[test]
+fn a_ring_turns_the_layer_with_the_pointer_from_the_front_and_the_back() {
+    for view in ["view.3d.default", "view.3d.back"] {
+        let (mut h, solid) = harness(1, "effectcraft");
+        h.state_mut().session.execute(view, json!({})).unwrap();
+        settle(&mut h);
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let corner = centre(&h, &format!("viewer.handle.{solid}.1"));
+        let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+        h.event(egui::Event::PointerMoved(ring));
+        h.run_steps(2);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Alias, "{view}: the ring's pointer");
+        drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+        settle(&mut h);
+        let after = centre(&h, &format!("viewer.handle.{solid}.1"));
+        let turn = (angle(after - a) - angle(corner - a) + 540.0).rem_euclid(360.0) - 180.0;
+        assert!((turn - 90.0).abs() < 10.0, "{view}: the pointer went a quarter turn clockwise, the layer {turn}°");
+    }
+}
+
+/// The X and Y rings write X and Y Rotation, and nothing else.
+#[test]
+fn the_x_and_y_rings_write_x_and_y_rotation() {
+    for (axis, path) in [("x", "rotationX"), ("y", "rotationY")] {
+        let (mut h, solid) = harness(1, "effectcraft");
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        settle(&mut h);
+        let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.{axis}"));
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+        assert!(rot(&mut h, solid, path).abs() > 20.0, "{axis}: turned {}", rot(&mut h, solid, path));
+        for other in ["rotationX", "rotationY", "rotation", "orientation"].into_iter().filter(|p| *p != path) {
+            let v = h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": format!("transform/{other}")})).unwrap()["value"].clone();
+            assert!(v == json!(0.0) || v == json!([0.0, 0.0, 0.0]), "{axis}: {other} stays {v}");
+        }
+    }
+}
+
+/// An inactive pane draws the rings and scale handles too, so they can be aimed at: the press
+/// that makes the pane active grabs them there (DESIGN §7).
+#[test]
+fn rings_and_scale_handles_of_a_side_pane_work_in_the_same_press() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    // A floor layer, so the Top pane (position 0) sees its face.
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 90.0})).unwrap();
+    settle(&mut h);
+    assert_eq!(views(&h).active(), 3);
+    let ring = centre(&h, &format!("viewer.pane.0.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.pane.0.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 0, "the Top pane became active");
+    assert!(rot(&mut h, solid, "rotation").abs() > 45.0, "turned {}", rot(&mut h, solid, "rotation"));
+    assert_eq!(rot(&mut h, solid, "rotationX"), 90.0);
+    assert_eq!(pos3(&mut h, solid, "position"), p0, "did not move");
+    // The Front pane (position 1), seeing the floor edge-on: its X scale handle.
+    let x = centre(&h, &format!("viewer.pane.1.gizmo.{solid}.scale.x"));
+    let a = centre(&h, &format!("viewer.pane.1.anchor.{solid}"));
+    drag_with(&mut h, x, x + (x - a).normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 1, "the Front pane became active");
+    let s = pos3(&mut h, solid, "scale");
+    assert!(s[0] > 130.0 && s[1] == 100.0 && s[2] == 100.0, "{s:?}");
+}
+
+/// Option + drag on a ring or a scale handle keeps After Effects' meaning (DESIGN §6): it copies
+/// the layer and turns or scales the copy, one undo step, and never orbits the view.
+#[test]
+fn option_drag_on_a_ring_or_a_scale_handle_turns_or_scales_a_copy() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let cam0 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    let (n, undo) = (layer_count(&h), h.state().session.history.undo.len());
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(layer_count(&h), n + 1, "the layer was copied");
+    assert_eq!(rot(&mut h, solid, "rotation"), 0.0, "the original stays");
+    let copy = h.state().session.state.selected_layers[0].0;
+    assert_ne!(copy, solid, "the copy is selected");
+    assert!(rot(&mut h, copy, "rotation").abs() > 20.0, "the copy turned");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "copy and turn are one undo step");
+    assert_eq!(views(&h).cam(View3D::Custom1, 640.0, 360.0), cam0, "no orbit");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(layer_count(&h), n, "one undo removes the copy");
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    drag_with(&mut h, x, x + (x - a).normalized() * 36.0, PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(layer_count(&h), n + 1, "the layer was copied");
+    assert_eq!(pos3(&mut h, solid, "scale"), vec![100.0, 100.0, 100.0], "the original stays");
+    let copy = h.state().session.state.selected_layers[0].0;
+    assert!(pos3(&mut h, copy, "scale")[0] > 130.0, "the copy grew");
+}
+
+/// An animated Rotation or Scale gets a keyframe at the current time, as the Rotation tool and the
+/// box handles give it.
+#[test]
+fn an_animated_rotation_or_scale_gets_a_key_at_the_current_time() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    for (path, value) in [("transform/rotation", json!(0.0)), ("transform/scale", json!([100.0, 100.0, 100.0]))] {
+        h.state_mut().session.execute("prop.addKey", json!({"layer": solid, "path": path, "time": 0.0, "value": value})).unwrap();
+    }
+    h.state_mut().session.execute("time.set", json!({"time": 1.0})).unwrap();
+    // (on the comp's frame nearest 1 s)
+    let now = h.state().session.time().seconds();
+    assert!(now > 0.5, "{now}");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let keys = |h: &mut Harness<'_, EffectcraftApp>, path: &str| -> Vec<f64> {
+        let got = h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": path})).unwrap();
+        got["keys"].as_array().unwrap().iter().map(|k| k["time"].as_f64().unwrap()).collect()
+    };
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(keys(&mut h, "transform/rotation"), vec![0.0, now], "a key at the current time");
+    assert!(rot(&mut h, solid, "rotation").abs() > 20.0);
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    drag_with(&mut h, x, x + (x - a).normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(keys(&mut h, "transform/scale"), vec![0.0, now], "a key at the current time");
+    let first = h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": "transform/scale", "time": 0.0})).unwrap()["value"].clone();
+    assert_eq!(first, json!([100.0, 100.0, 100.0]), "the key at 0 s is unchanged");
+}
+
+/// Dragging a scale handle past the anchor point stops at 1%: the layer never flips or vanishes.
+#[test]
+fn a_scale_handle_stops_at_one_percent() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, x, x - (x - a).normalized() * 200.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let s = pos3(&mut h, solid, "scale");
+    assert!((s[0] - 1.0).abs() < 1e-9 && s[1] == 100.0 && s[2] == 100.0, "{s:?}");
+}
+
+/// Rings and scale handles belong to unlocked 3D layers only; the arrows of a locked layer stay
+/// on screen as before but take no press.
+#[test]
+fn two_d_and_locked_layers_have_no_rings_or_scale_handles() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let parts =
+        |h: &Harness<'_, EffectcraftApp>| ["ring.x", "ring.y", "ring.z", "scale.x", "scale.y", "scale.z"].map(|p| has(h, &format!("viewer.gizmo.{solid}.{p}")));
+    assert_eq!(parts(&h), [true; 6], "an unlocked 3D layer has all of them");
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "locked", "value": true})).unwrap();
+    settle(&mut h);
+    assert_eq!(parts(&h), [false; 6], "locked");
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "locked", "value": false})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    settle(&mut h);
+    assert!(has(&h, &format!("viewer.anchor.{solid}")), "the 2D layer is still selected");
+    assert_eq!(parts(&h), [false; 6], "2D");
+}
+
+/// Seen from the front, the X and Y rings are edge-on: lines through the anchor point. A press on
+/// the anchor point still drags the layer freely, as the inner part of the arrows leaves it.
+#[test]
+fn a_press_on_the_anchor_point_still_moves_the_layer() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    settle(&mut h);
+    let a: Pos2 = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a, a + egui::vec2(30.0, 20.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let p1 = pos3(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 5.0 && (p1[1] - p0[1]).abs() > 5.0, "moved: {p0:?} -> {p1:?}");
+    for r in ["rotationX", "rotationY", "rotation"] {
+        assert_eq!(rot(&mut h, solid, r), 0.0, "{r}");
+    }
+}

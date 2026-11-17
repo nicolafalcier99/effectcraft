@@ -143,8 +143,9 @@ pub(super) fn held_drag(app: &EffectcraftApp, ui: &egui::Ui, cid: ItemId, pos: u
 }
 
 /// Option + drag with the Selection tool on empty space (the press hit no layer, gizmo arrow,
-/// handle, path point, guide, keyframe or track point: the caller tried those first) orbits the
-/// view of the pane at `pos`. The Active Camera view turns into the pane's Custom view.
+/// ring or scale handle, box handle, path point, guide, keyframe or track point: the caller tried
+/// those first) orbits the view of the pane at `pos`. The Active Camera view turns into the
+/// pane's Custom view.
 pub(super) fn empty_drag(app: &EffectcraftApp, cid: ItemId, pos: usize, mods: egui::Modifiers, cursor: [f64; 2]) -> Option<Gesture> {
     (mods.alt && nav_view(app, cid, pos).is_some()).then(|| camera_drag(variant(app, Tool::Orbit), pos, true, cursor))
 }

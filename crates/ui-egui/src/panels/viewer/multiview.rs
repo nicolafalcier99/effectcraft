@@ -8,14 +8,13 @@
 //! sensor and, once the pane is active, by the pipeline over the same rectangle. Each position
 //! keeps its own picture framing ([`sync_framing`]).
 
-use effectcraft_engine::geom::vec3;
-use effectcraft_engine::project::{ItemId, Layer};
+use effectcraft_engine::project::ItemId;
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::render::three_d::{CameraState, View3D, Views3D};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
-use super::{VIEW_CAM, ViewerMap, axis_drag, cam_state, gv2, layer_outline, layer_quad, map_id, parent_world_inverse, project_segment, snap_to_pixels};
+use super::{VIEW_CAM, ViewerMap, gizmo3d, gv2, layer_outline, layer_quad, map_id, snap_to_pixels};
 use crate::EffectcraftApp;
 use crate::frames::FrameKey;
 use crate::state::PaneFrame;
@@ -192,53 +191,12 @@ pub(super) fn fit_map(area: Rect, comp: [f32; 2], frame: PaneFrame, fit_up_to_10
     (ViewerMap { origin, zoom, comp, area }, fit)
 }
 
-/// One arrow of a 3D layer's axis gizmo.
-pub(super) struct Arrow {
-    /// `x`, `y` or `z`.
-    pub(super) name: &'static str,
-    pub(super) color: Color32,
-    /// Screen points; the tail is on the anchor point.
-    pub(super) tail: Pos2,
-    pub(super) tip: Pos2,
-    /// Position change per comp pixel of drag in x and y that moves the layer along the arrow.
-    pub(super) drag: ([f64; 3], [f64; 3]),
-}
-
-/// The axis gizmo of 3D layer `l` with anchor point `a`, 60 points long, through the current 3D
-/// view (`VIEW_CAM`) and `map`. The axes are clipped at the camera's near plane (#572); an axis
-/// pointing at the camera (Z in the default front view) projects to a dot and gets a short
-/// diagonal stub instead, so it can still be grabbed.
-pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Arrow> {
-    let zoom = map.zoom as f64;
-    let w = ectx.world_matrix(l);
-    let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64) * w;
-    let a3 = vec3(a[0], a[1], a[2]);
-    let len = 60.0 / zoom;
-    let pinv = parent_world_inverse(ectx, l);
-    let axes = [
-        (vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
-        (vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
-        (vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
-    ];
-    axes.into_iter()
-        .filter_map(|(axis, color, name)| {
-            let [o, e] = project_segment(&pc, a3, a3 + axis)?;
-            let mut s = [e[0] - o[0], e[1] - o[1]];
-            if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
-                let k = 24.0 / zoom;
-                s = [k, -k];
-            }
-            let dir = pinv.apply_vec(w.apply_vec(axis));
-            let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
-            Some(Arrow { name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
-        })
-        .collect()
-}
-
-/// The selected layers' outlines, anchor points and axis gizmos in the inactive pane at layout
-/// position `pos`, through that pane's view (`view`; None = the comp's camera), so a layer or an
-/// arrow can be aimed at before the press that activates the pane. Registers
-/// `viewer.pane.{pos}.anchor.{layer}` and `viewer.pane.{pos}.gizmo.{layer}.{x|y|z}`.
+/// The selected layers' outlines, anchor points and 3D gizmos (arrows, rotation rings, scale
+/// handles) in the inactive pane at layout position `pos`, through that pane's view (`view`;
+/// None = the comp's camera), so a layer or a part of its gizmo can be aimed at before the press
+/// that activates the pane. Registers `viewer.pane.{pos}.anchor.{layer}`,
+/// `viewer.pane.{pos}.gizmo.{layer}.{x|y|z}`, `….gizmo.{layer}.ring.{x|y|z}` and
+/// `….gizmo.{layer}.scale.{x|y|z}`.
 pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx, pos: usize, view: Option<CameraState>) {
     if !app.layer_controls_visible() {
         return;
@@ -246,6 +204,8 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
     let t = app.tokens;
     let label_handles = app.session.prefs.appearance.use_label_color_for_handles;
     let selected = app.session.state.selected_layers.clone();
+    // The arrows' grabbed stretches and the rings and scale handles of the unlocked layers.
+    let (mut arrows, mut parts) = (vec![], vec![]);
     // The pane's camera while drawing it; the viewer's own camera after.
     let viewer_cam = VIEW_CAM.with(|c| c.replace(view));
     for l in ectx.comp.layers.iter().filter(|l| selected.contains(&l.id) && l.is_active_at(ectx.time) && (l.switches.video || l.source.is_av())) {
@@ -270,13 +230,17 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         if !l.is_3d() {
             continue;
         }
-        for g in axis_arrows(ectx, l, a, map) {
-            painter.arrow(g.tail, g.tip - g.tail, Stroke::new(2.0, g.color));
-            if !l.switches.locked {
-                app.auto.add(&format!("viewer.pane.{pos}.gizmo.{}.{}", l.id.0, g.name), Rect::from_center_size(g.tip, vec2(12.0, 12.0)), "3D axis");
+        let g = gizmo3d::gizmo(ectx, l, a, map);
+        gizmo3d::draw(painter, &g);
+        if !l.switches.locked {
+            for ar in &g.arrows {
+                app.auto.add(&format!("viewer.pane.{pos}.gizmo.{}.{}", l.id.0, ar.name), Rect::from_center_size(ar.tip, vec2(12.0, 12.0)), "3D axis");
+                arrows.push(gizmo3d::arrow_grab(ar));
             }
+            parts.extend(g.parts);
         }
     }
+    gizmo3d::register(app, &format!("viewer.pane.{pos}.gizmo"), &parts, &arrows, map.area.right_top());
     VIEW_CAM.with(|c| c.set(viewer_cam));
 }
 

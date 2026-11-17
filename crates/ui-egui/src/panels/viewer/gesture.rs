@@ -64,6 +64,32 @@ pub(super) enum Gesture {
         /// (−1 when one parent is flipped): they turn by the same angle on screen.
         others: Vec<(LayerId, f64, f64)>,
     },
+    /// A rotation ring of the 3D gizmo (`gizmo3d`): turns X Rotation (`axis` 0), Y Rotation (1)
+    /// or Rotation (2, Z) of `layer` by the angle the pointer goes round the anchor point.
+    RotateAxis {
+        layer: LayerId,
+        axis: usize,
+        /// The anchor point on screen as the drag began.
+        pivot: Pos2,
+        /// The pointer's angle about `pivot` on the last frame (degrees, as atan2 gives it).
+        last_angle: f64,
+        /// The turn so far, summed frame by frame like `Rotate`'s, so it counts past a full turn.
+        turned: f64,
+        /// The Rotation as the drag began.
+        start: f64,
+        /// −1 when turning the Rotation up turns the layer counter-clockwise on screen (its axis
+        /// points at the view's camera): the layer then still turns with the pointer.
+        sign: f64,
+    },
+    /// A scale handle of the 3D gizmo (`gizmo3d`): scales axis `axis` of `layer` (Shift: all
+    /// three) by 1 + the pointer's travel along `dir`, the handle's unit direction on screen, / 72
+    /// points, never by less than 0.01.
+    ScaleAxis {
+        layer: LayerId,
+        axis: usize,
+        start_scale: [f64; 3],
+        dir: [f32; 2],
+    },
     Anchor {
         layer: LayerId,
         start_anchor: [f64; 3],

@@ -1,0 +1,427 @@
+//! The 3D gizmo of a selected 3D layer (DESIGN §7), drawn through the view of the pane it is in
+//! (`VIEW_CAM`) and that pane's picture mapping: axis arrows that move the layer along one of its
+//! axes, rotation rings that turn its X, Y or Z Rotation about the anchor point, and scale handles
+//! that scale one axis. The active pane and the inactive ones draw it alike, so the part aimed at
+//! in an inactive pane is the part the press that activates the pane grabs (`multiview`). A press
+//! takes an arrow first, then a scale handle, then a ring, then the box handles and the layer
+//! itself; the middle of the gizmo stays the anchor point's free drag.
+
+use std::f64::consts::TAU;
+
+use effectcraft_engine::geom::{Mat4, Vec3, vec3};
+use effectcraft_engine::project::{Layer, LayerId};
+use effectcraft_engine::render::EvalCtx;
+use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
+use serde_json::json;
+
+use super::{
+    EffectcraftApp, Gesture, ViewerMap, alt_copies, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor, rotate_value, three_d,
+    turn_delta,
+};
+
+/// The axes' colours: X red, Y green, Z blue.
+const COLORS: [Color32; 3] = [Color32::from_rgb(0xe0, 0x50, 0x50), Color32::from_rgb(0x60, 0xd0, 0x60), Color32::from_rgb(0x50, 0x8c, 0xf0)];
+const NAMES: [&str; 3] = ["x", "y", "z"];
+/// The property each ring turns: X Rotation, Y Rotation and Rotation (Z). Rings set Rotation, not
+/// Orientation.
+const ROTATIONS: [&str; 3] = ["rotationX", "rotationY", "rotation"];
+
+/// The arrows' length: 60 points where the view shows the layer at its size (`60 / zoom` comp
+/// pixels along its axis). The rings and scale handles are sized in the same units.
+const ARROW: f64 = 60.0;
+/// How near (points) a press must come to an arrow's grabbed stretch to take it.
+pub(super) const ARROW_GRAB: f32 = 6.0;
+/// The share of an arrow, from the anchor point, that is the anchor point's: a free drag.
+const ARROW_FREE: f32 = 0.35;
+/// The rings' radius.
+const RING: f64 = 45.0;
+const RING_SEGMENTS: usize = 48;
+/// How near (points) a press must come to a ring to take it.
+const RING_GRAB: f32 = 5.0;
+/// Where a scale handle sits along its axis, its size and its reach (points).
+const SCALE_AT: f64 = 72.0;
+const SCALE_SIZE: f32 = 7.0;
+const SCALE_GRAB: f32 = 6.0;
+/// The pointer travel (points) toward a scale handle's direction that adds the whole scale again.
+const SCALE_TRAVEL: f64 = 72.0;
+/// The least factor a scale handle scales by: 100% never goes below 1%.
+const SCALE_FLOOR: f64 = 0.01;
+
+/// One arrow of a 3D layer's axis gizmo.
+pub(super) struct Arrow {
+    /// 0 X, 1 Y, 2 Z.
+    pub(super) axis: usize,
+    /// `x`, `y` or `z`.
+    pub(super) name: &'static str,
+    pub(super) color: Color32,
+    /// Screen points; the tail is on the anchor point.
+    pub(super) tail: Pos2,
+    pub(super) tip: Pos2,
+    /// Position change per comp pixel of drag in x and y that moves the layer along the arrow.
+    pub(super) drag: ([f64; 3], [f64; 3]),
+}
+
+/// The axis gizmo of 3D layer `l` with anchor point `a`, 60 points long, through the current 3D
+/// view (`VIEW_CAM`) and `map`. The axes are clipped at the camera's near plane (#572); an axis
+/// pointing at the camera (Z in the default front view) projects to a dot and gets a short
+/// diagonal stub instead, so it can still be grabbed.
+pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Arrow> {
+    let zoom = map.zoom as f64;
+    let w = ectx.world_matrix(l);
+    let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64) * w;
+    let a3 = vec3(a[0], a[1], a[2]);
+    let len = ARROW / zoom;
+    let pinv = parent_world_inverse(ectx, l);
+    let axes = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)];
+    axes.into_iter()
+        .zip(COLORS)
+        .zip(NAMES)
+        .enumerate()
+        .filter_map(|(axis_index, ((axis, color), name))| {
+            let [o, e] = project_segment(&pc, a3, a3 + axis)?;
+            let mut s = [e[0] - o[0], e[1] - o[1]];
+            if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
+                let k = 24.0 / zoom;
+                s = [k, -k];
+            }
+            let dir = pinv.apply_vec(w.apply_vec(axis));
+            let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
+            Some(Arrow { axis: axis_index, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
+        })
+        .collect()
+}
+
+/// The stretch of arrow `g` a press grabs: all but the part next to the anchor point.
+pub(super) fn arrow_grab(g: &Arrow) -> [Pos2; 2] {
+    [g.tail + (g.tip - g.tail) * ARROW_FREE, g.tip]
+}
+
+/// A scale handle or a rotation ring of a layer's gizmo: what a press takes after the arrows.
+#[derive(Clone, Debug)]
+pub(super) struct Part {
+    pub(super) layer: LayerId,
+    /// 0 X, 1 Y, 2 Z.
+    pub(super) axis: usize,
+    pub(super) kind: PartKind,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PartKind {
+    /// A scale handle at `at`; `dir` is its unit direction on screen from the anchor point.
+    Scale { at: Pos2, dir: Vec2 },
+    /// A rotation ring round the anchor point `pivot`, as the stretches of it in front of the
+    /// camera (screen points), within `bounds` and between `span[0]` and `span[1]` points of
+    /// `pivot`. Within `free` points of `pivot` it takes no press: there the anchor point drags
+    /// the layer, as next to the arrows' tails (a ring seen edge-on is a line through the anchor
+    /// point). `sign` is 1 when turning the Rotation up turns the layer clockwise on screen, −1
+    /// when that is counter-clockwise (the axis points at the camera, or a parent is mirrored),
+    /// so the layer turns with the pointer.
+    Ring { pivot: Pos2, runs: Vec<Vec<Pos2>>, bounds: Rect, span: [f32; 2], free: f32, sign: f64 },
+}
+
+/// A selected 3D layer's gizmo in one pane.
+pub(super) struct Gizmo {
+    pub(super) arrows: Vec<Arrow>,
+    /// The scale handles and rings: none on a locked layer, whose arrows stay on screen but take
+    /// no press.
+    pub(super) parts: Vec<Part>,
+}
+
+/// The gizmo of 3D layer `l` with anchor point `a` (layer pixels) through the current 3D view
+/// (`VIEW_CAM`) and `map`.
+pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Gizmo {
+    let arrows = axis_arrows(ectx, l, a, map);
+    let mut parts = vec![];
+    if !l.switches.locked {
+        parts.extend(arrows.iter().filter_map(|g| scale_handle(l.id, g)));
+        parts.extend(rings(ectx, l, a, map));
+    }
+    Gizmo { arrows, parts }
+}
+
+/// The scale handle beyond arrow `g` of layer `layer`: 72 points along the axis where the arrow
+/// reaches 60, and never nearer the tip than the arrow's reach and its own together, so a press
+/// on it is the handle's even where the axis is foreshortened.
+fn scale_handle(layer: LayerId, g: &Arrow) -> Option<Part> {
+    let along = g.tip - g.tail;
+    let len = along.length();
+    if !len.is_finite() || len < 1e-3 {
+        return None;
+    }
+    let dir = along / len;
+    let gap = (len * (SCALE_AT / ARROW - 1.0) as f32).max(ARROW_GRAB + SCALE_GRAB);
+    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tip + dir * gap, dir } })
+}
+
+/// The frames the X, Y and Z Rotation of 3D layer `l` turn it in, in its parent's space: its
+/// Orientation (or auto-orientation), then that with X Rotation, then with X and Y Rotation, as
+/// `EvalCtx::local_matrix` composes them. Turning Rotation `k` turns the layer about axis `k` of
+/// frame `k`, whatever the other rotations are, and leaves that frame as it is.
+fn rotation_frames(ectx: &EvalCtx, l: &Layer) -> Option<[Mat4; 3]> {
+    let tr = l.transform()?;
+    let position = Vec3::from(ectx.position(l, tr));
+    let orient = three_d::camera::auto_orient_3d(ectx, l, position).unwrap_or_else(|| Mat4::orientation(Vec3::from(ectx.v3(l, tr, "orientation", [0.0; 3]))));
+    let x = orient * Mat4::rotate_x(ectx.f(l, tr, "rotationX", 0.0));
+    let y = x * Mat4::rotate_y(ectx.f(l, tr, "rotationY", 0.0));
+    Some([orient, x, y])
+}
+
+/// The rotation rings of `l` round its anchor point `a`: ring `k` is a circle of 45 points (the
+/// arrows are 60) in the plane Rotation `k` turns the layer in, projected as a 48-segment
+/// polyline, clipped at the camera's near plane. Its inner 35% (on screen, where it comes nearer
+/// the anchor point than that share of its farthest point) is left to the anchor point, as the
+/// arrows leave theirs. No rings when the anchor point is behind the camera.
+fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
+    let Some(frames) = rotation_frames(ectx, l) else { return vec![] };
+    let r = RING / (map.zoom as f64).max(1e-6);
+    let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
+    let centre = ectx.world_matrix(l).apply(Vec3::from(a));
+    let Some([c, _]) = project_segment(&pc, centre, centre) else { return vec![] };
+    let pivot = map.to_screen(c);
+    let parent = three_d::camera::parent_world(ectx, l);
+    let unit = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
+    let mut out = vec![];
+    for (axis, frame) in frames.iter().enumerate() {
+        // Two radii of the ring a quarter turn apart, along the frame's other two axes in X Y Z
+        // order round (Y and Z for X, Z and X for Y, X and Y for Z): turning the Rotation up takes
+        // the first toward the second.
+        let radius = |k: usize| parent.apply_vec(frame.apply_vec(unit[(axis + k) % 3] * r));
+        let (u, v) = (radius(1), radius(2));
+        let at = |i: usize| {
+            let t = TAU * (i % RING_SEGMENTS) as f64 / RING_SEGMENTS as f64;
+            centre + u * t.cos() + v * t.sin()
+        };
+        let mut runs: Vec<Vec<Pos2>> = vec![];
+        let mut joined = false;
+        for i in 0..RING_SEGMENTS {
+            let Some([p, q]) = project_segment(&pc, at(i), at(i + 1)) else {
+                joined = false;
+                continue;
+            };
+            let (p, q) = (map.to_screen(p), map.to_screen(q));
+            match runs.last_mut() {
+                Some(run) if joined && run.last() == Some(&p) => run.push(q),
+                _ => runs.push(vec![p, q]),
+            }
+            joined = true;
+        }
+        if runs.is_empty() {
+            continue;
+        }
+        let reach = runs.iter().flatten().map(|p| p.distance(pivot)).fold(0.0, f32::max);
+        let nearest = segments(&runs).map(|s| segment_distance(pivot, s)).fold(reach, f32::min);
+        // The way the ring runs round the pivot as the angle grows, which is the way a growing
+        // Rotation turns the layer on screen: clockwise (y points down) is a positive sum.
+        let turn: f32 = segments(&runs).map(|[p, q]| (p.x - pivot.x) * (q.y - pivot.y) - (p.y - pivot.y) * (q.x - pivot.x)).sum();
+        let sign = if turn < 0.0 { -1.0 } else { 1.0 };
+        let bounds = Rect::from_points(&runs.concat());
+        let span = [nearest, reach];
+        out.push(Part { layer: l.id, axis, kind: PartKind::Ring { pivot, runs, bounds, span, free: ARROW_FREE * reach, sign } });
+    }
+    out
+}
+
+/// The segments of the polylines `runs`.
+fn segments(runs: &[Vec<Pos2>]) -> impl Iterator<Item = [Pos2; 2]> + '_ {
+    runs.iter().flat_map(|run| run.windows(2)).filter_map(|w| match w {
+        [a, b] => Some([*a, *b]),
+        _ => None,
+    })
+}
+
+/// The distance from `p` to the segment `s`.
+pub(super) fn segment_distance(p: Pos2, [a, b]: [Pos2; 2]) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn handle_reach(part: &Part, p: Pos2) -> Option<f32> {
+    let PartKind::Scale { at, .. } = &part.kind else { return None };
+    Some(at.distance(p)).filter(|d| *d < SCALE_GRAB)
+}
+
+fn ring_reach(part: &Part, p: Pos2) -> Option<f32> {
+    let PartKind::Ring { pivot, runs, bounds, span, free, .. } = &part.kind else { return None };
+    // (cheap tests first: most presses are nowhere near most rings)
+    let d = p.distance(*pivot);
+    if d < *free || d < span[0] - RING_GRAB || d > span[1] + RING_GRAB || !bounds.expand(RING_GRAB).contains(p) {
+        return None;
+    }
+    segments(runs).map(|s| segment_distance(p, s)).filter(|d| *d < RING_GRAB).min_by(f32::total_cmp)
+}
+
+/// The scale handle or ring of `parts` a press at `p` takes (the arrows were asked first): the
+/// nearest scale handle within reach, else the nearest ring.
+pub(super) fn part_at(parts: &[Part], p: Pos2) -> Option<&Part> {
+    let nearest = |reach: fn(&Part, Pos2) -> Option<f32>| {
+        parts.iter().filter_map(|part| Some((part, reach(part, p)?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(part, _)| part)
+    };
+    nearest(handle_reach).or_else(|| nearest(ring_reach))
+}
+
+/// The pointer over `part`: the turning pointer over a ring, a resize pointer along a scale
+/// handle's axis.
+pub(super) fn cursor(part: &Part) -> egui::CursorIcon {
+    match &part.kind {
+        PartKind::Scale { dir, .. } => resize_cursor(*dir),
+        PartKind::Ring { .. } => egui::CursorIcon::Alias,
+    }
+}
+
+/// Draw `g`: the rings under the arrows, the scale handles over them.
+pub(super) fn draw(painter: &egui::Painter, g: &Gizmo) {
+    let color = |axis: usize| COLORS.get(axis).copied().unwrap_or(Color32::WHITE);
+    for part in &g.parts {
+        if let PartKind::Ring { runs, .. } = &part.kind {
+            for run in runs {
+                painter.add(egui::Shape::line(run.clone(), Stroke::new(1.5, color(part.axis))));
+            }
+        }
+    }
+    for a in &g.arrows {
+        painter.arrow(a.tail, a.tip - a.tail, Stroke::new(2.0, a.color));
+    }
+    for part in &g.parts {
+        if let PartKind::Scale { at, .. } = &part.kind {
+            let r = Rect::from_center_size(*at, vec2(SCALE_SIZE, SCALE_SIZE));
+            painter.rect_filled(r, 0.0, color(part.axis));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);
+        }
+    }
+}
+
+/// Register the automation ids of `parts` under `prefix` (`viewer.gizmo` in the active pane,
+/// `viewer.pane.{pos}.gizmo` in an inactive one): `{prefix}.{layer}.scale.{x|y|z}` on each scale
+/// handle, `{prefix}.{layer}.ring.{x|y|z}` at the ring's point nearest `corner` (the pane's
+/// top-right corner) among those where a press takes that ring. A press on an id takes its part:
+/// the arrows' grabbed stretches `arrows` come first, as on a press. A part no press reaches (one
+/// under another selected layer's gizmo) gets no id.
+pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], arrows: &[[Pos2; 2]], corner: Pos2) {
+    let grabs =
+        |part: &Part, q: Pos2| !arrows.iter().any(|s| segment_distance(q, *s) < ARROW_GRAB) && part_at(parts, q).is_some_and(|hit| std::ptr::eq(hit, part));
+    for part in parts {
+        let (kind, mut candidates, label) = match &part.kind {
+            PartKind::Scale { at, .. } => ("scale", vec![*at], "3D scale handle"),
+            PartKind::Ring { runs, .. } => ("ring", runs.iter().flatten().copied().collect::<Vec<Pos2>>(), "3D rotation ring"),
+        };
+        candidates.sort_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner)));
+        let Some(name) = NAMES.get(part.axis) else { continue };
+        if let Some(q) = candidates.into_iter().find(|q| grabs(part, *q)) {
+            app.auto.add(&format!("{prefix}.{}.{kind}.{name}", part.layer.0), Rect::from_center_size(q, vec2(12.0, 12.0)), label);
+        }
+    }
+}
+
+/// The angle of `p` round `pivot` on screen, in degrees as atan2 gives it (y points down, so it
+/// grows clockwise).
+fn angle_about(pivot: Pos2, p: Pos2) -> f64 {
+    ((p.y - pivot.y) as f64).atan2((p.x - pivot.x) as f64).to_degrees()
+}
+
+/// The layer an Alt-drag on `id`'s gizmo turns or scales: its copy (`edit.duplicate` selects it;
+/// the copy and the drag are one undo step), or the layer itself when the copy fails, as an
+/// Alt-drag on a layer does.
+fn copy_of(app: &mut EffectcraftApp, ui: &egui::Ui, id: LayerId) -> Option<LayerId> {
+    match alt_copies(app, ui, &[id.0]) {
+        Some(copies) => copies.first().copied().map(LayerId),
+        None => Some(id),
+    }
+}
+
+/// The drag a press at `press` on `part` starts: a ring turns its Rotation about the anchor point,
+/// a scale handle scales. With `alt` (Option) the layer is copied first and the copy turns or
+/// scales, as an Option-drag on the layer or an arrow moves a copy (DESIGN §6).
+pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, part: &Part, press: Pos2, alt: bool) -> Option<Gesture> {
+    let l = ectx.comp.layer(part.layer)?;
+    let tr = l.transform()?;
+    let rotation = ROTATIONS.get(part.axis)?;
+    // (read off the layer as the press found it: its copy starts out the same)
+    let layer = if alt { copy_of(app, ui, l.id)? } else { l.id };
+    Some(match &part.kind {
+        PartKind::Ring { pivot, sign, .. } => Gesture::RotateAxis {
+            layer,
+            axis: part.axis,
+            pivot: *pivot,
+            last_angle: angle_about(*pivot, press),
+            turned: 0.0,
+            start: ectx.f(l, tr, rotation, 0.0),
+            sign: *sign,
+        },
+        PartKind::Scale { dir, .. } => Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y] },
+    })
+}
+
+/// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `pos` (screen): the
+/// turn round the anchor point since the last frame is added, as the Rotation tool counts it (on
+/// past a full turn), the gesture is stored back under `gid`, and the Rotation is set (Shift snaps
+/// it to 45° steps, as with the Rotation tool).
+pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
+    let Gesture::RotateAxis { layer, axis, pivot, last_angle, turned, start, sign } = g else { return };
+    let angle = angle_about(pivot, pos);
+    let turned = turned + sign * turn_delta(last_angle, angle);
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last_angle: angle, turned, start, sign }));
+    let Some(rotation) = ROTATIONS.get(axis) else { return };
+    let value = rotate_value(start, turned, shift);
+    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge}));
+}
+
+/// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`), the pointer `d` points from where
+/// the button went down: the Scale [`scaled`] gives.
+pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, d: Vec2, all: bool, merge: &str) {
+    let Gesture::ScaleAxis { layer, axis, start_scale, dir } = g else { return };
+    let value = scaled(start_scale, axis, d, dir, all);
+    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge}));
+}
+
+/// The Scale for a scale handle dragged `d` points: `start` with axis `axis` (every axis with
+/// `all`, Shift) times 1 + the travel along the handle's unit direction `dir` / 72 points, the
+/// factor never below 0.01. Non-finite input leaves `start`.
+fn scaled(start: [f64; 3], axis: usize, d: Vec2, dir: [f32; 2], all: bool) -> [f64; 3] {
+    let travel = (d.x * dir[0] + d.y * dir[1]) as f64;
+    if !travel.is_finite() {
+        return start;
+    }
+    let f = (1.0 + travel / SCALE_TRAVEL).max(SCALE_FLOOR);
+    let mut out = start;
+    for (k, s) in out.iter_mut().enumerate() {
+        if all || k == axis {
+            *s *= f;
+        }
+    }
+    if out.iter().all(|s| s.is_finite()) { out } else { start }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::pos2;
+
+    #[test]
+    fn a_scale_handle_scales_by_its_travel_and_never_below_one_percent() {
+        let s = [100.0, 50.0, 100.0];
+        let right = [1.0, 0.0];
+        assert_eq!(scaled(s, 0, vec2(36.0, 0.0), right, false), [150.0, 50.0, 100.0], "36 of 72 points out: 1.5×");
+        assert_eq!(scaled(s, 1, vec2(36.0, 50.0), right, false), [100.0, 75.0, 100.0], "only the travel along the handle counts");
+        assert_eq!(scaled(s, 0, vec2(36.0, 0.0), right, true), [150.0, 75.0, 150.0], "Shift: every axis");
+        assert_eq!(scaled(s, 0, vec2(-500.0, 0.0), right, false), [1.0, 50.0, 100.0], "past the anchor point: 1%");
+        assert_eq!(scaled(s, 0, vec2(f32::NAN, 0.0), right, false), s, "non-finite: unchanged");
+        assert_eq!(scaled([f64::MAX, 1.0, 1.0], 0, vec2(72.0, 0.0), right, false), [f64::MAX, 1.0, 1.0], "overflow: unchanged");
+    }
+
+    #[test]
+    fn a_press_takes_a_scale_handle_before_a_ring_and_not_the_ring_s_middle() {
+        let layer = LayerId(1);
+        let pivot = Pos2::new(100.0, 100.0);
+        // A ring seen edge-on: a line through the anchor point.
+        let runs = vec![vec![pos2(55.0, 100.0), pos2(145.0, 100.0)]];
+        let bounds = Rect::from_points(&runs.concat());
+        let ring = Part { layer, axis: 0, kind: PartKind::Ring { pivot, runs, bounds, span: [0.0, 45.0], free: 15.75, sign: 1.0 } };
+        let handle = Part { layer, axis: 2, kind: PartKind::Scale { at: pos2(140.0, 100.0), dir: vec2(1.0, 0.0) } };
+        let parts = [ring, handle];
+        assert!(matches!(part_at(&parts, pos2(141.0, 102.0)).map(|p| &p.kind), Some(PartKind::Scale { .. })), "the handle over the ring");
+        assert!(matches!(part_at(&parts, pos2(120.0, 103.0)).map(|p| &p.kind), Some(PartKind::Ring { .. })), "the ring");
+        assert!(part_at(&parts, pos2(110.0, 100.0)).is_none(), "the anchor point's middle");
+        assert!(part_at(&parts, pos2(120.0, 106.0)).is_none(), "out of reach");
+    }
+}

@@ -6,8 +6,8 @@ use crate::frames::FrameKey;
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
 /// the active pane's rectangle, where the viewer's pipeline runs. In a comp with 3D layers an
 /// inactive pane shows its view's picture, the camera and light wireframes and the selected
-/// layers' outlines, anchor points and axis gizmos, and takes the press that makes it active
-/// (`multiview`); in a 2D comp it is the picture alone.
+/// layers' outlines, anchor points and 3D gizmos (arrows, rotation rings, scale handles), and
+/// takes the press that makes it active (`multiview`); in a 2D comp it is the picture alone.
 pub(super) fn aux_views(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
