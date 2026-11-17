@@ -158,6 +158,26 @@ fn two_d_comps_are_unchanged() {
     assert_eq!(h.state().ui.viewer.pan, [30.0, 0.0], "middle-drag pans the picture, as today");
 }
 
+/// With the AE + Blender keys Option + right-drag is the dolly gesture wherever it starts: on a
+/// locked view it does nothing, even when it starts on a layer (no copy, no move), and says the
+/// view is locked.
+#[test]
+fn option_right_drag_on_a_locked_view_starting_on_a_layer_does_nothing() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    h.state_mut().session.execute("view.lock", json!({"view": "custom1", "value": true})).unwrap();
+    settle(&mut h);
+    let n = layer_count(&h);
+    let p0 = pos3(&mut h, solid, "position");
+    let c0 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, a + egui::vec2(20.0, 20.0), a + egui::vec2(60.0, 20.0), PointerButton::Secondary, Modifiers::ALT, &[], &[]);
+    assert_eq!(layer_count(&h), n, "no copy");
+    assert_eq!(pos3(&mut h, solid, "position"), p0, "no move");
+    assert_eq!(views(&h).cam(View3D::Custom1, 640.0, 360.0), c0, "the view stayed");
+    assert_eq!(h.state().ui.status, "This view is locked");
+}
+
 /// Turn the harness's comp 2D: no camera layer, the solid not 3D.
 fn make_2d(h: &mut Harness<'_, EffectcraftApp>, solid: u64) {
     let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;

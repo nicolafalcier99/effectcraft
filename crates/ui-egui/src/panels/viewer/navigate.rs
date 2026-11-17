@@ -7,7 +7,8 @@
 //! Shift + swipe pans it, in every pane ([`scroll_nav`]). The commands carry
 //! `navigate: true`, so the camera layer never moves: an orbit of the Active Camera view makes the
 //! pane's Custom view, and a pan or dolly there slides or magnifies the picture as today. A locked
-//! view (§8), a 2D comp and the "EffectCraft" choice keep today's viewer. The toolbar's camera tools
+//! view (§8), a 2D comp and the "EffectCraft" choice keep today's viewer, except that Option +
+//! right-drag, the dolly gesture, starts nothing on a locked view. The toolbar's camera tools
 //! keep moving the camera layer on the Active Camera view, as in After Effects, but not on a locked
 //! view.
 
@@ -140,6 +141,19 @@ pub(super) fn held_drag(app: &EffectcraftApp, ui: &egui::Ui, cid: ItemId, pos: u
     };
     let view = nav_view(app, cid, pos)?;
     (tool != Tool::PanCamera || view != View3D::ActiveCamera).then(|| camera_drag(variant(app, tool), pos, true, cursor))
+}
+
+/// Option + right-drag (`resp`'s drag starting now) in the pane at `pos` with the After Effects +
+/// Blender keys is the dolly gesture wherever it starts, so on a locked view ([`held_drag`] gave
+/// nothing) it starts no tool drag either (one would copy the layer under the pointer) and says the
+/// view is locked, once. True when the drag is such a gesture on a locked view.
+pub(super) fn locked_dolly(app: &mut EffectcraftApp, ui: &egui::Ui, cid: ItemId, pos: usize, resp: &egui::Response) -> bool {
+    let alt_right = resp.drag_started_by(egui::PointerButton::Secondary) && ui.input(|i| i.modifiers.alt);
+    if !alt_right || !app.session.project.comp(cid).is_some_and(|c| scheme_on(app, c)) || nav_view(app, cid, pos).is_some() {
+        return false;
+    }
+    app.ui.status = crate::i18n::tr(LOCKED_MSG).to_string();
+    true
 }
 
 /// Option + drag with the Selection tool on empty space (the press hit no layer, gizmo arrow,

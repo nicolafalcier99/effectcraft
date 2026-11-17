@@ -1270,6 +1270,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let held = navigate::held_drag(app, ui, cid, pane, space_pan, z, map.to_comp(press));
         let g = match tool {
             _ if held.is_some() => held,
+            // Option + right-drag dollies: on a locked view it does nothing (no tool drag).
+            _ if navigate::locked_dolly(app, ui, cid, pane, resp) => None,
             Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
             // Region of Interest armed: the drag draws it.
             _ if app.ui.viewer.roi_draw => Some(Gesture::Overlay(ov::Drag::Roi { start: map.to_comp(press), keep: [None, None] })),
