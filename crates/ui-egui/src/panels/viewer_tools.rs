@@ -974,6 +974,9 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         if tog(ui, &mut app.auto, &mut x, Icon::ExtendedViewer, on, "extendedViewer", "Extended Viewer").0 {
             let _ = app.session.execute("view.extendedViewer", json!({}));
         }
+        x += 4.0;
+        // Axes: World | Object (Settings ▸ 3D): the axes the X/Y/Z lock and the move arrows follow.
+        x = axes_switch(app, ui, x, cy, &t);
         x += 2.0;
     } else {
         // The menu is not drawn in a 2D comp: it must not stay open in egui's memory.
@@ -1036,6 +1039,28 @@ fn layout_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f3
         x = r.max.x + 2.0;
     }
     x + 4.0
+}
+
+/// The "Axes: World | Object" switch: two text buttons after a label, the active one highlighted.
+/// Returns the x after it.
+fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32, t: &Tokens) -> f32 {
+    let label = crate::i18n::tr("Axes:");
+    let g = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.0), t.text_dim);
+    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g.clone(), t.text_dim);
+    x += g.size().x + 4.0;
+    let object = app.session.prefs.three_d.axis_space == "object";
+    for (id, text, on) in [("world", "World", !object), ("object", "Object", object)] {
+        let shown = crate::i18n::tr(text);
+        let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(11.0), t.text).size().x + 12.0;
+        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
+        let resp = widgets::text_button(ui, r, shown, on, t, egui::Id::unique(("vw-axes", id)));
+        app.auto.add_response(&format!("viewer.axisSpace.{id}"), &resp, text);
+        if resp.clicked() && !on {
+            let _ = app.session.execute("view.axisSpace", json!({"value": id}));
+        }
+        x = r.max.x + 2.0;
+    }
+    x
 }
 
 #[cfg(test)]

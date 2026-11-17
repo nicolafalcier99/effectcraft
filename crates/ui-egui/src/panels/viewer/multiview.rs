@@ -230,7 +230,7 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         if !l.is_3d() {
             continue;
         }
-        let g = gizmo3d::gizmo(ectx, l, a, map);
+        let g = gizmo3d::gizmo(ectx, l, a, map, app.session.prefs.three_d.axis_space == "object");
         gizmo3d::draw(painter, &g);
         if !l.switches.locked {
             for ar in &g.arrows {

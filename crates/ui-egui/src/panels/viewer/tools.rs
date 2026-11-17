@@ -44,13 +44,13 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
 }
 
-/// The Position change per comp pixel of drag (x, y) that moves `l` along world axis `axis` (0 X,
-/// 1 Y, 2 Z): the axis' projection at the anchor point through the current view camera, as the
+/// The Position change per comp pixel of drag (x, y) that moves `l` along axis `axis` (0 X,
+/// 1 Y, 2 Z) of the world, or of the layer itself when `object`: the axis' projection at the anchor point through the current view camera, as the
 /// gizmo arrows draw it (`zoom` is the picture magnification, which sizes the probe), turned into
 /// parent-space weights by [`axis_drag`]. An axis that points at the camera gets the arrows'
 /// diagonal stub. A 2D layer has no depth: X and Y keep the drag's horizontal or vertical part,
 /// Z does nothing.
-pub(super) fn world_axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32) -> ([f64; 3], [f64; 3]) {
+pub(super) fn axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32, object: bool) -> ([f64; 3], [f64; 3]) {
     const ZERO: [f64; 3] = [0.0; 3];
     if !l.is_3d() {
         let (ax, ay) = drag_axes(ectx, l);
@@ -64,7 +64,11 @@ pub(super) fn world_axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f
     let len = 60.0 / zoom;
     let unit = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)][axis.min(2)];
     let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
-    let wp = ectx.world_matrix(l).apply(anchor.into());
+    let m = ectx.world_matrix(l);
+    let wp = m.apply(anchor.into());
+    // The axis as a vector in world space: the layer's own axis turned by its world matrix, as the
+    // move arrows draw it, or the world axis itself.
+    let unit = if object { m.apply_vec(unit) } else { unit };
     let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
     let Some([o, e]) = project_segment(&pc, wp, wp + unit) else { return (ZERO, ZERO) };
     let mut s = [e[0] - o[0], e[1] - o[1]];

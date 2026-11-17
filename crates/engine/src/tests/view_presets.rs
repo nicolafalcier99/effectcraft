@@ -104,3 +104,14 @@ fn saving_the_active_camera_view_stores_what_the_camera_sees() {
         assert!((got[i] / gn - want[i] / n).abs() < 1e-6, "forward {got:?}");
     }
 }
+
+#[test]
+fn axis_space_defaults_to_world_and_switches() {
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "threeD.axisSpace"})).unwrap(), json!("world"));
+    assert_eq!(s.execute("view.axisSpace", json!({})).unwrap()["axisSpace"], json!("object"));
+    assert_eq!(s.execute("view.axisSpace", json!({"value": "world"})).unwrap()["axisSpace"], json!("world"));
+    let e = s.execute("view.axisSpace", json!({"value": "sideways"})).unwrap_err().to_string();
+    assert!(e.contains("world") && e.contains("object"), "{e}");
+    assert_eq!(s.prefs.three_d.axis_space, "world", "a bad value changes nothing");
+}

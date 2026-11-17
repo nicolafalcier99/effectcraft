@@ -248,6 +248,8 @@ page!(ThreeD {
     realtime_shadows: bool = true,
     /// Viewer navigation: `effectcraft` or `aeBlender` (After Effects + Blender keys).
     navigation: String = "effectcraft".into(),
+    /// Axes the X/Y/Z hold-key lock and the move arrows follow: `world` or `object`.
+    axis_space: String = "world".into(),
     /// Saved 3D view presets, in saved order.
     view_presets: Vec<crate::cmd::view_presets::ViewPreset> = Vec::new(),
 });

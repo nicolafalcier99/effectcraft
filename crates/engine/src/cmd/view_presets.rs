@@ -77,6 +77,22 @@ fn lock(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"view": v.id(), "locked": on}))
 }
 
+/// The toolbar's Axes switch: which axes the X/Y/Z hold-key lock and the move arrows follow.
+fn axis_space(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.axisSpace";
+    let cur = s.prefs.three_d.axis_space.clone();
+    let v = match str_p(p, "value") {
+        Some(v @ ("world" | "object")) => v.to_string(),
+        Some(v) => return Err(bad(CMD, format!("unknown axis space `{v}`: use `world` or `object`"))),
+        None => (if cur == "object" { "world" } else { "object" }).to_string(),
+    };
+    if v != cur {
+        s.prefs.three_d.axis_space = v.clone();
+        save_settings(s);
+    }
+    Ok(json!({"axisSpace": v}))
+}
+
 /// Show preset `id` at `pos`, going to its saved angle.
 fn show_preset(s: &mut Session, cid: effectcraft_project::ItemId, pos: usize, id: u32, cam: ViewCam) {
     let v = View3D::Preset(id);
@@ -200,6 +216,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("view.lock", "Lock 3D View", [], None, "{view?, position?: 0..3, value?: bool (toggles without it), comp?} → {view, locked}", has_comp, lock),
+        cmd!("view.axisSpace", "Axes: World / Object", [], None, "{value?: \"world\"|\"object\" (toggles without it)} → {axisSpace}", always, axis_space),
         cmd!("view.applyPreset", "Apply View Preset", [], None, "{id, position?: 0..3, comp?} → {view, position}", has_comp, apply_preset),
         cmd!("view.savePreset", "Save View Preset", [], None, "{name, position?: 0..3, replace?: bool, comp?} → {id}", has_comp, save_preset),
         cmd!("view.updatePreset", "Update View Preset", [], None, "{position?: 0..3, comp?} → {id}", has_comp, update_preset),

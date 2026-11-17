@@ -675,7 +675,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 // 3D gizmo: axis arrows, rotation rings and scale handles (the same as the inactive
                 // panes of a view layout draw).
                 if l.is_3d() {
-                    let g = gizmo3d::gizmo(ectx, l, a, &map);
+                    let g = gizmo3d::gizmo(ectx, l, a, &map, app.session.prefs.three_d.axis_space == "object");
                     gizmo3d::draw(&painter, &g);
                     if !l.switches.locked {
                         for ar in &g.arrows {
@@ -1555,10 +1555,10 @@ fn held_axis(app: &EffectcraftApp, ctx: &egui::Context) -> Option<usize> {
     })
 }
 
-/// `layers` with their weights along world axis `axis`, worked out once when the key goes down so
+/// `layers` with their weights along world (or, `object`, own) axis `axis`, worked out once when the key goes down so
 /// the move stays steady while the layer travels (positions are set from the drag start, so the
 /// total stays on the axis whatever the weights).
-fn axis_weights(ui: &egui::Ui, ectx: &EvalCtx, layers: &[MoveLayer], axis: usize, zoom: f32) -> Vec<MoveLayer> {
+fn axis_weights(ui: &egui::Ui, ectx: &EvalCtx, layers: &[MoveLayer], axis: usize, zoom: f32, object: bool) -> Vec<MoveLayer> {
     let id = egui::Id::unique("viewer-axis-weights");
     let same = |w: &AxisWeights| w.0 == axis && w.1.len() == layers.len() && w.1.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
     if let Some(w) = ui.data(|d| d.get_temp::<AxisWeights>(id)).filter(same) {
@@ -1568,7 +1568,7 @@ fn axis_weights(ui: &egui::Ui, ectx: &EvalCtx, layers: &[MoveLayer], axis: usize
         .iter()
         .map(|(lid, p0, ax, ay)| match ectx.comp.layer(*lid) {
             Some(l) => {
-                let (wx, wy) = world_axis_weights(ectx, l, axis, zoom);
+                let (wx, wy) = tools::axis_weights(ectx, l, axis, zoom, object);
                 (*lid, *p0, wx, wy)
             }
             None => (*lid, *p0, *ax, *ay),
@@ -1609,9 +1609,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
                 let mut d = one_axis(raw, mods.shift);
                 // X, Y or Z held (first of them in that order) keeps the drag on that world axis
-                // (DESIGN §7), with no snapping; releasing it returns to the free drag.
+                // (DESIGN §7; the Axes switch picks the world's or the layer's own axes), with no snapping; releasing it returns to the free drag.
                 let layers = match held_axis(app, &ctx) {
-                    Some(axis) => axis_weights(ui, ectx, &layers, axis, map.zoom),
+                    Some(axis) => axis_weights(ui, ectx, &layers, axis, map.zoom, app.session.prefs.three_d.axis_space == "object"),
                     None => {
                         ui.data_mut(|dd| dd.remove::<AxisWeights>(egui::Id::unique("viewer-axis-weights")));
                         layers
@@ -2226,10 +2226,7 @@ pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_h
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
 #[cfg(test)]
 use tools::constrain_45;
-use tools::{
-    add_motion_key, axis_at, axis_drag, drag_axes, draw_rigs, parent_world_inverse, pen_cursor, pen_cursor_icon, pen_press, select_motion_key,
-    world_axis_weights,
-};
+use tools::{add_motion_key, axis_at, axis_drag, drag_axes, draw_rigs, parent_world_inverse, pen_cursor, pen_cursor_icon, pen_press, select_motion_key};
 pub(crate) use view::checker;
 use view::{aux_views, locked_pane};
 

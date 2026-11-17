@@ -342,6 +342,7 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
                 s("threeD.navigation", "Navigation", Kind::Choice(&[("EffectCraft", "effectcraft"), ("After Effects + Blender keys", "aeBlender")]), true),
+                s("threeD.axisSpace", "Axes", Kind::Choice(&[("World", "world"), ("Object", "object")]), true),
                 ViewPresets,
             ],
         },

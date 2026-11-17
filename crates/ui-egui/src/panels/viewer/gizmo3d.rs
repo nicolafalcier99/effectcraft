@@ -68,12 +68,14 @@ pub(super) struct Arrow {
 /// The axis gizmo of 3D layer `l` with anchor point `a`, 60 points long, through the current 3D
 /// view (`VIEW_CAM`) and `map`. The axes are clipped at the camera's near plane (#572); an axis
 /// pointing at the camera (Z in the default front view) projects to a dot and gets a short
-/// diagonal stub instead, so it can still be grabbed.
-pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Arrow> {
+/// diagonal stub instead, so it can still be grabbed. `object` (Axes: Object) points the arrows
+/// along the layer's own axes; otherwise (Axes: World) along the world X, Y and Z.
+pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool) -> Vec<Arrow> {
     let zoom = map.zoom as f64;
     let w = ectx.world_matrix(l);
-    let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64) * w;
+    let proj = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
     let a3 = vec3(a[0], a[1], a[2]);
+    let wp = w.apply(a3);
     let len = ARROW / zoom;
     let pinv = parent_world_inverse(ectx, l);
     let axes = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)];
@@ -82,13 +84,18 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
         .zip(NAMES)
         .enumerate()
         .filter_map(|(axis_index, ((axis, color), name))| {
-            let [o, e] = project_segment(&pc, a3, a3 + axis)?;
+            // The segment's ends and the arrow's direction in world space. The world arrows are as
+            // long as the layer's own, so a scaled layer's gizmo keeps its size either way.
+            let own = w.apply_vec(axis);
+            let (pc, from, to, world_dir) =
+                if object { (proj * w, a3, a3 + axis, own) } else { (proj, wp, wp + axis * (own.length() / len), axis * (own.length() / len)) };
+            let [o, e] = project_segment(&pc, from, to)?;
             let mut s = [e[0] - o[0], e[1] - o[1]];
             if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
                 let k = 24.0 / zoom;
                 s = [k, -k];
             }
-            let dir = pinv.apply_vec(w.apply_vec(axis));
+            let dir = pinv.apply_vec(world_dir);
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
             Some(Arrow { axis: axis_index, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
@@ -132,9 +139,9 @@ pub(super) struct Gizmo {
 }
 
 /// The gizmo of 3D layer `l` with anchor point `a` (layer pixels) through the current 3D view
-/// (`VIEW_CAM`) and `map`.
-pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Gizmo {
-    let arrows = axis_arrows(ectx, l, a, map);
+/// (`VIEW_CAM`) and `map`; `object`: the arrows follow the layer's own axes (see [`axis_arrows`]).
+pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool) -> Gizmo {
+    let arrows = axis_arrows(ectx, l, a, map, object);
     let mut parts = vec![];
     if !l.switches.locked {
         parts.extend(arrows.iter().filter_map(|g| scale_handle(l.id, g)));

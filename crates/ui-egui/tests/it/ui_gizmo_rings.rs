@@ -9,7 +9,7 @@ use egui::{Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::Harness;
 use serde_json::json;
 
-use crate::ui_multiview::{centre, drag_with, harness, pos3, settle, views};
+use crate::ui_multiview::{centre, click_id, drag_with, harness, pos3, settle, views};
 
 /// The value of the scalar property `transform/{prop}` of `layer`.
 fn rot(h: &mut Harness<'_, EffectcraftApp>, layer: u64, prop: &str) -> f64 {
@@ -372,4 +372,49 @@ fn a_press_on_the_anchor_point_still_moves_the_layer() {
     for r in ["rotationX", "rotationY", "rotation"] {
         assert_eq!(rot(&mut h, solid, r), 0.0, "{r}");
     }
+}
+
+/// A solid turned 45° about Z, seen from the front view.
+fn turned_solid() -> (Harness<'static, EffectcraftApp>, u64) {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotation", "value": 45.0})).unwrap();
+    h.state_mut().session.execute("view.3d.front", json!({})).unwrap();
+    settle(&mut h);
+    (h, solid)
+}
+
+#[test]
+fn the_x_key_follows_the_axes_switch_on_a_rotated_layer() {
+    let (mut h, solid) = turned_solid();
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a, a + egui::vec2(40.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[egui::Key::X]);
+    let p1 = pos3(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 5.0, "the layer moved: {p0:?} -> {p1:?}");
+    assert!((p1[1] - p0[1]).abs() < 1e-6, "World: X held moves on world X only: {p0:?} -> {p1:?}");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.state_mut().session.execute("view.axisSpace", json!({"value": "object"})).unwrap();
+    settle(&mut h);
+    drag_with(&mut h, a, a + egui::vec2(40.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[egui::Key::X]);
+    let p2 = pos3(&mut h, solid, "position");
+    let (dx, dy) = (p2[0] - p0[0], p2[1] - p0[1]);
+    assert!(dx.abs() > 5.0 && (dy.abs() - dx.abs()).abs() < 1e-3 * dx.abs().max(1.0), "Object: moves along the layer's own X, tilted 45°: {dx} {dy}");
+}
+
+#[test]
+fn the_arrows_and_the_toolbar_follow_the_switch() {
+    let (mut h, solid) = turned_solid();
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let world = centre(&h, &format!("viewer.gizmo.{solid}.x")) - a;
+    assert!(world.y.abs() < 1.0 && world.x.abs() > 20.0, "World: the X arrow is level: {world:?}");
+    click_id(&mut h, "viewer.axisSpace.object");
+    settle(&mut h);
+    let object = centre(&h, &format!("viewer.gizmo.{solid}.x")) - a;
+    assert!((object.y.abs() - object.x.abs()).abs() < 2.0 && object.x.abs() > 20.0, "Object: the X arrow tilts 45°: {object:?}");
+    assert_eq!(h.state().session.prefs.three_d.axis_space, "object");
+    click_id(&mut h, "viewer.axisSpace.world");
+    settle(&mut h);
+    assert_eq!(h.state().session.prefs.three_d.axis_space, "world");
+    let back = centre(&h, &format!("viewer.gizmo.{solid}.x")) - a;
+    assert!(back.y.abs() < 1.0, "World again: {back:?}");
 }
