@@ -304,3 +304,40 @@ fn four_view_frame_time() {
     ms.sort_by(f64::total_cmp);
     println!("4-view step median {:.1} ms, p90 {:.1} ms", ms[30], ms[54]);
 }
+
+/// The interface-thread step with 20 selected 3D layers on one anchor point and every pane of the
+/// 4-view layout in a perspective view, so each pane draws and registers 20 gizmos one over the
+/// other ("stacked": the same angle; "fanned": each turned 9° more about Y).
+#[test]
+#[ignore = "speed check, run by hand"]
+fn four_view_frame_time_with_stacked_gizmos() {
+    for (name, step) in [("stacked", 0.0), ("fanned", 9.0)] {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 1920, "height": 1080, "duration": 2})).unwrap();
+        let mut ids = vec![];
+        for i in 0..20 {
+            let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 400, "height": 400})).unwrap()["layer"].as_u64().unwrap();
+            s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+            s.execute("prop.set", json!({"layer": id, "path": "transform/rotationY", "value": i as f64 * step})).unwrap();
+            ids.push(id);
+        }
+        s.execute("layer.select", json!({"layers": ids})).unwrap();
+        s.execute("view.layout", json!({"views": 4})).unwrap();
+        for (pos, v) in [(0, "custom1"), (1, "custom2"), (2, "custom3"), (3, "default")] {
+            s.execute("view.setPaneView", json!({"position": pos, "view": v})).unwrap();
+        }
+        let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+        settle(&mut h);
+        let a = &h.state().auto;
+        let rings =
+            a.previous.iter().chain(&a.elements).filter(|e| e.id.contains(".ring.")).map(|e| e.id.clone()).collect::<std::collections::HashSet<_>>().len();
+        let mut ms = vec![];
+        for _ in 0..60 {
+            let t = std::time::Instant::now();
+            h.step();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("{name}: 4-view step median {:.2} ms, p90 {:.2} ms ({rings} ring ids)", ms[30], ms[54]);
+    }
+}

@@ -329,16 +329,37 @@ pub(super) fn draw(painter: &egui::Painter, g: &Gizmo) {
     }
 }
 
+/// Whether `a` and `b` take a press alike everywhere: the same kind of part at the same place on
+/// screen. Of two such parts a press always takes the first ([`part_at`] keeps the first of equals).
+fn same_reach(a: &Part, b: &Part) -> bool {
+    match (&a.kind, &b.kind) {
+        (PartKind::Scale { at: p, .. }, PartKind::Scale { at: q, .. }) => p == q,
+        (
+            PartKind::Ring { pivot: p1, runs: r1, bounds: b1, span: s1, free: f1, .. },
+            PartKind::Ring { pivot: p2, runs: r2, bounds: b2, span: s2, free: f2, .. },
+        ) => p1 == p2 && b1 == b2 && s1 == s2 && f1 == f2 && r1 == r2,
+        _ => false,
+    }
+}
+
 /// Register the automation ids of `parts` under `prefix` (`viewer.gizmo` in the active pane,
 /// `viewer.pane.{pos}.gizmo` in an inactive one): `{prefix}.{layer}.scale.{x|y|z}` on each scale
 /// handle, `{prefix}.{layer}.ring.{x|y|z}` at the ring's point nearest `corner` (the pane's
 /// top-right corner) among those where a press takes that ring. A press on an id takes its part:
 /// the arrows' grabbed stretches `arrows` come first, as on a press. A part no press reaches (one
-/// under another selected layer's gizmo) gets no id.
+/// under another selected layer's gizmo) gets no id. A part shaped exactly as one before it is
+/// such a part and is passed over without trying its points, so selected layers stacked on one
+/// anchor point cost no more than one; a point outside a part's own reach is turned away before
+/// every part is asked.
 pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], arrows: &[[Pos2; 2]], corner: Pos2) {
-    let grabs =
-        |part: &Part, q: Pos2| !arrows.iter().any(|s| segment_distance(q, *s) < ARROW_GRAB) && part_at(parts, q).is_some_and(|hit| std::ptr::eq(hit, part));
-    for part in parts {
+    let own = |part: &Part, q: Pos2| handle_reach(part, q).or_else(|| ring_reach(part, q)).is_some();
+    let grabs = |part: &Part, q: Pos2| {
+        !arrows.iter().any(|s| segment_distance(q, *s) < ARROW_GRAB) && own(part, q) && part_at(parts, q).is_some_and(|hit| std::ptr::eq(hit, part))
+    };
+    for (i, part) in parts.iter().enumerate() {
+        if parts.iter().take(i).any(|before| same_reach(before, part)) {
+            continue;
+        }
         let (kind, mut candidates, label) = match &part.kind {
             PartKind::Scale { at, .. } => ("scale", vec![*at], "3D scale handle"),
             PartKind::Ring { runs, .. } => ("ring", runs.iter().flatten().copied().collect::<Vec<Pos2>>(), "3D rotation ring"),
@@ -468,5 +489,28 @@ mod tests {
         assert!(matches!(part_at(&parts, pos2(120.0, 103.0)).map(|p| &p.kind), Some(PartKind::Ring { .. })), "the ring");
         assert!(part_at(&parts, pos2(110.0, 100.0)).is_none(), "the anchor point's middle");
         assert!(part_at(&parts, pos2(120.0, 110.0)).is_none(), "out of reach");
+    }
+
+    /// `register` gives no id to a part shaped exactly as an earlier one without trying its
+    /// points: a press there always takes the earlier part.
+    #[test]
+    fn of_two_parts_shaped_alike_a_press_takes_the_first() {
+        let pivot = Pos2::new(100.0, 100.0);
+        let runs = [vec![pos2(55.0, 100.0), pos2(100.0, 130.0), pos2(145.0, 100.0), pos2(100.0, 70.0), pos2(55.0, 100.0)]];
+        let bounds = Rect::from_points(&runs.concat());
+        let ring = |layer: u64, dx: f32| {
+            let runs: Vec<Vec<Pos2>> = runs.iter().map(|r| r.iter().map(|p| *p + vec2(dx, 0.0)).collect()).collect();
+            let kind =
+                PartKind::Ring { pivot: pivot + vec2(dx, 0.0), runs, bounds: bounds.translate(vec2(dx, 0.0)), span: [30.0, 45.0], free: 15.75, sign: 1.0 };
+            Part { layer: LayerId(layer), axis: 1, kind }
+        };
+        let handle = |layer: u64| Part { layer: LayerId(layer), axis: 0, kind: PartKind::Scale { at: pos2(170.0, 100.0), dir: vec2(1.0, 0.0) } };
+        let parts = [handle(1), ring(1, 0.0), handle(2), ring(2, 0.0), ring(3, 1.0)];
+        assert!(same_reach(&parts[1], &parts[3]) && same_reach(&parts[0], &parts[2]));
+        assert!(!same_reach(&parts[1], &parts[4]) && !same_reach(&parts[0], &parts[1]), "moved by a point, or another kind");
+        for q in [pos2(77.5, 115.0), pos2(145.0, 100.0), pos2(100.0, 70.0)] {
+            assert_eq!(part_at(&parts, q).map(|p| p.layer), Some(LayerId(1)), "the first ring at {q:?}");
+        }
+        assert_eq!(part_at(&parts, pos2(171.0, 100.0)).map(|p| p.layer), Some(LayerId(1)), "the first handle");
     }
 }
