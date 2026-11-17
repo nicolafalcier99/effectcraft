@@ -221,3 +221,26 @@ fn an_active_position_the_layout_hides_shows_alone() {
         assert!(h.state().auto.find(&format!("viewer.pane.{p}")).is_none(), "pane {p} is not drawn under it");
     }
 }
+
+/// In a comp with no 3D layer the side panes stay pictures, as in the official app (DESIGN §4: 2D
+/// work is unchanged): a press there activates nothing and does nothing, and there are no layer
+/// controls to aim at.
+#[test]
+fn in_a_2d_comp_the_side_panes_stay_passive() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    h.state_mut().session.execute("edit.clear", json!({"layers": [cam]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    // (Clearing the camera cleared the selection.)
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    settle(&mut h);
+    assert!(!h.state().session.active_comp().unwrap().has_3d());
+    let selected = vec![effectcraft_engine::project::LayerId(solid)];
+    assert_eq!(h.state().session.state.selected_layers, selected);
+    assert!(h.state().auto.find(&format!("viewer.anchor.{solid}")).is_some(), "the active pane shows the layer's controls");
+    let empty = empty_point(&h, 0);
+    drag_with(&mut h, empty, empty, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 3, "the bottom-right pane stays the one that takes input");
+    assert_eq!(h.state().session.state.selected_layers, selected, "the press did nothing (a click there would deselect)");
+    assert!(h.state().auto.find(&format!("viewer.pane.0.anchor.{solid}")).is_none(), "no layer controls in a passive pane");
+}

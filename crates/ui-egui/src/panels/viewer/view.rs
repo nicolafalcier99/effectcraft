@@ -2,9 +2,10 @@ use super::tools::draw_rigs;
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, widgets};
 
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
-/// the active pane's rectangle, where the viewer's pipeline runs. An inactive pane shows its
-/// view's picture, the camera and light wireframes and the selected layers' outlines, anchor
-/// points and axis gizmos, and takes the press that makes it active (`multiview`).
+/// the active pane's rectangle, where the viewer's pipeline runs. In a comp with 3D layers an
+/// inactive pane shows its view's picture, the camera and light wireframes and the selected
+/// layers' outlines, anchor points and axis gizmos, and takes the press that makes it active
+/// (`multiview`); in a 2D comp it is the picture alone.
 pub(super) fn aux_views(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
@@ -105,16 +106,17 @@ pub(super) fn aux_views(
         }
         if comp.has_3d() {
             draw_rigs(app, &pp, &map, &ectx, &selected, cam, through_active, Some(&v.id()));
+            multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active).then_some(cam));
         }
-        multiview::draw_selection(app, &pp, &map, &ectx, pos, (comp.has_3d() && !through_active).then_some(cam));
         let label = label_of(app, v);
         p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &label, Tokens::ui(11.0), Color32::from_white_alpha(200));
         app.auto.add(&format!("viewer.view.{}", v.id()), r, &label);
-        // Takes a press here, which `multiview::pre_activate` then hands to this pane as the
-        // active one in the same pass. Registered before the corner controls, which stay on top
-        // and take their own presses.
-        ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
+        // In a comp with 3D layers the pane takes a press, which `multiview::pre_activate` then
+        // hands to it as the active pane in the same pass. Registered before the corner
+        // controls, which stay on top and take their own presses. A comp with no 3D layer keeps
+        // its side panes passive pictures, as before.
         if comp.has_3d() {
+            ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
             corners.push(selector_rect(r));
             if let Some(chosen) = pane_selector(app, ui, pos, r, v) {
                 picked = Some((pos, chosen));

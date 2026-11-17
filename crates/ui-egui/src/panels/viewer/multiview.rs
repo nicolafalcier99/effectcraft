@@ -1,6 +1,7 @@
-//! The panes of View ▸ Switch View Layout, as in After Effects: every pane of a 2- or 4-view
-//! layout takes the press. The viewer's pipeline runs once, in the active pane, through that
-//! pane's view; the other panes are drawn by `aux_views`. A press in an inactive pane makes it the
+//! The panes of View ▸ Switch View Layout, as in After Effects: in a comp with 3D layers every pane
+//! of a 2- or 4-view layout takes the press (in a 2D comp only the active pane does, as before).
+//! The viewer's pipeline runs once, in the active pane, through that pane's view; the other panes
+//! are drawn by `aux_views`. A press in an inactive pane makes it the
 //! active pane before the pipeline runs ([`pre_activate`]), and the pipeline then takes the same
 //! press there: egui gives a press to the widget id that was under the pointer in the previous
 //! pass, and each layout position has its own id ([`input_id`]), held by the inactive pane's
@@ -92,7 +93,11 @@ pub(crate) fn pane_map(ctx: &egui::Context, pos: usize) -> Option<ViewerMap> {
 /// pipeline, now in that pane and through its view, takes the same press: it selects or drags
 /// there, and a middle-click only activates (After Effects). A press on the pane's corner
 /// controls is theirs, and one over a popup or a window above the viewer is not the viewer's.
+/// A comp with no 3D layer keeps today's viewer: only the active pane takes input.
 pub(super) fn pre_activate(app: &mut EffectcraftApp, ui: &egui::Ui, cid: ItemId) {
+    if !app.session.project.comp(cid).is_some_and(|c| c.has_3d()) {
+        return;
+    }
     let ctx = ui.ctx();
     let press = ui.input(|i| {
         i.events.iter().find_map(|e| match e {
