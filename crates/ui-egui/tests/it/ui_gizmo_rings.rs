@@ -418,3 +418,17 @@ fn the_arrows_and_the_toolbar_follow_the_switch() {
     let back = centre(&h, &format!("viewer.gizmo.{solid}.x")) - a;
     assert!(back.y.abs() < 1.0, "World again: {back:?}");
 }
+
+#[test]
+fn scale_handles_stay_on_the_layers_own_axes_in_world_mode() {
+    let (mut h, solid) = turned_solid();
+    assert_eq!(h.state().session.prefs.three_d.axis_space, "world");
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let d = x - a;
+    assert!(d.length() > 30.0 && (d.y.abs() - d.x.abs()).abs() < 2.0, "the X scale handle sits on the layer's tilted X: {d:?}");
+    let s0 = pos3(&mut h, solid, "scale");
+    drag_with(&mut h, x, x + d.normalized() * 30.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let s1 = pos3(&mut h, solid, "scale");
+    assert!(s1[0] > s0[0] + 5.0 && s1[1] == s0[1] && s1[2] == s0[2], "only X scaled: {s0:?} -> {s1:?}");
+}

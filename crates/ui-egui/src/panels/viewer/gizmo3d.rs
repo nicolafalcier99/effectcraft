@@ -144,7 +144,11 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
     let arrows = axis_arrows(ectx, l, a, map, object);
     let mut parts = vec![];
     if !l.switches.locked {
-        parts.extend(arrows.iter().filter_map(|g| scale_handle(l.id, g)));
+        // Scale handles always sit on the layer's own axes, whatever the Axes switch says; with
+        // world arrows a handle that lands in an arrow's grab zone moves out along its axis.
+        let own = if object { None } else { Some(axis_arrows(ectx, l, a, map, true)) };
+        let handles = own.as_ref().unwrap_or(&arrows);
+        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g)).map(|p| clear_of_arrows(p, &arrows)));
         parts.extend(rings(ectx, l, a, map));
     }
     Gizmo { arrows, parts }
@@ -162,6 +166,21 @@ fn scale_handle(layer: LayerId, g: &Arrow) -> Option<Part> {
     let dir = along / len;
     let gap = (len * (SCALE_AT / ARROW - 1.0) as f32).max(ARROW_GRAB + SCALE_GRAB);
     Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tip + dir * gap, dir } })
+}
+
+/// Scale handle `p` pushed out along its axis until neither it nor its grab zone touches any of
+/// `arrows` (only needed when the arrows are not the handle's own axes).
+fn clear_of_arrows(mut p: Part, arrows: &[Arrow]) -> Part {
+    if let PartKind::Scale { at, dir } = &mut p.kind {
+        for _ in 0..40 {
+            let hit = arrows.iter().any(|g| segment_distance(*at, arrow_grab(g)) < ARROW_GRAB + SCALE_GRAB);
+            if !hit {
+                break;
+            }
+            *at += *dir * 2.0;
+        }
+    }
+    p
 }
 
 /// The frames the X, Y and Z Rotation of 3D layer `l` turn it in, in its parent's space: its
