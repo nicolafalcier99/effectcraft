@@ -161,6 +161,63 @@ fn a_ring_turns_the_layer_with_the_pointer_from_the_front_and_the_back() {
     }
 }
 
+/// A ring dragged straight through the anchor point does not flip the layer: there the pointer's
+/// angle round the anchor point swings half a turn, and the turn waits until the pointer is out
+/// of the ring's middle again.
+#[test]
+fn a_ring_dragged_through_the_anchor_point_never_flips_the_layer() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, ring, a - (ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(pos3(&mut h, solid, "position"), p0, "the ring took the press");
+    let r = rot(&mut h, solid, "rotation");
+    assert!(r.abs() < 5.0, "no half turn: {r}");
+}
+
+/// Seen edge-on a ring is a line its turn could not follow: the front view offers no X or Y ring,
+/// and pressing above the anchor point and dragging down moves the layer, as before rings.
+#[test]
+fn an_edge_on_ring_is_not_offered_and_the_press_moves_the_layer() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    settle(&mut h);
+    // (the layer is centred on the view: its X and Y rings' planes hold the camera)
+    assert!(!has(&h, &format!("viewer.gizmo.{solid}.ring.x")) && !has(&h, &format!("viewer.gizmo.{solid}.ring.y")), "no edge-on rings");
+    assert!(has(&h, &format!("viewer.gizmo.{solid}.ring.z")), "the Z ring faces the view");
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a + egui::vec2(0.0, -30.0), a + egui::vec2(0.0, 30.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let p1 = pos3(&mut h, solid, "position");
+    let turned = ["rotationX", "rotationY", "rotation"].map(|r| rot(&mut h, solid, r));
+    assert!(p1[1] > p0[1] + 5.0 && turned == [0.0; 3], "moved down, not turned: {p0:?} -> {p1:?}, rotations {turned:?}");
+}
+
+/// Each ring stays in the plane its own Rotation turns the layer in, not square to the turned
+/// arrows: with Y Rotation 30° the X ring is still in the Orientation frame's YZ plane, edge-on
+/// from the front (no ring there) and a full circle from the right (22.5 points round in a flat
+/// view). Dragging it changes X Rotation alone.
+#[test]
+fn the_x_ring_stays_in_the_plane_x_rotation_turns() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": 30.0})).unwrap();
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    settle(&mut h);
+    assert!(!has(&h, &format!("viewer.gizmo.{solid}.ring.x")) && has(&h, &format!("viewer.gizmo.{solid}.ring.z")), "edge-on from the front");
+    h.state_mut().session.execute("view.3d.right", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.x"));
+    assert!((ring.distance(a) - 22.5).abs() < 0.5, "a circle facing the right view: {}", ring.distance(a));
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert!(rot(&mut h, solid, "rotationX").abs() > 20.0, "X Rotation turned");
+    assert_eq!((rot(&mut h, solid, "rotationY"), rot(&mut h, solid, "rotation")), (30.0, 0.0));
+    assert_eq!(pos3(&mut h, solid, "orientation"), vec![0.0, 0.0, 0.0]);
+}
+
 /// The X and Y rings write X and Y Rotation, and nothing else.
 #[test]
 fn the_x_and_y_rings_write_x_and_y_rotation() {

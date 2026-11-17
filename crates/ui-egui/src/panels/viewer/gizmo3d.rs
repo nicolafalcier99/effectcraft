@@ -38,6 +38,10 @@ const RING: f64 = 45.0;
 const RING_SEGMENTS: usize = 48;
 /// How near (points) a press must come to a ring to take it.
 const RING_GRAB: f32 = 5.0;
+/// A ring thinner than this on screen (points across, seen edge-on or nearly) is not offered: the
+/// pointer's angle round the anchor point barely moves along it, so its turn could not follow the
+/// pointer.
+const RING_EDGE_ON: f32 = 3.0;
 /// Where a scale handle sits along its axis, its size and its reach (points).
 const SCALE_AT: f64 = 72.0;
 const SCALE_SIZE: f32 = 7.0;
@@ -112,10 +116,10 @@ pub(super) enum PartKind {
     /// A rotation ring round the anchor point `pivot`, as the stretches of it in front of the
     /// camera (screen points), within `bounds` and between `span[0]` and `span[1]` points of
     /// `pivot`. Within `free` points of `pivot` it takes no press: there the anchor point drags
-    /// the layer, as next to the arrows' tails (a ring seen edge-on is a line through the anchor
-    /// point). `sign` is 1 when turning the Rotation up turns the layer clockwise on screen, −1
-    /// when that is counter-clockwise (the axis points at the camera, or a parent is mirrored),
-    /// so the layer turns with the pointer.
+    /// the layer, as next to the arrows' tails (a ring seen nearly edge-on runs close to the
+    /// anchor point). `sign` is 1 when turning the Rotation up turns the layer clockwise on
+    /// screen, −1 when that is counter-clockwise (the axis points at the camera, or a parent is
+    /// mirrored), so the layer turns with the pointer.
     Ring { pivot: Pos2, runs: Vec<Vec<Pos2>>, bounds: Rect, span: [f32; 2], free: f32, sign: f64 },
 }
 
@@ -170,7 +174,8 @@ fn rotation_frames(ectx: &EvalCtx, l: &Layer) -> Option<[Mat4; 3]> {
 /// arrows are 60) in the plane Rotation `k` turns the layer in, projected as a 48-segment
 /// polyline, clipped at the camera's near plane. Its inner 35% (on screen, where it comes nearer
 /// the anchor point than that share of its farthest point) is left to the anchor point, as the
-/// arrows leave theirs. No rings when the anchor point is behind the camera.
+/// arrows leave theirs. A ring seen edge-on, or so nearly that it is under 3 points across, is
+/// left out (not drawn, not grabbed). No rings when the anchor point is behind the camera.
 fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
     let Some(frames) = rotation_frames(ectx, l) else { return vec![] };
     let r = RING / (map.zoom as f64).max(1e-6);
@@ -205,10 +210,17 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
             }
             joined = true;
         }
-        if runs.is_empty() {
+        // Its farthest point from the pivot gives the long way across; how wide it is square to
+        // that tells a ring seen edge-on (a line through the pivot).
+        let far = runs.iter().flatten().copied().fold(pivot, |f, p| if p.distance(pivot) > f.distance(pivot) { p } else { f });
+        let across = (far - pivot).normalized().rot90();
+        let (lo, hi) = runs.iter().flatten().map(|p| (*p - pivot).dot(across)).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), d| (lo.min(d), hi.max(d)));
+        // (with no stretch in front of the camera there is nothing across: −∞)
+        let width = hi - lo;
+        if width.is_nan() || width < RING_EDGE_ON {
             continue;
         }
-        let reach = runs.iter().flatten().map(|p| p.distance(pivot)).fold(0.0, f32::max);
+        let reach = far.distance(pivot);
         let nearest = segments(&runs).map(|s| segment_distance(pivot, s)).fold(reach, f32::min);
         // The way the ring runs round the pivot as the angle grows, which is the way a growing
         // Rotation turns the layer on screen: clockwise (y points down) is a positive sum.
@@ -339,7 +351,7 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
     // (read off the layer as the press found it: its copy starts out the same)
     let layer = if alt { copy_of(app, ui, l.id)? } else { l.id };
     Some(match &part.kind {
-        PartKind::Ring { pivot, sign, .. } => Gesture::RotateAxis {
+        PartKind::Ring { pivot, sign, free, .. } => Gesture::RotateAxis {
             layer,
             axis: part.axis,
             pivot: *pivot,
@@ -347,6 +359,7 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
             turned: 0.0,
             start: ectx.f(l, tr, rotation, 0.0),
             sign: *sign,
+            free: *free,
         },
         PartKind::Scale { dir, .. } => Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y] },
     })
@@ -355,12 +368,18 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `pos` (screen): the
 /// turn round the anchor point since the last frame is added, as the Rotation tool counts it (on
 /// past a full turn), the gesture is stored back under `gid`, and the Rotation is set (Shift snaps
-/// it to 45° steps, as with the Rotation tool).
+/// it to 45° steps, as with the Rotation tool). In the ring's middle the pointer's angle round the
+/// anchor point means nothing (it swings half a turn as the pointer passes the anchor point): the
+/// turn waits there, following the angle, and goes on from where the pointer comes out.
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, pivot, last_angle, turned, start, sign } = g else { return };
+    let Gesture::RotateAxis { layer, axis, pivot, last_angle, turned, start, sign, free } = g else { return };
     let angle = angle_about(pivot, pos);
-    let turned = turned + sign * turn_delta(last_angle, angle);
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last_angle: angle, turned, start, sign }));
+    let middle = pos.distance(pivot) < free;
+    let turned = if middle { turned } else { turned + sign * turn_delta(last_angle, angle) };
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last_angle: angle, turned, start, sign, free }));
+    if middle {
+        return;
+    }
     let Some(rotation) = ROTATIONS.get(axis) else { return };
     let value = rotate_value(start, turned, shift);
     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge}));
@@ -413,15 +432,15 @@ mod tests {
     fn a_press_takes_a_scale_handle_before_a_ring_and_not_the_ring_s_middle() {
         let layer = LayerId(1);
         let pivot = Pos2::new(100.0, 100.0);
-        // A ring seen edge-on: a line through the anchor point.
-        let runs = vec![vec![pos2(55.0, 100.0), pos2(145.0, 100.0)]];
+        // A ring seen nearly edge-on: 90 points long, 8 across.
+        let runs = vec![vec![pos2(55.0, 100.0), pos2(100.0, 104.0), pos2(145.0, 100.0), pos2(100.0, 96.0), pos2(55.0, 100.0)]];
         let bounds = Rect::from_points(&runs.concat());
-        let ring = Part { layer, axis: 0, kind: PartKind::Ring { pivot, runs, bounds, span: [0.0, 45.0], free: 15.75, sign: 1.0 } };
+        let ring = Part { layer, axis: 0, kind: PartKind::Ring { pivot, runs, bounds, span: [3.9, 45.0], free: 15.75, sign: 1.0 } };
         let handle = Part { layer, axis: 2, kind: PartKind::Scale { at: pos2(140.0, 100.0), dir: vec2(1.0, 0.0) } };
         let parts = [ring, handle];
         assert!(matches!(part_at(&parts, pos2(141.0, 102.0)).map(|p| &p.kind), Some(PartKind::Scale { .. })), "the handle over the ring");
         assert!(matches!(part_at(&parts, pos2(120.0, 103.0)).map(|p| &p.kind), Some(PartKind::Ring { .. })), "the ring");
         assert!(part_at(&parts, pos2(110.0, 100.0)).is_none(), "the anchor point's middle");
-        assert!(part_at(&parts, pos2(120.0, 106.0)).is_none(), "out of reach");
+        assert!(part_at(&parts, pos2(120.0, 110.0)).is_none(), "out of reach");
     }
 }

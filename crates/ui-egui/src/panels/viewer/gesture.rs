@@ -80,6 +80,9 @@ pub(super) enum Gesture {
         /// −1 when turning the Rotation up turns the layer counter-clockwise on screen (its axis
         /// points at the view's camera): the layer then still turns with the pointer.
         sign: f64,
+        /// The ring's middle round `pivot` (points), where the pointer's angle means nothing: the
+        /// turn waits while the pointer is there.
+        free: f32,
     },
     /// A scale handle of the 3D gizmo (`gizmo3d`): scales axis `axis` of `layer` (Shift: all
     /// three) by 1 + the pointer's travel along `dir`, the handle's unit direction on screen, / 72
