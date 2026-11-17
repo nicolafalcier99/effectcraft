@@ -1,0 +1,223 @@
+//! Every pane of a 2- or 4-view layout takes the press: a press in an inactive pane makes it the
+//! active pane, and the same press selects or drags there, through that pane's view (as in After
+//! Effects). The helpers here are shared by the other 3D viewer test modules.
+
+use effectcraft_engine::Session;
+use effectcraft_engine::render::three_d::{View3D, Views3D};
+use effectcraft_ui_egui::EffectcraftApp;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2};
+use egui_kittest::Harness;
+use serde_json::json;
+
+/// A `layout`-view (1, 2 or 4) viewer over a 640×360 comp with one selected 200×200 3D solid at
+/// the centre and a camera at `[320, 180, -300]` looking at it, with Settings ▸ 3D ▸ Navigation
+/// set to `nav` (`"effectcraft"` or `"aeBlender"`). Returns the harness and the solid's id.
+pub(crate) fn harness(layout: u8, nav: &str) -> (Harness<'static, EffectcraftApp>, u64) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.newCamera", json!({"position": [320, 180, -300], "poi": [320, 180, 0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.layout", json!({"views": layout})).unwrap();
+    s.execute("prefs.set", json!({"key": "threeD.navigation", "value": nav})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    (h, solid)
+}
+
+/// Step the UI until background frame renders have landed.
+pub(crate) fn settle(h: &mut Harness<'_, EffectcraftApp>) {
+    for _ in 0..600 {
+        h.step();
+        if h.state().frames.inflight() == 0 && h.state().frames.last_ms.lock().map(|v| *v > 0.0).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+/// The centre of the automation element `id`.
+pub(crate) fn centre(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
+    let [x, y, w, hh] = h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is registered")).rect;
+    egui::pos2(x + w / 2.0, y + hh / 2.0)
+}
+
+/// Click the centre of the automation element `id`.
+pub(crate) fn click_id(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
+    let p = centre(h, id);
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+}
+
+/// The active comp's 3D views (positions, active position, view cameras).
+pub(crate) fn views(h: &Harness<'_, EffectcraftApp>) -> Views3D {
+    let s = &h.state().session;
+    s.active_comp_id().and_then(|c| s.state.views3d.get(&c).cloned()).unwrap_or_default()
+}
+
+/// The value of `transform/{prop}` of `layer`.
+pub(crate) fn pos3(h: &mut Harness<'_, EffectcraftApp>, layer: u64, prop: &str) -> Vec<f64> {
+    let v = h.state_mut().session.execute("prop.get", json!({"layer": layer, "path": format!("transform/{prop}")})).unwrap()["value"].clone();
+    serde_json::from_value(v).unwrap()
+}
+
+/// A point of pane `pos` on its pasteboard: below the pane's corner controls and never on a layer.
+pub(crate) fn empty_point(h: &Harness<'_, EffectcraftApp>, pos: usize) -> Pos2 {
+    let id = format!("viewer.pane.{pos}");
+    let [x, y, ..] = h.state().auto.find(&id).unwrap_or_else(|| panic!("{id} is registered")).rect;
+    egui::pos2(x + 30.0, y + 40.0)
+}
+
+fn key(h: &Harness<'_, EffectcraftApp>, key: Key, pressed: bool, modifiers: Modifiers) {
+    h.event(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+}
+
+/// Drag `button` from `from` to `to` in 8 steps with `mods` held. The `before` keys go down
+/// before the press, the `during` keys after the first step of movement; all of them go up after
+/// the release. Each event is a frame of its own.
+pub(crate) fn drag_with(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, button: PointerButton, mods: Modifiers, before: &[Key], during: &[Key]) {
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::ModifiersChanged(mods));
+    for k in before {
+        key(h, *k, true, mods);
+    }
+    h.event(Event::PointerButton { pos: from, button, pressed: true, modifiers: mods });
+    h.step();
+    for i in 1..=8 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
+        if i == 1 {
+            for k in during {
+                key(h, *k, true, mods);
+            }
+        }
+        h.step();
+    }
+    h.event(Event::PointerButton { pos: to, button, pressed: false, modifiers: mods });
+    for k in before.iter().chain(during) {
+        key(h, *k, false, mods);
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    h.run_steps(3);
+}
+
+#[test]
+fn a_press_in_a_side_pane_activates_it_and_drags_in_the_same_press() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    // A floor layer, so the Top pane sees its face, not its edge.
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 90.0})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.pane.0.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a, a + egui::vec2(40.0, 30.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 0, "the Top pane became active");
+    let p1 = pos3(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 5.0 && (p1[2] - p0[2]).abs() > 5.0, "moved in X and Z: {p0:?} -> {p1:?}");
+    assert!((p1[1] - p0[1]).abs() < 1e-9, "Y unchanged");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pos3(&mut h, solid, "position"), p0, "one undo step");
+}
+
+#[test]
+fn activating_keeps_views_in_place_and_middle_click_keeps_the_selection() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    let before = [0, 1, 2, 3].map(|p| views(&h).view_at(p));
+    let empty = empty_point(&h, 1);
+    drag_with(&mut h, empty, empty, PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 1);
+    assert_eq!([0, 1, 2, 3].map(|p| views(&h).view_at(p)), before);
+    assert_eq!(h.state().session.state.selected_layers, vec![effectcraft_engine::project::LayerId(solid)]);
+    h.state_mut().session.execute("view.3d.custom2", json!({})).unwrap();
+    assert_eq!(views(&h).view_at(1), View3D::Custom2, "the View menu acts on the active pane");
+}
+
+#[test]
+fn each_position_keeps_its_own_picture_zoom() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().ui.viewer.zoom = Some(0.8);
+    h.run_steps(2);
+    let c = empty_point(&h, 0);
+    drag_with(&mut h, c, c, PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(h.state().ui.viewer.zoom, None, "position 0 starts fitted");
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c, PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(h.state().ui.viewer.zoom, Some(0.8), "position 3 got its zoom back");
+    // Another comp, then back: each position's framing survives the round trip.
+    let first = h.state().session.active_comp_id().unwrap();
+    h.state_mut().session.execute("comp.new", json!({"name": "B", "width": 640, "height": 360, "duration": 2})).unwrap();
+    h.run_steps(3);
+    h.state_mut().session.execute("comp.open", json!({"comp": first.0})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.viewer.zoom, Some(0.8));
+}
+
+#[test]
+fn the_locked_viewer_never_activates_a_pane() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.splitLockedViewer", json!({})).unwrap();
+    settle(&mut h);
+    let locked = h.state().auto.find("viewer.locked").map(|e| e.rect).unwrap_or_else(|| panic!("the locked viewer registers viewer.locked"));
+    let inside = egui::pos2(locked[0] + 20.0, locked[1] + locked[3] / 2.0);
+    drag_with(&mut h, inside, inside, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 3);
+    for p in 0..4 {
+        let r = h.state().auto.find(&format!("viewer.pane.{p}")).unwrap().rect;
+        assert!(r[0] >= locked[0] + locked[2], "pane {p} sits right of the locked viewer");
+    }
+}
+
+/// A side pane's view selector (in its corner) and the selector's popup (over the pane) choose the
+/// pane's view and leave the active pane alone.
+#[test]
+fn the_view_selector_of_a_side_pane_does_not_activate_it() {
+    let (mut h, _) = harness(4, "effectcraft");
+    let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
+    // Position 0's selector (the pane ids number them from 1).
+    click_id(&mut h, "viewer.view.1.type");
+    click_id(&mut h, &format!("viewer.view.1.typeItem.{left}"));
+    settle(&mut h);
+    assert_eq!(views(&h).active(), 3, "still the bottom-right pane");
+    assert_eq!(views(&h).view_at(0), View3D::Left);
+}
+
+/// A second button pressed while a drag holds the first one belongs to that drag: it does not
+/// switch the pane under the drag.
+#[test]
+fn a_second_button_during_a_drag_does_not_activate_another_pane() {
+    let (mut h, _) = harness(4, "effectcraft");
+    let (from, to) = (empty_point(&h, 3), empty_point(&h, 0));
+    h.event(Event::PointerMoved(from));
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    for i in 1..=8 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(views(&h).active(), 3, "the dragging pane stays active");
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(views(&h).active(), 3);
+}
+
+/// An active position the layout does not show (editor state set directly, which the layout
+/// commands never leave) shows that pane alone instead of panes stacked under it.
+#[test]
+fn an_active_position_the_layout_hides_shows_alone() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.activatePane", json!({"position": 1})).unwrap();
+    h.state_mut().session.state.view_layout = 2;
+    settle(&mut h);
+    assert!(h.state().auto.find("viewer.pane.1").is_some(), "the active pane is shown");
+    for p in [0, 3] {
+        assert!(h.state().auto.find(&format!("viewer.pane.{p}")).is_none(), "pane {p} is not drawn under it");
+    }
+}

@@ -1,7 +1,10 @@
 use super::tools::draw_rigs;
-use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, ViewerMap, json, pos2, three_d, vec2, widgets};
+use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, widgets};
 
-/// Draw the extra views of a 2- or 4-view layout and return the main view's rectangle.
+/// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
+/// the active pane's rectangle, where the viewer's pipeline runs. An inactive pane shows its
+/// view's picture, the camera and light wireframes and the selected layers' outlines, anchor
+/// points and axis gizmos, and takes the press that makes it active (`multiview`).
 pub(super) fn aux_views(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
@@ -10,35 +13,31 @@ pub(super) fn aux_views(
     full: Rect,
     bg: Color32,
 ) -> Rect {
-    let n = app.session.state.view_layout;
-    if n < 2 {
-        return full;
-    }
-    let gap = 2.0;
+    let n = app.session.state.view_layout.max(1);
     let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
-    let (main, aux): (Rect, Vec<(Rect, View3D)>) = if n == 2 {
-        let mid = full.center().x;
-        (
-            Rect::from_min_max(pos2(mid + gap / 2.0, full.min.y), full.max),
-            vec![(Rect::from_min_max(full.min, pos2(mid - gap / 2.0, full.max.y)), views.pane(0))],
-        )
-    } else {
-        let c = full.center();
-        let q = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
-        (
-            q(c.x + gap / 2.0, c.y + gap / 2.0, full.max.x, full.max.y),
-            vec![
-                (q(full.min.x, full.min.y, c.x - gap / 2.0, c.y - gap / 2.0), views.pane(0)),
-                (q(c.x + gap / 2.0, full.min.y, full.max.x, c.y - gap / 2.0), views.pane(1)),
-                (q(full.min.x, c.y + gap / 2.0, c.x - gap / 2.0, full.max.y), views.pane(2)),
-            ],
-        )
-    };
+    let active = views.active();
+    let mut panes = multiview::layout_rects(full, n, &views.shown(n));
+    // The layout commands keep the active position among the shown ones; editor state set
+    // directly may not: then the active pane shows alone rather than over hidden panes.
+    if !panes.iter().any(|(pos, _)| *pos == active) {
+        panes = vec![(active, full)];
+    }
+    let main = panes.iter().find(|(pos, _)| *pos == active).map_or(full, |(_, r)| *r);
     let ctx = ui.ctx().clone();
+    let label_of = |app: &EffectcraftApp, v: View3D| if comp.has_3d() { super::view3d_label(app, v) } else { crate::i18n::tr("Active Camera").to_string() };
+    for (pos, r) in &panes {
+        let label = label_of(app, views.view_at(*pos));
+        app.auto.add(&format!("viewer.pane.{pos}"), *r, &label);
+    }
+    if panes.len() < 2 {
+        multiview::publish(&ctx, cid, active, vec![(active, main, None)], vec![]);
+        return main;
+    }
     let p = ui.painter().clone();
     p.rect_filled(full, 0.0, Color32::from_black_alpha(200));
     let t = app.session.time();
     let (cw, ch) = (comp.width as f32, comp.height as f32);
+    let ppp = ctx.pixels_per_point();
     let share = app.session.state.share_view_options;
     // The camera and light wireframes of each view (as in After Effects, where every view of the
     // layout shows them), evaluated on a snapshot of the project.
@@ -57,11 +56,16 @@ pub(super) fn aux_views(
     };
     let selected = app.session.state.selected_layers.clone();
     let mut picked: Option<(usize, View3D)> = None;
-    for (i, (r, v)) in aux.into_iter().enumerate() {
+    let mut shown = vec![(active, main, None)];
+    let mut corners = vec![];
+    for (pos, r) in panes.into_iter().filter(|(pos, _)| *pos != active) {
+        let v = views.view_at(pos);
         p.rect_filled(r, 0.0, bg);
-        let fit = ((r.width() - 20.0) / cw).min((r.height() - 20.0) / ch).max(0.01);
-        let cr = Rect::from_center_size(r.center(), vec2(cw * fit, ch * fit));
-        let scale = (fit * ctx.pixels_per_point()).min(1.0) as f64;
+        // Framed as the pane will be when it is active, so its picture stays put then.
+        let frame = app.ui.viewer.pane_frames.get(pos).copied().unwrap_or_default();
+        let (map, _) = multiview::fit_map(r, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
+        let cr = Rect::from_min_size(map.origin, vec2(cw * map.zoom, ch * map.zoom));
+        let scale = (map.zoom * ppp).min(1.0) as f64;
         // The Active Camera pane renders through the comp's own camera; the others through their
         // view camera.
         let through_active = v == View3D::ActiveCamera;
@@ -69,10 +73,10 @@ pub(super) fn aux_views(
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (app.session.revision, cid.0, t.0, i, scale.to_bits(), format!("{cam:?}")).hash(&mut h);
+            (app.session.revision, cid.0, t.0, pos, scale.to_bits(), format!("{cam:?}")).hash(&mut h);
             h.finish()
         };
-        let id = egui::Id::unique(("viewer-aux", i));
+        let id = egui::Id::unique(("viewer-aux", pos));
         let cached: Option<(u64, egui::TextureHandle)> = ctx.data(|d| d.get_temp(id));
         let tex = match cached {
             Some((k, tex)) if k == key => tex,
@@ -84,46 +88,61 @@ pub(super) fn aux_views(
                     ..Default::default()
                 };
                 let img = app.session.render(cid, t, opts);
-                let tex = crate::frames::load_fitted(&ctx, format!("viewer-aux-{i}"), crate::frames::to_color_image(&img), egui::TextureOptions::LINEAR);
+                let tex = crate::frames::load_fitted(&ctx, format!("viewer-aux-{pos}"), crate::frames::to_color_image(&img), egui::TextureOptions::LINEAR);
                 ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
                 tex
             }
         };
+        let pp = p.with_clip_rect(r);
         let b = comp.background;
-        p.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
-        p.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        p.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
+        pp.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
+        pp.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        pp.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         if share && app.ui.viewer.safe_margins {
             for k in [0.9, 0.8] {
-                p.rect_stroke(Rect::from_center_size(cr.center(), cr.size() * k), 0.0, Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Middle);
+                pp.rect_stroke(Rect::from_center_size(cr.center(), cr.size() * k), 0.0, Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Middle);
             }
         }
         if comp.has_3d() {
-            let map = ViewerMap { origin: cr.min, zoom: fit, comp: [cw, ch], area: r };
-            draw_rigs(app, &p.with_clip_rect(r), &map, &ectx, &selected, cam, through_active, Some(&v.id()));
+            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through_active, Some(&v.id()));
         }
-        let label = if comp.has_3d() { super::view3d_label(app, v) } else { crate::i18n::tr("Active Camera").to_string() };
+        multiview::draw_selection(app, &pp, &map, &ectx, pos, (comp.has_3d() && !through_active).then_some(cam));
+        let label = label_of(app, v);
         p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &label, Tokens::ui(11.0), Color32::from_white_alpha(200));
         app.auto.add(&format!("viewer.view.{}", v.id()), r, &label);
-        if comp.has_3d()
-            && let Some(chosen) = pane_selector(app, ui, i + 1, r, v)
-        {
-            picked = Some((i + 1, chosen));
+        // Takes a press here, which `multiview::pre_activate` then hands to this pane as the
+        // active one in the same pass. Registered before the corner controls, which stay on top
+        // and take their own presses.
+        ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
+        if comp.has_3d() {
+            corners.push(selector_rect(r));
+            if let Some(chosen) = pane_selector(app, ui, pos, r, v) {
+                picked = Some((pos, chosen));
+            }
         }
+        shown.push((pos, r, Some(map)));
     }
-    if let Some((pane, v)) = picked
-        && let Err(e) = app.session.execute("view.setPaneView", json!({"pane": pane, "view": v.id(), "comp": cid.0}))
+    multiview::publish(&ctx, cid, active, shown, corners);
+    if let Some((pos, v)) = picked
+        && let Err(e) = app.session.execute("view.setPaneView", json!({"position": pos, "view": v.id(), "comp": cid.0}))
     {
         app.ui.status = e.to_string();
     }
     main
 }
 
-/// The view selector in the top-left corner of pane `pane` (1 to 3) of a multi-view layout, a
+/// Where a pane's view selector sits: its top-left corner.
+fn selector_rect(pane: Rect) -> Rect {
+    Rect::from_min_size(pane.min + vec2(6.0, 6.0), vec2(124.0, 20.0))
+}
+
+/// The view selector in the top-left corner of the inactive pane at layout position `pos`, a
 /// popup of every 3D view like the toolbar's 3D View menu. Returns the view chosen this frame.
-fn pane_selector(app: &mut EffectcraftApp, ui: &mut egui::Ui, pane: usize, area: Rect, current: View3D) -> Option<View3D> {
+fn pane_selector(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, area: Rect, current: View3D) -> Option<View3D> {
     let t = app.tokens;
-    let r = Rect::from_min_size(area.min + vec2(6.0, 6.0), vec2(124.0, 20.0));
+    let r = selector_rect(area);
+    // Its automation ids number the panes from 1 (position 0 is pane 1).
+    let pane = pos + 1;
     let pid = egui::Id::unique(("viewer-pane-view", pane));
     let response = widgets::dropdown(ui, r, &super::view3d_label(app, current), &t, pid);
     if response.clicked() {

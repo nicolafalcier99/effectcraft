@@ -139,24 +139,38 @@ fn clipboard_events(_: &FrameOutput) -> Vec<egui::Event> {
     Vec::new()
 }
 
-/// The Composition viewer's widget, its window's document canvas.
+/// The Composition viewer's widget, its window's document canvas: in a 2- or 4-view layout, the widget of the home
+/// position (the one-view layout's); the other positions have [`viewer_pane_id`].
 pub(crate) fn viewer_id() -> egui::Id {
     egui::Id::unique("viewer-interact")
+}
+
+/// The widget of the Composition viewer's layout position `pos`: the inactive pane's sensor, or the viewer itself
+/// while that pane is active. The home position's is [`viewer_id`], so a one-view layout has the same widget as before
+/// panes took input.
+pub(crate) fn viewer_pane_id(pos: usize) -> egui::Id {
+    if pos == effectcraft_engine::render::three_d::Views3D::HOME { viewer_id() } else { egui::Id::unique(("viewer-interact", pos)) }
+}
+
+/// Whether `id` is the widget of one of the viewer's four layout positions.
+fn is_viewer(id: egui::Id) -> bool {
+    (0..4).any(|pos| id == viewer_pane_id(pos))
 }
 
 /// Declares the Composition viewer, drawn in this pass, as the window's document canvas. With nothing focused it
 /// is the window's key target: the edit chords and the clipboard events stay in
 /// egui's input for EffectCraft's shortcuts. The focused viewer keeps its focus at Escape, which EffectCraft's own
 /// handlers read from egui.
-pub(crate) fn host_canvas(ctx: &egui::Context) {
+/// `id` is the widget of the active pane ([`viewer_pane_id`]).
+pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id) {
     const KEYS: KeyUse = KeyUse::CANVAS.with_edits(EditSet::ALL);
-    craft_ui::runtime::focus::host_canvas(ctx, viewer_id(), KEYS);
+    craft_ui::runtime::focus::host_canvas(ctx, id, KEYS);
 }
 
-/// The widget other than the Composition viewer that has the keyboard. The viewer as the focused Tab stop leaves the
-/// keys to EffectCraft, as with nothing focused.
+/// The widget other than the Composition viewer that has the keyboard. The viewer (any of its panes) as the focused
+/// Tab stop leaves the keys to EffectCraft, as with nothing focused.
 pub(crate) fn focused_widget(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|m| m.focused()).filter(|id| *id != viewer_id())
+    ctx.memory(|m| m.focused()).filter(|id| !is_viewer(*id))
 }
 
 /// Whether a widget other than the Composition viewer has the keyboard ([`focused_widget`]).
