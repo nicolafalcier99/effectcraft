@@ -301,6 +301,11 @@ pub(crate) fn toggle_menu(ctx: &egui::Context, prefix: &str) {
     egui::Popup::toggle_id(ctx, menu_id(prefix));
 }
 
+/// Close the view menu with automation `prefix`.
+pub(crate) fn close_menu(ctx: &egui::Context, prefix: &str) {
+    egui::Popup::close_id(ctx, menu_id(prefix));
+}
+
 /// Close the menus of the layout positions in 0..4 that `drawn` does not list: a menu that is not
 /// drawn would stay open in egui's memory and hold the keyboard shortcuts (`any_menu_open`), or
 /// reappear open later (a pane that became active, or a layout without it).
@@ -412,7 +417,7 @@ pub(crate) fn lock_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usiz
     use crate::i18n::tr;
     let t = app.tokens;
     let tip = if locked { tr("Unlock view") } else { tr("Lock view") };
-    let resp = ui.interact(r, egui::Id::unique(("viewer-pane-lock", pos)), egui::Sense::click()).on_hover_text(tip.to_string());
+    let resp = ui.interact(r, egui::Id::unique(("viewer-pane-lock", pos)), egui::Sense::click_and_drag()).on_hover_text(tip.to_string());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let p = ui.painter();
     p.rect_filled(r, 3.0, Color32::from_black_alpha(if resp.hovered() { 170 } else { 110 }));

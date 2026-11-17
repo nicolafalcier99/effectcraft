@@ -7,7 +7,9 @@ use effectcraft_ui_egui::EffectcraftApp;
 use egui_kittest::Harness;
 use serde_json::json;
 
-use super::ui_multiview::{centre, click_id, empty_point, harness, settle, views};
+use egui::{Modifiers, PointerButton};
+
+use super::ui_multiview::{centre, click_id, drag_with, harness, pos3, settle, views};
 
 #[test]
 fn every_pane_has_a_lock_and_the_menu_groups_flat_views() {
@@ -68,14 +70,48 @@ fn a_pane_menu_closes_when_its_pane_becomes_active() {
     assert!(!egui::Popup::is_any_open(&h.ctx), "no menu is left open to hold the shortcuts");
 }
 
-/// A pane's corner controls do not activate it, and a press on the lock leaves the active pane.
+/// A press on an inactive pane's lock or on its view button leaves the active pane alone.
 #[test]
 fn pressing_a_corner_control_does_not_activate_its_pane() {
     let (mut h, _) = harness(4, "effectcraft");
-    click_id(&mut h, "viewer.pane.1.lock");
+    for id in ["viewer.pane.1.lock", "viewer.pane.1.view"] {
+        click_id(&mut h, id);
+        assert_eq!(views(&h).active(), 3, "{id}");
+    }
+}
+
+/// A press-drag-release on the active pane's lock is the lock's: it does not start a marquee,
+/// deselect the layer or move anything in the viewer under it.
+#[test]
+fn dragging_on_the_active_lock_does_not_reach_the_viewer() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    let before = (h.state().session.state.selected_layers.clone(), pos3(&mut h, solid, "position"));
+    let from = centre(&h, "viewer.pane.3.lock");
+    drag_with(&mut h, from, from + egui::vec2(-12.0, 14.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    settle(&mut h);
+    assert_eq!(h.state().session.state.selected_layers, before.0, "the selection stays");
+    assert_eq!(pos3(&mut h, solid, "position"), before.1);
     assert_eq!(views(&h).active(), 3);
-    let p = empty_point(&h, 1);
-    assert!(p.y > centre(&h, "viewer.pane.1.lock").y, "the pane's empty point is below its controls");
+}
+
+/// The toolbar's 3D View menu closes when the comp stops being 3D and its dropdown is not drawn.
+#[test]
+fn the_toolbar_menu_closes_when_the_comp_turns_2d() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    click_id(&mut h, "viewer.view3d");
+    assert!(h.state().auto.find("viewer.view3d.item.default").is_some());
+    let cam = h
+        .state()
+        .session
+        .active_comp_id()
+        .and_then(|c| h.state().session.project.comp(c).and_then(|c| c.layers.iter().find(|l| l.id.0 != solid).map(|l| l.id.0)))
+        .unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [cam]})).unwrap();
+    h.state_mut().session.execute("edit.clear", json!({})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find("viewer.view3d").is_none(), "a 2D comp has no 3D View dropdown");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "no menu is left open to hold the shortcuts");
 }
 
 /// A 2D comp has neither a lock nor a view menu on its panes (as before).

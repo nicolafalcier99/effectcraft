@@ -976,6 +976,8 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         }
         x += 2.0;
     } else {
+        // The menu is not drawn in a 2D comp: it must not stay open in egui's memory.
+        crate::panels::viewer::close_view_menu(ui.ctx(), "viewer.view3d");
         // A 2D comp has no 3D View menu, but it can still be in a 2/4-view layout: keep the way back.
         x = layout_switch(app, ui, x, cy, &t);
     }
