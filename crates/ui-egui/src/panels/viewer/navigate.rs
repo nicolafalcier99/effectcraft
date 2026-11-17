@@ -2,7 +2,9 @@
 //! choice of Settings ▸ 3D ▸ Navigation (DESIGN §6). In the active pane (a press makes the pane
 //! under the pointer active first, `multiview`) Option + drag on empty space orbits the pane's
 //! view, Space + drag and the middle button pan it, Z held before the press + drag and Alt +
-//! right-drag dolly it, and Shift keeps an orbit or a pan on one direction. The commands carry
+//! right-drag dolly it, and Shift keeps an orbit or a pan on one direction. The mouse wheel and a
+//! pinch dolly the view of the pane under the pointer, a two-finger trackpad swipe orbits it and
+//! Shift + swipe pans it, in every pane ([`scroll_nav`]). The commands carry
 //! `navigate: true`, so the camera layer never moves: an orbit of the Active Camera view makes the
 //! pane's Custom view, and a pan or dolly there slides or magnifies the picture as today. A locked
 //! view (§8), a 2D comp and the "EffectCraft" choice keep today's viewer. The toolbar's camera tools
@@ -11,7 +13,7 @@
 
 use effectcraft_engine::project::{Comp, ItemId};
 use effectcraft_engine::render::three_d::{View3D, Views3D};
-use egui::{Vec2, vec2};
+use egui::{Pos2, Vec2, vec2};
 use serde_json::json;
 
 use super::{EffectcraftApp, Gesture, Tool, Vw, drag_merge_key, multiview};
@@ -239,11 +241,74 @@ fn picture(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, tool: Tool, d: V
     }
     let Some(at) = ui.input(|i| i.pointer.press_origin()).filter(|_| d.y != 0.0) else { return };
     let nz = (v.zoom * (-d.y / 300.0).exp()).clamp(0.01, 32.0);
-    let before = v.map.to_comp(at);
-    let origin = at - vec2(before[0] as f32 * nz, before[1] as f32 * nz);
-    let pan = origin + vec2(v.cw * nz / 2.0, v.ch * nz / 2.0) - v.area.center();
+    zoom_about(viewer, at, v.map.to_comp(at), nz, vec2(v.cw, v.ch), v.area.center());
+}
+
+/// Magnify the picture to `nz` keeping the comp point `comp_at` under the screen point `at`:
+/// `size` is the comp's size in pixels and `centre` the middle of the area it is framed in.
+pub(super) fn zoom_about(viewer: &mut crate::state::ViewerState, at: Pos2, comp_at: [f64; 2], nz: f32, size: Vec2, centre: Pos2) {
+    let origin = at - vec2(comp_at[0] as f32 * nz, comp_at[1] as f32 * nz);
+    let pan = origin + size * nz / 2.0 - centre;
     viewer.zoom = Some(nz);
     viewer.pan = [pan.x, pan.y];
+}
+
+/// The wheel, a pinch or a trackpad swipe over the pane at layout position `pos` moves that pane's
+/// view (DESIGN §6): the mouse wheel and a pinch dolly (the eye-to-point-of-interest distance
+/// scales by `1 / scroll.zoom`; an orthographic view scales by `scroll.zoom`), a two-finger swipe
+/// orbits with the drag's factors, flat views included, and Shift + swipe pans (`mag` is the
+/// picture's magnification in that pane, as for a drag). On the Active Camera view a swipe orbits
+/// into the pane's Custom view while the wheel, a pinch and Shift + swipe are left to the picture
+/// (false). Momentum after the fingers lift moves nothing. True when the scroll is used; false
+/// leaves it to today's picture zoom and pan, or to nothing in a pane that is not active.
+pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scroll: &crate::panels::ViewerScroll, mag: f32) -> bool {
+    let Some(view) = nav_view(app, cid, pos) else { return false };
+    let on_camera = view == View3D::ActiveCamera;
+    let zooming = scroll.zoom.is_finite() && (scroll.zoom - 1.0).abs() > 3e-4;
+    let moving = scroll.pan.x.is_finite() && scroll.pan.y.is_finite() && scroll.pan != Vec2::ZERO;
+    let swipe = scroll.trackpad && !scroll.shift;
+    let mut used = false;
+    let mut sent: Vec<(&str, serde_json::Value)> = vec![];
+    if moving {
+        if scroll.momentum {
+            // The swipe's tail is not a new swipe; a Shift + swipe's tail on the Active Camera
+            // view stays the picture's.
+            used = swipe || !on_camera;
+        } else if swipe {
+            used = true;
+            let d = scroll.pan;
+            sent.push(("camera.orbit", json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4})));
+        } else if !on_camera {
+            // A wheel's sideways scroll is not a pan.
+            used = true;
+            if scroll.trackpad {
+                let mag = if mag.is_finite() && mag > 0.0 { mag } else { 1.0 };
+                sent.push(("camera.pan", json!({"dx": (scroll.pan.x / mag) as f64, "dy": (scroll.pan.y / mag) as f64})));
+            }
+        }
+    }
+    if zooming && !on_camera {
+        used = true;
+        let comp = app.session.project.comp(cid);
+        let (w, h) = comp.map_or((640.0, 360.0), |c| (c.width as f64, c.height as f64));
+        let cam = app.session.state.views3d.get(&cid).cloned().unwrap_or_default().cam(view, w, h);
+        let z = scroll.zoom as f64;
+        let amount = if cam.ortho {
+            500.0 * z.ln()
+        } else {
+            let dist = (0..3).map(|i| (cam.eye[i] - cam.poi[i]).powi(2)).sum::<f64>().sqrt();
+            dist * (1.0 - 1.0 / z)
+        };
+        sent.push(("camera.dolly", json!({"amount": amount})));
+    }
+    for (command, mut params) in sent {
+        params["position"] = json!(pos);
+        params["navigate"] = json!(true);
+        if let Err(e) = app.session.execute(command, params) {
+            app.ui.status = e.to_string();
+        }
+    }
+    used
 }
 
 /// This frame's movement `d` of a navigation drag with Shift (`shift`) kept on one direction:

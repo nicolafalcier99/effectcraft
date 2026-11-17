@@ -300,3 +300,99 @@ fn z_held_with_the_pen_tool_dollies_and_adds_no_mask() {
     assert_eq!(mask_count(&h, solid), masks, "no mask on the selected layer");
     assert_eq!(h.state().session.history.undo.len(), undo, "nothing to undo");
 }
+
+/// A wheel notch (`unit` lines, source Wheel) or a trackpad swipe (`unit` points, source Trackpad)
+/// at `at`, with `mods` held.
+fn wheel(h: &mut Harness<'_, EffectcraftApp>, at: egui::Pos2, delta: egui::Vec2, unit: egui::MouseWheelUnit, source_trackpad: bool, mods: Modifiers) {
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    h.event(egui::Event::MouseWheel {
+        unit,
+        delta,
+        modifiers: mods,
+        // egui only takes a scroll's delta from a Move event.
+        phase: egui::TouchPhase::Move,
+        source: if source_trackpad { egui::MouseWheelSource::Trackpad } else { egui::MouseWheelSource::Wheel },
+    });
+    // egui spreads a scroll over the frames that follow it.
+    h.run_steps(30);
+}
+
+fn dist(c: &effectcraft_render::three_d::ViewCam) -> f64 {
+    (0..3).map(|i| (c.eye[i] - c.poi[i]).powi(2)).sum::<f64>().sqrt()
+}
+
+#[test]
+fn wheel_dollies_and_swipe_orbits_the_pane_under_the_pointer() {
+    let (mut h, _) = harness(4, "aeBlender");
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 1, "view": "custom1"})).unwrap();
+    settle(&mut h);
+    let over = centre(&h, "viewer.pane.1");
+    let d0 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    wheel(&mut h, over, egui::vec2(0.0, 3.0), egui::MouseWheelUnit::Line, false, Modifiers::NONE);
+    let d1 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    assert_ne!(d1.eye, d0.eye, "wheel dollied the side pane");
+    assert_eq!(views(&h).active(), 3, "without activating it");
+    wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
+    let d2 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    assert!((dist(&d2) - dist(&d1)).abs() < 1e-6 && d2.eye != d1.eye, "swipe orbits at the same distance");
+}
+
+#[test]
+fn a_swipe_orbits_every_view_and_momentum_does_nothing() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let over = centre(&h, "viewer.pane.0");
+    let start = views(&h).cam(View3D::Top, 640.0, 360.0);
+    wheel(&mut h, over, egui::vec2(0.0, 30.0), egui::MouseWheelUnit::Point, true, Modifiers::SHIFT);
+    assert_eq!(views(&h).view_at(0), View3D::Top, "Shift + swipe pans: still Top");
+    let top = views(&h).cam(View3D::Top, 640.0, 360.0);
+    assert_ne!(top, start, "Shift + swipe panned Top");
+    wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
+    assert_eq!(views(&h).view_at(0), View3D::Scratch(0), "a swipe orbits Top into this pane's Custom view");
+    assert_eq!(views(&h).cam(View3D::Top, 640.0, 360.0).eye, top.eye, "Top itself keeps its angle");
+    // Let the swipe's own smoothing finish first.
+    let c0 = views(&h).cam(View3D::Scratch(0), 640.0, 360.0);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(40.0, 0.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Momentum,
+    });
+    h.run_steps(30);
+    assert_eq!(views(&h).cam(View3D::Scratch(0), 640.0, 360.0), c0, "momentum after the fingers lift is ignored");
+}
+
+#[test]
+fn on_the_active_camera_view_the_wheel_magnifies_and_a_swipe_makes_a_custom_view() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    let p0 = pos3(&mut h, cam, "position");
+    let over = centre(&h, "viewer.pane.3");
+    wheel(&mut h, over, egui::vec2(0.0, 3.0), egui::MouseWheelUnit::Line, false, Modifiers::NONE);
+    assert!(h.state().ui.viewer.zoom.is_some(), "the wheel magnified the picture");
+    assert_eq!(views(&h).current, View3D::ActiveCamera);
+    wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
+    assert_eq!(views(&h).current, View3D::Scratch(3));
+    assert_eq!(pos3(&mut h, cam, "position"), p0, "the camera layer never moved");
+}
+
+#[test]
+fn a_locked_view_and_the_default_setting_keep_todays_scroll() {
+    let (mut h, _) = harness(4, "aeBlender");
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 1, "view": "custom1"})).unwrap();
+    h.state_mut().session.execute("view.lock", json!({"position": 1, "value": true})).unwrap();
+    settle(&mut h);
+    let over = centre(&h, "viewer.pane.1");
+    let before = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    wheel(&mut h, over, egui::vec2(0.0, 3.0), egui::MouseWheelUnit::Line, false, Modifiers::NONE);
+    assert_eq!(views(&h).cam(View3D::Custom1, 640.0, 360.0), before, "a locked view ignores the wheel");
+    let (mut h, _) = harness(4, "effectcraft");
+    let over = centre(&h, "viewer.pane.1");
+    let before = views(&h).cam(views(&h).view_at(1), 640.0, 360.0);
+    wheel(&mut h, over, egui::vec2(0.0, 3.0), egui::MouseWheelUnit::Line, false, Modifiers::NONE);
+    assert_eq!(views(&h).cam(views(&h).view_at(1), 640.0, 360.0), before, "the default setting leaves side panes alone");
+    let active = centre(&h, "viewer.pane.3");
+    wheel(&mut h, active, egui::vec2(0.0, 3.0), egui::MouseWheelUnit::Line, false, Modifiers::NONE);
+    assert!(h.state().ui.viewer.zoom.is_some(), "and the active pane zooms its picture");
+}

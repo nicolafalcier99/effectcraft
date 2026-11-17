@@ -940,7 +940,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 /// Frames to step when wheel scrubbing is on, or `None` when this gesture should zoom or pan.
 /// A scrub notch's smoothed tail stays a scrub after the wheel event itself is gone, so that
 /// tail does not zoom or pan (#1218).
-fn wheel_scrub_frames(ctx: &egui::Context, pref: bool, scroll: &super::ViewerScroll) -> Option<i64> {
+pub(super) fn wheel_scrub_frames(ctx: &egui::Context, pref: bool, scroll: &super::ViewerScroll) -> Option<i64> {
     let tail_id = egui::Id::unique("viewer-wheel-scrub-tail");
     let was_tail: bool = ctx.data(|d| d.get_temp(tail_id)).unwrap_or(false);
     let moving = scroll.pan != egui::Vec2::ZERO || (scroll.zoom - 1.0).abs() > 3e-4;
@@ -1041,6 +1041,11 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         // instead, including the smoothed tail of that notch so it does not zoom or pan (#1218).
         let scroll = super::viewer_scroll(&ctx);
         let scrub = wheel_scrub_frames(&ctx, app.session.prefs.general.viewer_wheel_scrubbing, &scroll);
+        // With the After Effects + Blender keys the scroll moves the pane's view (never the camera layer).
+        let navigated = scrub.is_none() && area.contains(hp) && {
+            let pos = multiview::active_pos(app, v.cid);
+            navigate::scroll_nav(app, v.cid, pos, &scroll, zoom)
+        };
         if let Some(frames) = scrub {
             if frames != 0 && area.contains(hp) {
                 if app.playback.playing {
@@ -1048,17 +1053,12 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                 }
                 let _ = app.session.execute("time.step", json!({"frames": frames}));
             }
-        } else if scroll.pan != egui::Vec2::ZERO && area.contains(hp) {
+        } else if !navigated && scroll.pan != egui::Vec2::ZERO && area.contains(hp) {
             app.ui.viewer.pan = [app.ui.viewer.pan[0] + scroll.pan.x, app.ui.viewer.pan[1] + scroll.pan.y];
         }
-        if scrub.is_none() && (scroll.zoom - 1.0).abs() > 3e-4 && area.contains(hp) {
+        if scrub.is_none() && !navigated && (scroll.zoom - 1.0).abs() > 3e-4 && area.contains(hp) {
             let nz = (zoom * scroll.zoom).clamp(0.01, 32.0);
-            let before = map.to_comp(hp);
-            let new_origin = hp - vec2(before[0] as f32 * nz, before[1] as f32 * nz);
-            let new_center = new_origin + vec2(cw * nz / 2.0, ch * nz / 2.0);
-            let pan = new_center - area.center();
-            app.ui.viewer.zoom = Some(nz);
-            app.ui.viewer.pan = [pan.x, pan.y];
+            navigate::zoom_about(&mut app.ui.viewer, hp, map.to_comp(hp), nz, vec2(cw, ch), area.center());
         }
     } else {
         app.pointer_comp = None;
@@ -1844,10 +1844,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             Tool::Zoom => {
                 let k = if mods.alt { 0.5 } else { 2.0 };
                 let nz = (zoom * k).clamp(0.01, 32.0);
-                let new_origin = pos - vec2(cpt[0] as f32 * nz, cpt[1] as f32 * nz);
-                let pan = new_origin + vec2(cw * nz / 2.0, ch * nz / 2.0) - area.center();
-                app.ui.viewer.zoom = Some(nz);
-                app.ui.viewer.pan = [pan.x, pan.y];
+                navigate::zoom_about(&mut app.ui.viewer, pos, cpt, nz, vec2(cw, ch), area.center());
             }
             Tool::Type | Tool::TypeVertical => {}
             Tool::Pen | Tool::MaskFeather => {}

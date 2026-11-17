@@ -1,3 +1,4 @@
+use super::navigate;
 use super::tools::draw_rigs;
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, vt, widgets};
 use crate::frames::FrameKey;
@@ -35,6 +36,9 @@ pub(super) fn aux_views(
         multiview::publish(&ctx, cid, active, vec![(active, main, None)], vec![]);
         return main;
     }
+    scroll_inactive(app, ui, comp, cid, &panes, active);
+    // Navigation by scroll just now moved a pane's view.
+    let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
     let p = ui.painter().clone();
     p.rect_filled(full, 0.0, Color32::from_black_alpha(200));
     let t = app.session.time();
@@ -129,6 +133,35 @@ pub(super) fn aux_views(
         app.ui.status = e.to_string();
     }
     main
+}
+
+/// The wheel, a pinch or a swipe over an inactive pane moves that pane's view, without making it
+/// active (After Effects + Blender keys, `navigate::scroll_nav`). A locked view, a 2D comp, the
+/// "EffectCraft" setting, a popup over the pane and a wheel that scrubs frames leave it alone.
+fn scroll_inactive(
+    app: &mut EffectcraftApp,
+    ui: &egui::Ui,
+    comp: &effectcraft_engine::project::Comp,
+    cid: effectcraft_engine::project::ItemId,
+    panes: &[(usize, Rect)],
+    active: usize,
+) {
+    if !comp.has_3d() || !ui.is_enabled() {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let Some(at) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+    let Some((pos, r)) = panes.iter().copied().find(|(pos, r)| *pos != active && r.contains(at)) else { return };
+    if ctx.layer_id_at(at) != Some(ui.layer_id()) {
+        return;
+    }
+    let scroll = crate::panels::viewer_scroll(&ctx);
+    if super::wheel_scrub_frames(&ctx, app.session.prefs.general.viewer_wheel_scrubbing, &scroll).is_some() {
+        return;
+    }
+    let frame = app.ui.viewer.pane_frames.get(pos).copied().unwrap_or_default();
+    let (map, _) = multiview::fit_map(vt::inset(app, r), [comp.width as f32, comp.height as f32], frame, app.ui.viewer.fit_up_to_100, ctx.pixels_per_point());
+    navigate::scroll_nav(app, cid, pos, &scroll, map.zoom);
 }
 
 /// What a side pane drew last: the frame's key and its texture, and the key of a frame that could not be shown.
