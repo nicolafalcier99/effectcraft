@@ -339,6 +339,10 @@ pub struct ViewerState {
     /// The comp id and layout position whose framing `zoom` and `pan` hold.
     #[serde(skip)]
     pub(crate) framed: Option<(u64, usize)>,
+    /// The comp id and layout position the frame on screen was shown for (a pane that became
+    /// active shows its own frame only once that has come).
+    #[serde(skip)]
+    pub(crate) shown_for: Option<(u64, usize)>,
 }
 
 /// One layout position's picture framing: magnification (None = fit) and pan, as in
@@ -377,6 +381,7 @@ impl Default for ViewerState {
             custom_pasteboard: [0x80, 0x80, 0x80],
             pane_frames: Default::default(),
             framed: None,
+            shown_for: None,
         }
     }
 }

@@ -16,7 +16,6 @@ use serde_json::json;
 
 use super::{VIEW_CAM, ViewerMap, gizmo3d, gv2, layer_outline, layer_quad, snap_to_pixels};
 use crate::EffectcraftApp;
-use crate::frames::FrameKey;
 use crate::state::PaneFrame;
 
 /// Space between neighbouring panes, in points.
@@ -28,9 +27,23 @@ pub(crate) fn input_id(pos: usize) -> egui::Id {
     crate::framework::viewer_pane_id(pos)
 }
 
-/// The active layout position of comp `cid`'s viewer.
+/// The active layout position of comp `cid`'s viewer. A comp with no 3D layer keeps the viewer as
+/// it was: the bottom-right pane takes the input, and a position activated while the comp had 3D
+/// layers is kept for when they come back.
 pub(super) fn active_pos(app: &EffectcraftApp, cid: ItemId) -> usize {
+    if !app.session.project.comp(cid).is_some_and(|c| c.has_3d()) {
+        return Views3D::HOME;
+    }
     app.session.state.views3d.get(&cid).map_or(Views3D::HOME, Views3D::active)
+}
+
+/// The positions the layout of `views` (1, 2 or 4) shows in comp `cid`: one view shows the active
+/// position.
+pub(super) fn shown_positions(app: &EffectcraftApp, cid: ItemId, views: u8) -> Vec<usize> {
+    if views <= 1 {
+        return vec![active_pos(app, cid)];
+    }
+    app.session.state.views3d.get(&cid).map_or_else(|| Views3D::default().shown(views), |v| v.shown(views))
 }
 
 /// Where layout positions `shown` sit in `full` for a `layout` of 1, 2 or 4 views: one view fills
@@ -82,27 +95,6 @@ pub(super) fn publish(ctx: &egui::Context, comp: ItemId, active: usize, panes: V
     ctx.data_mut(|d| d.insert_temp(panes_id(), Panes { comp: comp.0, pass, active, panes, corners }));
 }
 
-fn shown_id(pos: usize) -> egui::Id {
-    egui::Id::unique(("viewer-pane-shown", pos))
-}
-
-/// Record the key of the picture the side pane at `pos` drew this pass (`None`: nothing yet).
-pub(super) fn note_shown(ctx: &egui::Context, pos: usize, key: Option<FrameKey>) {
-    ctx.data_mut(|d| match key {
-        Some(k) => {
-            d.insert_temp(shown_id(pos), k);
-        }
-        None => {
-            d.remove::<FrameKey>(shown_id(pos));
-        }
-    });
-}
-
-/// The cache key of the picture the side pane at layout position `pos` drew in the last pass.
-pub fn shown_frame_key(ctx: &egui::Context, pos: usize) -> Option<FrameKey> {
-    ctx.data(|d| d.get_temp(shown_id(pos)))
-}
-
 /// The layout position of the pane under screen point `p`, as the viewer last laid them out.
 pub(crate) fn pane_at(ctx: &egui::Context, p: Pos2) -> Option<usize> {
     published(ctx)?.panes.iter().find(|(_, r, _)| r.contains(p)).map(|(pos, ..)| *pos)
@@ -133,9 +125,7 @@ pub(super) fn pre_activate(app: &mut EffectcraftApp, ui: &egui::Ui, cid: ItemId)
     });
     let (Some(at), Some(last)) = (press, published(ctx)) else { return };
     let Some(pos) = pane_at(ctx, at) else { return };
-    let layout = app.session.state.view_layout.max(1);
-    let views = app.session.state.views3d.get(&cid);
-    let shown = views.map_or_else(|| Views3D::default().shown(layout), |v| v.shown(layout));
+    let shown = shown_positions(app, cid, app.session.state.view_layout.max(1));
     let inactive = pos != last.active && pos != active_pos(app, cid) && shown.contains(&pos);
     let ours = ui.is_enabled() && ctx.layer_id_at(at) == Some(ui.layer_id()) && !last.corners.iter().any(|r| r.contains(at));
     // A second button pressed during a drag belongs to that drag, which must not change panes
@@ -149,13 +139,15 @@ pub(super) fn pre_activate(app: &mut EffectcraftApp, ui: &egui::Ui, cid: ItemId)
     }
 }
 
-/// Each layout position keeps its own picture framing: when the active position or the comp
-/// changed since the last pass, the framing in `zoom` and `pan` is stored for the position it
-/// belonged to and the active position's comes out.
+/// Each layout position of a 2- or 4-view layout keeps its own picture framing: when the active
+/// position or the comp changed since the last pass, the framing in `zoom` and `pan` is stored for
+/// the position it belonged to and the active position's comes out. One view keeps its framing,
+/// as before (whichever position it shows).
 pub(super) fn sync_framing(app: &mut EffectcraftApp, cid: ItemId) {
     let now = (cid.0, active_pos(app, cid));
+    let several = app.session.state.view_layout > 1;
     let v = &mut app.ui.viewer;
-    if let Some((_, was)) = v.framed.filter(|f| *f != now) {
+    if let Some((_, was)) = v.framed.filter(|f| several && *f != now) {
         if let Some(slot) = v.pane_frames.get_mut(was) {
             *slot = PaneFrame { zoom: v.zoom, pan: v.pan };
         }
@@ -234,6 +226,16 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
     }
     gizmo3d::register(app, &format!("viewer.pane.{pos}.gizmo"), &parts, &arrows, map.area.right_top());
     VIEW_CAM.with(|c| c.set(viewer_cam));
+}
+
+/// The picture that stands in for the frame on screen while that frame is another position's:
+/// right after a pane became active, until its own frame is shown (the frame on screen still is
+/// the previously active pane's, another view). `Some(picture)`: draw that, the pane's last side
+/// pane picture (`None`: it has none); `None`: the frame on screen is this pane's.
+pub(super) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId) -> Option<Option<egui::TextureId>> {
+    let active = active_pos(app, cid);
+    let (comp, pos) = app.ui.viewer.shown_for?;
+    (comp == cid.0 && pos != active).then(|| super::view::side_picture(ctx, cid, active))
 }
 
 /// What a row of the view menu chose.

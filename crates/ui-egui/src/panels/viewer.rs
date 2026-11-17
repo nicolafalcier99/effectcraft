@@ -218,6 +218,21 @@ struct Vw<'a> {
     puppet_layers: Vec<(&'a Layer, super::puppet_tool::Overlay)>,
 }
 
+/// The viewer's `zoom` and `pan` are the active pane's: after a pane of the active comp became
+/// active since the viewer's last pass (`view.activatePane`), its own framing comes out now, so a
+/// control request that reads or sets them acts on that pane.
+pub(crate) fn sync_framing(app: &mut EffectcraftApp) {
+    if let Some(cid) = app.session.active_comp_id() {
+        multiview::sync_framing(app, cid);
+    }
+}
+
+/// See [`multiview::stand_in`]: the picture that stands in for the frame on screen of another
+/// layout position, right after a pane became active.
+pub(crate) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: effectcraft_engine::project::ItemId) -> Option<Option<egui::TextureId>> {
+    multiview::stand_in(app, ctx, cid)
+}
+
 /// Draws the viewer panel in `rect` for the active comp and handles its input.
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
@@ -230,6 +245,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // that pane, through its view and with its framing, and takes the same press.
     multiview::pre_activate(app, ui, cid);
     multiview::sync_framing(app, cid);
+    view::hand_over(app, &ctx, cid);
     let comp = app.session.project.comp_arc(cid).unwrap_or_else(|| effectcraft_engine::project::Comp::new(1920, 1080, Default::default(), Tick::ZERO).into());
     let comp_name = app.session.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let p = ui.painter().clone();
@@ -438,6 +454,9 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
         }
+        // The frame on screen is the active pane's, also when that pane became active on the
+        // frame already there (two panes on the same view and magnification).
+        app.ui.viewer.shown_for = Some((cid.0, multiview::active_pos(app, cid)));
     }
     if app.ui.viewer.transparency_grid {
         checker(&painter, comp_rect);
@@ -2237,7 +2256,8 @@ mod geometry;
 mod gesture;
 mod gizmo3d;
 mod multiview;
-pub use multiview::shown_frame_key;
+#[doc(hidden)]
+pub use view::shown_frame_key;
 pub(crate) mod navigate;
 mod shapes;
 mod tools;

@@ -18,8 +18,8 @@ pub(super) fn aux_views(
 ) -> Rect {
     let n = app.session.state.view_layout.max(1);
     let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
-    let active = views.active();
-    let mut panes = multiview::layout_rects(full, n, &views.shown(n));
+    let active = multiview::active_pos(app, cid);
+    let mut panes = multiview::layout_rects(full, n, &multiview::shown_positions(app, cid, n));
     // The layout commands keep the active position among the shown ones; editor state set
     // directly may not: then the active pane shows alone rather than over hidden panes.
     if !panes.iter().any(|(pos, _)| *pos == active) {
@@ -79,26 +79,48 @@ pub(super) fn aux_views(
         let frame = app.ui.viewer.pane_frames.get(pos).copied().unwrap_or_default();
         let (map, _) = multiview::fit_map(inner, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
         let cr = Rect::from_min_size(map.origin, vec2(cw * map.zoom, ch * map.zoom));
-        let scale = (map.zoom * ppp).min(1.0) as f64;
-        // The Active Camera pane renders through the comp's own camera; the others through their
-        // view camera.
+        let scale = pane_scale(map.zoom * ppp);
+        // The Active Camera pane renders through the comp's own camera (as a 2D comp's panes do),
+        // so a move of the camera layer is an edit of the frame it shows, which the pane follows
+        // like any other; the others render through their view camera.
         let through_active = v == View3D::ActiveCamera;
         let cam = if through_active { three_d::active_camera(&ectx) } else { views.cam(v, comp.width as f64, comp.height as f64).state() };
-        let (key, img) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, cam);
-        // A pane keeps drawing its last picture until the frame it asked for lands.
+        // Rendered in the background, as a passive viewer's frame is: the pane draws its last
+        // picture until the frame it asked for lands, and during an edit (a drag in the active
+        // pane) the newest completed revision of that frame.
         let id = egui::Id::unique(("viewer-aux", pos));
         let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-        if let Some(img) = img
-            && pane_step(key, pic.drawn.as_ref().map(|(k, _)| *k), pic.failed) == PaneStep::Convert
+        let drawn = pic.drawn.as_ref().map(|(k, _)| *k).filter(|k| k.comp == cid.0);
+        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, (comp.has_3d() && !through_active).then_some(cam), pos, drawn);
+        let mut changed = false;
+        if let Some((k, img)) = got
+            && pane_step(k, drawn, pic.failed) == PaneStep::Convert
         {
             match pane_texture(app, &ctx, pos, img, pic.drawn.as_ref().map(|(_, t)| t)) {
-                Some(t) => pic.drawn = Some((key, t)),
+                Some(t) => {
+                    // The frame it asked for: the pane holds it now, the cache need not keep it.
+                    if k == key {
+                        app.frames.release_pane(pos);
+                    }
+                    pic.drawn = Some((k, t));
+                }
                 // Not retried every UI frame: the next try waits for a different frame.
-                None => pic.failed = Some(key),
+                None => pic.failed = Some(k),
             }
+            changed = true;
+        }
+        // The frame drawn, asked for again at a later revision (an undo, an edit elsewhere): that
+        // revision is the one it is now, the lower bound of the frames that may replace it.
+        if let Some((k, _)) = pic.drawn.as_mut()
+            && *k == key
+            && k.revision < key.revision
+        {
+            k.revision = key.revision;
+            changed = true;
+        }
+        if changed {
             ctx.data_mut(|d| d.insert_temp(id, pic.clone()));
         }
-        multiview::note_shown(&ctx, pos, pic.drawn.as_ref().map(|(k, _)| *k));
         let tex = pic.drawn.map(|(_, t)| t.id());
         let pp = p.with_clip_rect(inner);
         let b = comp.background;
@@ -127,6 +149,9 @@ pub(super) fn aux_views(
             ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
             corners.extend(multiview::selector_rect(r));
             corners.push(multiview::lock_rect(r));
+            // The rulers' strips (empty here): a press there is a ruler's once the pane is
+            // active, so it does not activate the pane.
+            corners.extend([Rect::from_min_max(r.min, pos2(r.max.x, inner.min.y)), Rect::from_min_max(pos2(r.min.x, inner.min.y), pos2(inner.min.x, r.max.y))]);
             corners.extend(multiview::corner_action_rect(app, &ctx, r, v, true));
             menus.push(pos);
             // A pick of the menu is carried out there (`view.setPaneView`).
@@ -171,6 +196,68 @@ fn scroll_inactive(
     let frame = app.ui.viewer.pane_frames.get(pos).copied().unwrap_or_default();
     let (map, _) = multiview::fit_map(vt::inset(app, r), [comp.width as f32, comp.height as f32], frame, app.ui.viewer.fit_up_to_100, ctx.pixels_per_point());
     navigate::scroll_nav(app, cid, pos, &scroll, map.zoom);
+}
+
+/// A pane of comp `cid` became active: the pane that was active, a side pane now, starts with
+/// the frame it showed (its own view's) as its picture until its draft lands, rather than with an
+/// empty frame or a picture from the last time it was a side pane. The viewer keeps no texture of
+/// that frame: the newly active pane's frame comes in a texture of its own, its side-pane picture
+/// standing in meanwhile (`multiview::stand_in`). A half-float frame (the display pass draws it)
+/// is not handed over, nor a frame of a region (the region of interest, the Extended Viewer's
+/// area): a side pane draws the whole comp.
+pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: effectcraft_engine::project::ItemId) {
+    let Some((comp, old)) = app.ui.viewer.shown_for else { return };
+    let shown = multiview::shown_positions(app, cid, app.session.state.view_layout.max(1));
+    if comp != cid.0 || old == multiview::active_pos(app, cid) || !shown.contains(&old) || app.viewer_region(cid).is_some() {
+        return;
+    }
+    let Some((on_screen, key)) = app.viewer_shown else { return };
+    let tex = match (&app.viewer_native, &app.viewer_tex) {
+        (Some((id, k, _)), _) if on_screen == Some(*id) && *k == key => app.viewer_native.take().map(|(id, _, f)| PaneTex::Gpu(id, f)),
+        (_, Some((h, k, _))) if on_screen == Some(h.id()) && *k == key => app.viewer_tex.take().map(|(h, _, _)| PaneTex::Cpu(h)),
+        _ => None,
+    };
+    let Some(tex) = tex else { return };
+    app.viewer_shown = None;
+    app.viewer_image = None;
+    let id = egui::Id::unique(("viewer-aux", old));
+    let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if let Some((_, prev)) = pic.drawn.replace((key, tex)) {
+        free_native(app, &prev);
+    }
+    pic.failed = None;
+    ctx.data_mut(|d| d.insert_temp(id, pic));
+}
+
+/// Give the native egui-wgpu texture of a side pane's GPU frame back to the renderer (CPU
+/// textures go with their last handle).
+fn free_native(app: &EffectcraftApp, tex: &PaneTex) {
+    if let (PaneTex::Gpu(id, _), Some(rs)) = (tex, &app.wgpu) {
+        rs.renderer.write().free_texture(id);
+    }
+}
+
+/// The cache key of the frame the side pane at layout position `pos` draws of comp `cid` (for
+/// tests).
+#[doc(hidden)]
+pub fn shown_frame_key(ctx: &egui::Context, cid: effectcraft_engine::project::ItemId, pos: usize) -> Option<FrameKey> {
+    let pic: PanePicture = ctx.data(|d| d.get_temp(egui::Id::unique(("viewer-aux", pos))))?;
+    pic.drawn.map(|(k, _)| k).filter(|k| k.comp == cid.0)
+}
+
+/// The last picture the side pane at layout position `pos` drew of comp `cid` (None: none yet).
+pub(super) fn side_picture(ctx: &egui::Context, cid: effectcraft_engine::project::ItemId, pos: usize) -> Option<egui::TextureId> {
+    let pic: PanePicture = ctx.data(|d| d.get_temp(egui::Id::unique(("viewer-aux", pos))))?;
+    pic.drawn.filter(|(k, _)| k.comp == cid.0).map(|(_, tex)| tex.id())
+}
+
+/// The render scale of a side pane drawn at `pixels` screen pixels per comp pixel: in eighths, so
+/// resizing and a pinch on the pane reuse frames, in (0, 1] whatever the magnification, as a
+/// passive viewer's.
+fn pane_scale(pixels: f32) -> f64 {
+    let eighths = (f64::from(pixels) * 8.0).ceil();
+    // (a hostile magnification, NaN too, renders the smallest frame)
+    if eighths.is_nan() { 1.0 / 8.0 } else { eighths.clamp(1.0, 8.0) / 8.0 }
 }
 
 /// What a side pane drew last: the frame's key and its texture, and the key of a frame that could not be shown.
@@ -327,6 +414,15 @@ mod pane_tests {
 
     fn key(frame: i64) -> FrameKey {
         FrameKey { revision: 1, content: 2, comp: 3, frame, scale: 1000, view: 5, opts: 6 }
+    }
+
+    /// A side pane renders in eighths of the comp's size (so resizing reuses frames), never past
+    /// 100 % and never at zero, a negative or no scale (an agent's `ui.set {viewer: {zoom: -1}}`
+    /// stored for a side pane rendered at -2).
+    #[test]
+    fn a_pane_renders_in_eighths_between_an_eighth_and_full_size() {
+        assert_eq!([0.337, 0.79, 1.0, 5.0].map(pane_scale), [0.375, 0.875, 1.0, 1.0]);
+        assert_eq!([0.0, -1.0, f32::NAN, f32::NEG_INFINITY].map(pane_scale), [0.125; 4]);
     }
 
     #[test]

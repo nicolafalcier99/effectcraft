@@ -202,29 +202,41 @@ impl EffectcraftApp {
         self.session.state.region_of_interest.or(self.ui.viewer.extended)
     }
 
-    /// The frame of `comp` a side pane shows through the 3D view camera `cam` at `scale`: the
-    /// cached picture when there is one, else `None` with the frame queued on the background
-    /// renderer (not urgent: the active pane's frame goes first). The key is returned either way.
-    /// Side panes draw as drafts of the whole frame (no region of interest).
-    pub fn pane_frame(
+    /// The frame the side pane at layout position `pos` of the view layout shows: frame `frame` of
+    /// `comp` at `scale` through the 3D view camera `view` (`None`: through the comp's own camera),
+    /// a draft of the whole frame (no region of interest). As a passive viewer's: the cached
+    /// frame, or while that renders (an edit, a drag) the newest completed revision of the same
+    /// frame after `drawn`, the frame the pane drew last, never another time or view. Until the
+    /// exact frame is cached it stays asked for, one queued frame per pane
+    /// (`Frames::request_pane`, not urgent: the active pane's frame goes first); a frame the pane
+    /// has drawn is not asked for again. The key of the exact frame comes back either way.
+    pub(crate) fn pane_frame(
         &self,
         comp: ItemId,
         frame: i64,
         scale: f64,
-        cam: effectcraft_engine::render::three_d::CameraState,
-    ) -> (FrameKey, Option<frames::FrameImage>) {
+        view: Option<effectcraft_engine::render::three_d::CameraState>,
+        pos: usize,
+        drawn: Option<FrameKey>,
+    ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
         use std::hash::{Hash, Hasher};
-        let opts = RenderOpts { view: Some(cam), draft: true, roi: None, ..self.frame_opts(comp, scale) };
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{cam:?}").hash(&mut h);
-        let key = FrameKey { frame, view: h.finish() | 1, opts: frames::opts_hash(&opts) ^ self.roto_model_stamp(), ..self.frame_series(comp, scale) };
-        if let Some(img) = self.frames.get(&key) {
-            return (key, Some(img));
+        let opts = RenderOpts { view, draft: true, roi: None, ..self.frame_opts(comp, scale) };
+        let view_key = view.map_or(0, |cam| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{cam:?}").hash(&mut h);
+            h.finish() | 1
+        });
+        let key = FrameKey { frame, view: view_key, opts: frames::opts_hash(&opts) ^ self.roto_model_stamp(), ..self.frame_series(comp, scale) };
+        if drawn == Some(key) {
+            return (key, None);
         }
-        if let Some(c) = self.session.project.comp(comp) {
-            self.frames.request(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts);
+        let got = self.frames.get_for_viewer(&key, drawn.as_ref());
+        if got.as_ref().is_none_or(|(k, _)| *k != key)
+            && let Some(c) = self.session.project.comp(comp)
+        {
+            self.frames.request_pane(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts, pos);
         }
-        (key, None)
+        (key, got)
     }
 
     /// Request a prefetch frame render (no-op if cached/in flight).

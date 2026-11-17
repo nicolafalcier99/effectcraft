@@ -5,6 +5,7 @@
 use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::{View3D, Views3D};
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::panels::viewer::shown_frame_key;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -188,20 +189,26 @@ fn the_view_selector_of_a_side_pane_does_not_activate_it() {
 }
 
 /// A second button pressed while a drag holds the first one belongs to that drag: it does not
-/// switch the pane under the drag.
+/// switch the pane under the drag. (One event per pass, so the second press is a press of its own
+/// pass, after the drag has started: with every event in one pass the first press was the only
+/// one looked at, and the guard went untested.)
 #[test]
 fn a_second_button_during_a_drag_does_not_activate_another_pane() {
     let (mut h, _) = harness(4, "effectcraft");
     let (from, to) = (empty_point(&h, 3), empty_point(&h, 0));
     h.event(Event::PointerMoved(from));
+    h.step();
     h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
     for i in 1..=8 {
         h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
+        h.step();
     }
     h.event(Event::PointerButton { pos: to, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
     h.step();
     assert_eq!(views(&h).active(), 3, "the dragging pane stays active");
     h.event(Event::PointerButton { pos: to, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
     h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(3);
     assert_eq!(views(&h).active(), 3);
@@ -269,20 +276,289 @@ fn with_rulers_on_the_arrow_aimed_at_in_a_side_pane_is_grabbed() {
 fn side_panes_draw_frames_from_the_cache() {
     let (mut h, _) = harness(4, "effectcraft");
     settle(&mut h);
+    let cid = h.state().session.active_comp_id().unwrap();
     for p in [0, 1, 2] {
-        let k = effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, p).unwrap_or_else(|| panic!("pane {p} drew a cached frame"));
+        let k = shown_frame_key(&h.ctx, cid, p).unwrap_or_else(|| panic!("pane {p} drew a cached frame"));
         assert!(h.state().frames.is_cached(&k), "pane {p}");
     }
-    let old = effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, 0).unwrap();
+    let old = shown_frame_key(&h.ctx, cid, 0).unwrap();
     h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "left"})).unwrap();
     h.step();
     // The pane still draws its last picture: the new view was queued, not rendered on the UI thread
     // (a worker may already have finished it, so the queue's length is not a steady signal).
-    assert_eq!(effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, 0), Some(old));
+    assert_eq!(shown_frame_key(&h.ctx, cid, 0), Some(old));
     settle(&mut h);
-    let new = effectcraft_ui_egui::panels::viewer::shown_frame_key(&h.ctx, 0).unwrap();
+    let new = shown_frame_key(&h.ctx, cid, 0).unwrap();
     assert_ne!(new, old, "the pane moved on to the new view's frame once it landed");
     assert!(h.state().frames.is_cached(&new));
+}
+
+/// The textures drawn in the last pass, with the rectangles they cover.
+fn images(h: &Harness<'_, EffectcraftApp>) -> Vec<(egui::TextureId, egui::Rect)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(egui::TextureId, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => out.push((m.texture_id, m.calc_bounds())),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for c in &h.output().shapes {
+        walk(&c.shape, &mut out);
+    }
+    out
+}
+
+/// The textures drawn in the last pass inside `r`.
+fn images_in(h: &Harness<'_, EffectcraftApp>, r: egui::Rect) -> Vec<egui::TextureId> {
+    images(h).into_iter().filter(|(_, b)| r.contains_rect(*b)).map(|(t, _)| t).collect()
+}
+
+/// The rectangle of the automation element `id`.
+fn rect_of(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
+    let [x, y, w, hh] = h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is registered")).rect;
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, hh))
+}
+
+/// Wait, with no UI pass, until the frame workers have nothing queued or rendering.
+fn idle(h: &Harness<'_, EffectcraftApp>) {
+    let start = std::time::Instant::now();
+    while h.state().frames.inflight() > 0 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the frame workers finish their frames");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// #3850 review 5: a pane that has just become active never shows the previously active pane's
+/// frame (another view): until its own frame has come, its side-pane picture stands in, and the
+/// pane that was active starts with the frame it showed.
+#[test]
+fn a_newly_active_pane_never_shows_the_previous_panes_frame() {
+    let (mut h, _) = harness(4, "effectcraft");
+    let (top, main) = (rect_of(&h, "viewer.pane.0"), rect_of(&h, "viewer.pane.3"));
+    let main_frame = *images_in(&h, main).first().unwrap_or_else(|| panic!("the active pane draws its frame"));
+    let top_picture = *images_in(&h, top).first().unwrap_or_else(|| panic!("the Top pane draws its picture"));
+    // Press in the Top pane: in that pass it is the active pane and its own frame is not there yet.
+    let at = empty_point(&h, 0);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(views(&h).active(), 0);
+    let now = images_in(&h, top);
+    assert!(!now.contains(&main_frame), "the Top pane does not show the Active Camera pane's frame: {now:?} (that frame: {main_frame:?})");
+    assert!(now.contains(&top_picture), "it shows its own last picture meanwhile: {now:?}");
+    // The bottom-right pane, a side pane now, starts with the frame it showed while active.
+    let side = images_in(&h, main);
+    assert!(side.contains(&main_frame), "the bottom-right pane shows its last frame until its own picture lands: {side:?}");
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    settle(&mut h);
+    let now = images_in(&h, top);
+    assert!(!now.is_empty() && !now.contains(&top_picture), "then the viewer's own frame: {now:?}");
+}
+
+/// #3850 review 8: agents that activate a pane and set the viewer's zoom in one go (no viewer
+/// pass in between) zoom the pane they activated, not the one that was active.
+#[test]
+fn a_zoom_set_right_after_activating_a_pane_is_that_panes() {
+    use effectcraft_ui_egui::control::{self, ControlRequest, Outcome};
+    let (mut h, _) = harness(4, "effectcraft");
+    let ctx = h.ctx.clone();
+    let send = |h: &mut Harness<'_, EffectcraftApp>, method: &str, params: serde_json::Value| {
+        let (req, _rx) = ControlRequest::new(method, params);
+        let now = h.state().now();
+        match control::handle(h.state_mut(), &ctx, &req, now) {
+            Outcome::Done(v) => assert_eq!(v["ok"], true, "{method}: {v}"),
+            _ => panic!("{method}: no immediate reply"),
+        }
+    };
+    send(&mut h, "engine.execute", json!({"command": "view.activatePane", "params": {"position": 0}}));
+    send(&mut h, "ui.set", json!({"viewer": {"zoom": 2.0}}));
+    h.run_steps(3);
+    assert_eq!(views(&h).active(), 0);
+    assert_eq!(h.state().ui.viewer.zoom, Some(2.0), "the Top pane, now active, is at 200%");
+    assert_eq!(h.state().ui.viewer.pane_frames[3].zoom, None, "the bottom-right pane keeps its fit");
+}
+
+/// #3850 review 9: with View ▸ Show Rulers on, a press in a side pane's ruler strip (where the
+/// rulers are once it is active, to drag guides from) does not activate it.
+#[test]
+fn a_press_in_a_side_panes_ruler_strip_does_not_activate_it() {
+    let (mut h, _) = harness(4, "effectcraft");
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "view.rulers", json!({"value": true})).unwrap();
+    settle(&mut h);
+    let top = rect_of(&h, "viewer.pane.0");
+    let strip = egui::pos2(top.center().x, top.min.y + 6.0);
+    drag_with(&mut h, strip, strip + egui::vec2(0.0, 80.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 3, "the bottom-right pane stays active");
+    assert!(h.state().session.active_comp().unwrap().guides.is_empty(), "and no guide either");
+}
+
+/// #3850 review 12: a comp whose 3D layers are gone takes the input in the bottom-right pane
+/// again, as a 2D comp does; the pane activated before is active again when 3D comes back.
+#[test]
+fn a_comp_that_loses_its_3d_layers_takes_input_in_the_bottom_right_pane() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    h.run_steps(3);
+    assert!(rect_of(&h, "viewer.pane.0").contains_rect(rect_of(&h, "viewer.area")), "the Top pane takes the input");
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    h.state_mut().session.execute("edit.clear", json!({"layers": [cam]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    h.run_steps(3);
+    assert!(rect_of(&h, "viewer.pane.3").contains_rect(rect_of(&h, "viewer.area")), "2D: the bottom-right pane takes the input");
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    h.run_steps(3);
+    assert!(rect_of(&h, "viewer.pane.0").contains_rect(rect_of(&h, "viewer.area")), "3D again: the Top pane is active again");
+}
+
+/// #3850 review 12: one view keeps its zoom and pan across comps whatever position each comp has
+/// active (framing per position is the 2- and 4-view layouts').
+#[test]
+fn one_view_keeps_its_framing_across_comps() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    h.state_mut().session.execute("view.layout", json!({"views": 1})).unwrap();
+    h.run_steps(3);
+    h.state_mut().ui.viewer.zoom = Some(0.8);
+    h.run_steps(2);
+    let first = h.state().session.active_comp_id().unwrap();
+    // Comp B, with a 3D layer and the default bottom-right pane active.
+    let s = &mut h.state_mut().session;
+    s.execute("comp.new", json!({"name": "B", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let l = s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": l, "switch": "threeD", "value": true})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.viewer.zoom, Some(0.8), "comp B's one view keeps the zoom");
+    h.state_mut().session.execute("comp.open", json!({"comp": first.0})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.viewer.zoom, Some(0.8), "and back in the first comp");
+}
+
+/// #3850 review 2: the side panes follow a drag in the active pane, as they did when they
+/// rendered on the interface thread: every pass of a drag that moves edits the comp, so a pane
+/// that took only the exact frame it asked for kept the picture from before the press until the
+/// pointer stopped. The pointer moves on every pass here; between passes every frame asked for
+/// lands.
+#[test]
+fn side_panes_follow_a_drag_in_the_active_pane() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    let cid = h.state().session.active_comp_id().unwrap();
+    let before = shown_frame_key(&h.ctx, cid, 0).unwrap_or_else(|| panic!("the Top pane drew a frame"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    h.event(Event::PointerMoved(a));
+    h.step();
+    h.event(Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let mut to = a;
+    for _ in 0..24 {
+        to += egui::vec2(2.0, 0.0);
+        h.event(Event::PointerMoved(to));
+        h.step();
+        idle(&h);
+    }
+    let during = shown_frame_key(&h.ctx, cid, 0).unwrap();
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    settle(&mut h);
+    assert_ne!(during.content, before.content, "the Top pane showed the layer moving before the release");
+    assert_eq!(views(&h).active(), 3);
+}
+
+/// #3850 review 1: a frame a side pane has drawn is not asked for again: it went from the cache
+/// (a purge, a full cache), the pane keeps its picture and nothing renders it again.
+#[test]
+fn a_frame_a_side_pane_drew_is_not_rendered_again() {
+    let (mut h, _) = harness(4, "effectcraft");
+    let cid = h.state().session.active_comp_id().unwrap();
+    let k = shown_frame_key(&h.ctx, cid, 0).unwrap_or_else(|| panic!("the Top pane drew a frame"));
+    h.state().frames.clear();
+    settle(&mut h);
+    assert_eq!(shown_frame_key(&h.ctx, cid, 0), Some(k), "the pane keeps its picture");
+    assert!(!h.state().frames.is_cached(&k), "and its frame was not rendered again");
+}
+
+/// #3850 re-review R2: two panes on the same view at the same magnification want the same frame:
+/// the pane made active finds it on screen already, nothing is uploaded again, and it shows that
+/// frame rather than its side-pane picture (which stood in until the time or the comp changed).
+/// 32 bpc: the half-float frame stays on screen as it is.
+#[test]
+fn a_pane_made_active_on_the_frame_on_screen_shows_that_frame() {
+    let (mut h, _) = harness(2, "effectcraft");
+    h.state_mut().session.execute("file.projectSettings", json!({"bitDepth": 32})).unwrap();
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "activeCamera"})).unwrap();
+    settle(&mut h);
+    let left = rect_of(&h, "viewer.pane.0");
+    let picture = *images_in(&h, left).first().unwrap_or_else(|| panic!("the left pane draws its picture"));
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    settle(&mut h);
+    assert_eq!(views(&h).active(), 0);
+    let now = images_in(&h, left);
+    assert!(!now.contains(&picture), "the left pane shows the frame on screen, not its side-pane picture: {now:?}");
+}
+
+/// #3850 re-review R3: with a region of interest the viewer's frame covers that region only: when
+/// another pane becomes active, the pane that was active does not start with it as its picture
+/// (stretched over the whole comp until its own frame lands).
+#[test]
+fn a_region_of_interest_frame_is_not_handed_to_a_side_pane() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.setRegionOfInterest", json!({"rect": [100, 50, 200, 100]})).unwrap();
+    settle(&mut h);
+    let main = rect_of(&h, "viewer.pane.3");
+    let region = *images_in(&h, main).first().unwrap_or_else(|| panic!("the active pane draws the region's frame"));
+    let at = empty_point(&h, 0);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(views(&h).active(), 0);
+    let side = images_in(&h, main);
+    assert!(!side.contains(&region), "the bottom-right pane does not draw the region's frame as its picture: {side:?}");
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    settle(&mut h);
+}
+
+/// #3850 re-review R5: once a side pane has drawn its frame, the cache keeps it for the pane no
+/// more: the pane holds its own picture. (A 4-view layout at rest kept three frames over the RAM
+/// cache's budget.)
+#[test]
+fn a_frame_a_side_pane_drew_leaves_the_cache_as_any_other() {
+    let (h, _) = harness(4, "effectcraft");
+    let cid = h.state().session.active_comp_id().unwrap();
+    let k = shown_frame_key(&h.ctx, cid, 0).unwrap_or_else(|| panic!("the Top pane drew a frame"));
+    let frames = &h.state().frames;
+    assert!(frames.is_cached(&k));
+    let budget = frames.budget();
+    frames.set_budget(0);
+    let kept = frames.is_cached(&k);
+    frames.set_budget(budget);
+    assert!(!kept, "an empty budget took the Top pane's frame too");
+}
+
+/// The Active Camera side pane follows a move of the camera layer, as the other side panes follow
+/// a layer drag: it renders through the comp's own camera, so each pass of the move is another
+/// revision of the same frame and the newest landed one shows while the next renders. Keyed by
+/// the camera it looked through, every pass asked for another view and the pane kept its picture
+/// from before the move until the move stopped.
+#[test]
+fn the_active_camera_side_pane_follows_a_camera_move() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    settle(&mut h);
+    let cid = h.state().session.active_comp_id().unwrap();
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    let before = shown_frame_key(&h.ctx, cid, 3).unwrap_or_else(|| panic!("the Active Camera pane drew a frame"));
+    for i in 1..=12 {
+        // As a drag of the camera in the Top pane does: an edit on every pass; between passes
+        // every frame asked for lands.
+        let x = 320.0 + 4.0 * f64::from(i);
+        h.state_mut().session.execute("prop.set", json!({"layer": cam, "path": "transform/position", "value": [x, 180.0, -300.0]})).unwrap();
+        h.step();
+        idle(&h);
+    }
+    let during = shown_frame_key(&h.ctx, cid, 3).unwrap();
+    assert_ne!(during.content, before.content, "the Active Camera pane showed the camera moving");
 }
 
 #[test]
