@@ -351,7 +351,7 @@ fn navigate_p(p: &Value) -> bool {
 /// layer. Viewer navigation (`navigate`) never edits that layer: the pane becomes a Custom view
 /// that starts where the camera is. `orbit` on a fixed view does the same from that view.
 #[allow(clippy::too_many_arguments)]
-fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool, orbit: bool, w: f64, t: Tick) -> Result<View3D> {
+fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool, orbit: bool, w: f64, h: f64, t: Tick) -> Result<View3D> {
     let start = if v == View3D::ActiveCamera {
         if !navigate {
             return Ok(v);
@@ -370,7 +370,7 @@ fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool
         };
         camera::view_cam_of(&camera::active_camera(&ctx))
     } else if orbit && v.is_fixed() {
-        camera::persp_from(&views(s, cid).cam(v, w, w), w)
+        camera::persp_from(&views(s, cid).cam(v, w, h), w)
     } else {
         return Ok(v);
     };
@@ -675,7 +675,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
     let (pos, shown) = view_target(s, cid, p, cmd)?;
     let mode = ToolMode::parse(p, op, cmd)?;
     let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
-    let cur = edit_view(s, cid, pos, shown, navigate_p(p), matches!(op, ToolOp::Orbit(..)), w, t)?;
+    let cur = edit_view(s, cid, pos, shown, navigate_p(p), matches!(op, ToolOp::Orbit(..)), w, h, t)?;
     // One step of the tool; a step that would leave a non-finite camera is dropped.
     let apply = |r: &mut Rig, layer: bool, pivot: Option<Vec3>, mode: ToolMode| {
         let before = *r;
@@ -886,7 +886,7 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
         return Ok(json!({"rect": rect}));
     }
     let (pos, shown) = view_target(s, cid, p, cmd)?;
-    let cur = edit_view(s, cid, pos, shown, navigate_p(p), false, w, t)?;
+    let cur = edit_view(s, cid, pos, shown, navigate_p(p), false, w, h, t)?;
     if cur != View3D::ActiveCamera {
         let vs = views(s, cid);
         let mut vc = vs.cam(cur, w, h);

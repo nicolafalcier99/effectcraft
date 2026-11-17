@@ -694,3 +694,15 @@ fn camera_commands_target_a_position_without_activating_it() {
     assert_ne!(vs.cam(View3D::Custom1, 640.0, 360.0), before);
     assert_eq!(vs.active(), 3);
 }
+
+#[test]
+fn custom_start_equals_what_an_unstored_fixed_view_shows_on_a_non_square_comp() {
+    let mut s = session();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let (w, h) = (640.0, 360.0);
+    for (pos, v) in [(0, View3D::Top), (1, View3D::Front), (2, View3D::Right)] {
+        let start = effectcraft_render::three_d::camera::persp_from(&vs3d(&s).cam(v, w, h), w);
+        s.execute("camera.orbit", json!({"yaw": 20.0, "pitch": 5.0, "position": pos})).unwrap();
+        assert_eq!(vs3d(&s).bases[&View3D::Scratch(pos as u8)], start, "{v:?}: the pane must not jump when it turns Custom");
+    }
+}
