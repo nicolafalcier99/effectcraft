@@ -93,13 +93,18 @@ fn axis_space(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"axisSpace": v}))
 }
 
-/// Show preset `id` at `pos`, going to its saved angle.
-fn show_preset(s: &mut Session, cid: effectcraft_project::ItemId, pos: usize, id: u32, cam: ViewCam) {
+/// Give preset `id`'s view in comp `cid` its saved angle `cam`, wherever it is shown.
+fn reset_preset(s: &mut Session, cid: effectcraft_project::ItemId, id: u32, cam: ViewCam) {
     let v = View3D::Preset(id);
     let vs = views(s, cid);
     vs.bases.insert(v, cam);
     vs.cams.remove(&v);
-    switch_view_at(s, cid, pos, v);
+}
+
+/// Show preset `id` at `pos`, going to its saved angle.
+fn show_preset(s: &mut Session, cid: effectcraft_project::ItemId, pos: usize, id: u32, cam: ViewCam) {
+    reset_preset(s, cid, id, cam);
+    switch_view_at(s, cid, pos, View3D::Preset(id));
 }
 
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -146,7 +151,14 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // `bases` holds the camera as the setting will give it back, so the pane starts unchanged.
     let saved = find(s, id).map(|i| preset_cam(&s.prefs.three_d.view_presets[i], w, h)).unwrap_or(cam);
-    show_preset(s, cid, pos, id, saved);
+    // The pane goes on to show the preset when it showed a Custom view ("Save as Preset…") or this
+    // preset (saved over itself); on the Active Camera, a built-in view or a Custom View 1-3 it
+    // keeps showing that.
+    if matches!(shown, View3D::Scratch(_)) || shown == View3D::Preset(id) {
+        show_preset(s, cid, pos, id, saved);
+    } else {
+        reset_preset(s, cid, id, saved);
+    }
     save_settings(s);
     Ok(json!({"id": id}))
 }

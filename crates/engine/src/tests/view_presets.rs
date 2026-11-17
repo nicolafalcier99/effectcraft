@@ -53,6 +53,38 @@ fn save_apply_update_rename_delete_a_preset() {
     assert!(s.execute("view.applyPreset", json!({"id": 1})).is_err());
 }
 
+/// Saving a pane's view as a preset shows the preset in that pane only when the pane showed a
+/// Custom view (the "Save as Preset…" flow) or that preset itself (replaced): saved from the Active
+/// Camera, a flat view or a Custom View 1-3 the pane keeps its view, so an Active Camera pane keeps
+/// following the camera.
+#[test]
+fn saving_a_preset_switches_the_pane_only_from_a_custom_view_or_the_preset_itself() {
+    let mut s = session(640, 360);
+    s.execute("layer.newCamera", json!({"position": [100.0, 50.0, -600.0], "poi": [320.0, 180.0, 0.0]})).unwrap();
+    assert_eq!(vs(&s).view_at(3), View3D::ActiveCamera);
+    s.execute("view.savePreset", json!({"name": "Cam", "position": 3})).unwrap();
+    assert_eq!(vs(&s).view_at(3), View3D::ActiveCamera, "the Active Camera pane keeps following the camera");
+    s.execute("view.savePreset", json!({"name": "Flat", "position": 0})).unwrap();
+    assert_eq!(vs(&s).view_at(0), View3D::Top);
+    s.execute("view.setPaneView", json!({"position": 2, "view": "custom2"})).unwrap();
+    s.execute("view.savePreset", json!({"name": "C2", "position": 2})).unwrap();
+    assert_eq!(vs(&s).view_at(2), View3D::Custom2);
+    s.execute("camera.orbit", json!({"yaw": 20.0, "position": 1})).unwrap();
+    assert_eq!(vs(&s).view_at(1), View3D::Scratch(1));
+    let hero = s.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_eq!(vs(&s).view_at(1), View3D::Preset(hero), "the pane's Custom view became the preset");
+    s.execute("camera.orbit", json!({"yaw": 10.0, "position": 1})).unwrap();
+    assert!(vs(&s).is_changed(View3D::Preset(hero)));
+    s.execute("view.savePreset", json!({"name": "Hero", "position": 1, "replace": true})).unwrap();
+    assert_eq!(vs(&s).view_at(1), View3D::Preset(hero), "a preset saved over itself stays shown");
+    assert!(!vs(&s).is_changed(View3D::Preset(hero)));
+    // Replaced from another view: that pane keeps its view, and the preset's pane shows the new angle.
+    s.execute("view.savePreset", json!({"name": "Hero", "position": 3, "replace": true})).unwrap();
+    assert_eq!(vs(&s).view_at(3), View3D::ActiveCamera);
+    let c = vs(&s).cam(View3D::Preset(hero), 640.0, 360.0);
+    assert!((c.eye[0] - 100.0).abs() < 1e-6 && (c.eye[2] + 600.0).abs() < 1e-6, "eye {:?}", c.eye);
+}
+
 #[test]
 fn preset_ids_are_max_plus_one_and_replace_keeps_the_id() {
     let mut s = session(640, 360);

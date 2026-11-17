@@ -173,7 +173,10 @@ fn save_a_custom_view_as_a_preset_then_save_its_changes() {
 #[test]
 fn deleting_a_preset_in_settings_falls_back_to_default() {
     let (mut h, _) = harness(4, "aeBlender");
+    // Saved from the pane's Custom view, so the pane shows the preset.
+    h.state_mut().session.execute("camera.orbit", json!({"yaw": 25.0, "position": 1})).unwrap();
     let id = h.state_mut().session.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(views(&h).view_at(1), View3D::Preset(id as u32));
     h.state_mut().session.execute("prefs.open", json!({"page": "3d"})).unwrap();
     settle(&mut h);
     click_id(&mut h, &format!("settings.3d.viewPresets.{id}.delete"));
