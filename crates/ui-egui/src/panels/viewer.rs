@@ -22,7 +22,7 @@ use crate::{EffectcraftApp, widgets};
 /// else the panel catalog, else the English source. The menu's rows carry After Effects' words —
 /// フロントビュー rather than フロント — so the viewer's dropdown and the comp's view label read
 /// the same names as View ▸ Switch 3D View.
-pub(crate) fn view3d_label(_app: &EffectcraftApp, v: View3D) -> String {
+pub(crate) fn view3d_label(app: &EffectcraftApp, v: View3D) -> String {
     let id = match v {
         View3D::ActiveCamera => "view.3d.activeCamera",
         View3D::Default => "view.3d.default",
@@ -38,9 +38,20 @@ pub(crate) fn view3d_label(_app: &EffectcraftApp, v: View3D) -> String {
         View3D::FrontLeft => "view.3d.frontLeft",
         View3D::FrontRight => "view.3d.frontRight",
         View3D::Scratch(_) => return crate::i18n::tr("Custom").to_string(),
-        View3D::Preset(_) => return crate::i18n::tr("Preset").to_string(),
+        View3D::Preset(id) => return preset_label(app, id),
     };
     crate::i18n::command_label(id, v.label()).to_string()
+}
+
+/// A saved preset's name, with a dot after it while the active comp's view of it has been moved
+/// since it was saved. A preset that is gone (deleted, the pane is in another comp) reads as the
+/// Default view, which the engine shows in its place.
+fn preset_label(app: &EffectcraftApp, id: u32) -> String {
+    let Some(p) = app.session.prefs.three_d.view_presets.iter().find(|p| p.id == id) else {
+        return view3d_label(app, View3D::Default);
+    };
+    let changed = app.session.active_comp_id().and_then(|c| app.session.state.views3d.get(&c)).is_some_and(|v| v.is_changed(View3D::Preset(id)));
+    if changed { format!("{} \u{2022}", p.name) } else { p.name.clone() }
 }
 
 /// A layer drag (a `Gesture::Move`) is in progress: X, Y and Z are then its axis keys.

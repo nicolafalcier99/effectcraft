@@ -7,7 +7,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use egui_kittest::Harness;
 use serde_json::json;
 
-use egui::{Modifiers, PointerButton};
+use egui::{Event, Key, Modifiers, PointerButton};
 
 use super::ui_multiview::{centre, click_id, drag_with, harness, pos3, settle, views};
 
@@ -127,4 +127,112 @@ fn a_2d_comp_has_no_pane_controls() {
         assert!(h.state().auto.find(&format!("viewer.pane.{p}.lock")).is_none(), "pane {p}");
         assert!(h.state().auto.find(&format!("viewer.pane.{p}.view")).is_none(), "pane {p}");
     }
+}
+
+/// Type into the dialog's name field, which has the keyboard (its text is selected on opening).
+fn type_text(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
+    assert!(h.ctx.egui_wants_keyboard_input(), "the name field has the keyboard");
+    h.input_mut().events.push(Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+fn label_of(h: &Harness<'_, EffectcraftApp>, id: &str) -> String {
+    h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is registered")).label.clone()
+}
+
+fn preset_names(h: &Harness<'_, EffectcraftApp>) -> Vec<String> {
+    h.state().session.prefs.three_d.view_presets.iter().map(|p| p.name.clone()).collect()
+}
+
+#[test]
+fn save_a_custom_view_as_a_preset_then_save_its_changes() {
+    let (mut h, _) = harness(4, "aeBlender");
+    h.state_mut().session.execute("camera.orbit", json!({"yaw": 25.0, "position": 1})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find("viewer.pane.1.save").is_none());
+    click_id(&mut h, "viewer.pane.1.saveAs");
+    assert_eq!(label_of(&h, "dialog.savePreset.ok"), "Save");
+    type_text(&mut h, "Hero");
+    click_id(&mut h, "dialog.savePreset.ok");
+    assert_eq!(views(&h).view_at(1), View3D::Preset(1));
+    assert!(h.state().auto.find("viewer.pane.1.saveAs").is_none());
+    assert_eq!(label_of(&h, "viewer.pane.1"), "Hero");
+    h.state_mut().session.execute("camera.orbit", json!({"yaw": 5.0, "position": 1})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find("viewer.pane.1.save").is_some(), "changed preset shows Save");
+    assert_eq!(label_of(&h, "viewer.pane.1"), "Hero \u{2022}");
+    click_id(&mut h, "viewer.pane.1.save");
+    assert!(!views(&h).is_changed(View3D::Preset(1)));
+    assert!(h.state().auto.find("viewer.pane.1.save").is_none());
+    assert_eq!(label_of(&h, "viewer.pane.1"), "Hero");
+    click_id(&mut h, "viewer.pane.0.view");
+    click_id(&mut h, "viewer.pane.0.menu.presets");
+    assert_eq!(label_of(&h, "viewer.pane.0.menu.item.preset1"), "Hero");
+}
+
+#[test]
+fn deleting_a_preset_in_settings_falls_back_to_default() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let id = h.state_mut().session.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap()["id"].as_u64().unwrap();
+    h.state_mut().session.execute("prefs.open", json!({"page": "3d"})).unwrap();
+    settle(&mut h);
+    click_id(&mut h, &format!("settings.3d.viewPresets.{id}.delete"));
+    settle(&mut h);
+    assert_eq!(views(&h).view_at(1), View3D::Default);
+    assert!(preset_names(&h).is_empty());
+    assert!(h.state().auto.find(&format!("settings.3d.viewPresets.{id}.name")).is_none(), "no presets: nothing is listed");
+}
+
+/// The name field starts as "Preset {n}", the button reads Replace for a name in use (and replaces
+/// it), an empty name cannot be saved, and Cancel leaves everything as it was.
+#[test]
+fn the_name_dialog_offers_a_name_replaces_and_refuses_an_empty_one() {
+    let (mut h, _) = harness(4, "aeBlender");
+    h.state_mut().session.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap();
+    h.state_mut().session.execute("camera.orbit", json!({"yaw": 25.0, "position": 2})).unwrap();
+    settle(&mut h);
+    click_id(&mut h, "viewer.pane.2.view");
+    click_id(&mut h, "viewer.pane.2.menu.saveAs");
+    assert_eq!(label_of(&h, "dialog.savePreset.name"), "Preset 2");
+    type_text(&mut h, "Hero");
+    assert_eq!(label_of(&h, "dialog.savePreset.name"), "Hero");
+    assert_eq!(label_of(&h, "dialog.savePreset.ok"), "Replace");
+    for _ in 0..8 {
+        h.input_mut().events.push(Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    click_id(&mut h, "dialog.savePreset.ok");
+    assert!(h.state().auto.find("dialog.savePreset.name").is_some(), "an empty name does not close the dialog");
+    assert_eq!(preset_names(&h), ["Hero"]);
+    click_id(&mut h, "dialog.savePreset.name");
+    type_text(&mut h, "Hero");
+    click_id(&mut h, "dialog.savePreset.ok");
+    assert_eq!(preset_names(&h), ["Hero"], "replaced, not added");
+    assert_eq!(views(&h).view_at(2), View3D::Preset(1));
+    click_id(&mut h, "viewer.pane.1.view");
+    click_id(&mut h, "viewer.pane.1.menu.saveAs");
+    click_id(&mut h, "dialog.savePreset.cancel");
+    assert!(h.state().auto.find("dialog.savePreset.name").is_none());
+    assert_eq!(preset_names(&h), ["Hero"]);
+}
+
+#[test]
+fn picking_a_preset_from_the_menu_applies_it_and_settings_renames_it() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let id = h.state_mut().session.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap()["id"].as_u64().unwrap();
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "left"})).unwrap();
+    settle(&mut h);
+    click_id(&mut h, "viewer.pane.0.view");
+    click_id(&mut h, "viewer.pane.0.menu.presets");
+    click_id(&mut h, "viewer.pane.0.menu.item.preset1");
+    assert_eq!(views(&h).view_at(0), View3D::Preset(id as u32));
+    h.state_mut().session.execute("prefs.open", json!({"page": "3d"})).unwrap();
+    settle(&mut h);
+    click_id(&mut h, &format!("settings.3d.viewPresets.{id}.name"));
+    h.input_mut().events.push(Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    h.run_steps(2);
+    type_text(&mut h, "Wide");
+    h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(preset_names(&h), ["Wide"]);
 }

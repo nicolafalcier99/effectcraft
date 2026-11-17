@@ -318,7 +318,8 @@ pub(super) fn close_idle_menus(ctx: &egui::Context, drawn: &[usize]) {
 /// The view menu of layout position `pos` (showing `current`), below or above `anchor` when open:
 /// the views of View ▸ Switch 3D View, the flat views and saved presets in submenus, the pane's
 /// own "Custom" view once it exists (DESIGN §7b). Rows register `{prefix}.item.{viewId}`,
-/// `{prefix}.flat`, `{prefix}.presets` and `{prefix}.saveAs`. A view row runs `view.setPaneView`.
+/// `{prefix}.flat`, `{prefix}.presets` and `{prefix}.saveAs`. A view row runs `view.setPaneView`,
+/// a preset `view.applyPreset`, and the last row opens the Save as Preset dialog.
 pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, prefix: &str, anchor: Rect, current: View3D, pos: usize) -> Option<MenuPick> {
     use crate::i18n::tr;
     let ctx = ui.ctx().clone();
@@ -387,8 +388,16 @@ pub(crate) fn view_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, prefix: &st
             pick
         })?;
     let pick = shown.inner?;
-    if let MenuPick::View(v) = pick
-        && let Err(e) = app.session.execute("view.setPaneView", json!({"position": pos, "view": v.id()}))
+    let run = match pick {
+        MenuPick::View(v) => Some(("view.setPaneView", json!({"position": pos, "view": v.id()}))),
+        MenuPick::Preset(id) => Some(("view.applyPreset", json!({"id": id, "position": pos}))),
+        MenuPick::SaveAs => {
+            crate::panels::view_presets::open_save(app, pos);
+            None
+        }
+    };
+    if let Some((cmd, params)) = run
+        && let Err(e) = app.session.execute(cmd, params)
     {
         app.ui.status = e.to_string();
     }
@@ -448,8 +457,79 @@ pub(crate) fn lock_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usiz
     clicked
 }
 
+/// What a text button beside the lock does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CornerAction {
+    /// Name the pane's Custom view and keep it as a preset.
+    SaveAs,
+    /// Store the changed angle of the pane's preset.
+    Save,
+}
+
+impl CornerAction {
+    fn label(self) -> &'static str {
+        match self {
+            CornerAction::SaveAs => "Save as Preset\u{2026}",
+            CornerAction::Save => "Save",
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            CornerAction::SaveAs => "saveAs",
+            CornerAction::Save => "save",
+        }
+    }
+}
+
+/// The text button the pane at `pos` shows on its top right, left of the lock, for `current`:
+/// "Save as Preset…" on a Custom view, "Save" on a preset that was moved; none otherwise. Its
+/// rectangle is none when the pane is too narrow to hold it beside the lock (and the view
+/// button, with `selector`).
+fn corner_action(app: &EffectcraftApp, ctx: &egui::Context, pane: Rect, current: View3D, selector: bool) -> Option<(CornerAction, Rect)> {
+    let views = app.session.active_comp_id().and_then(|c| app.session.state.views3d.get(&c))?;
+    let action = match current {
+        View3D::Scratch(_) => CornerAction::SaveAs,
+        v if views.is_changed(v) => CornerAction::Save,
+        _ => return None,
+    };
+    let text = crate::i18n::tr(action.label());
+    let w = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), crate::theme::Tokens::ui(11.0), Color32::WHITE).size().x) + 12.0;
+    let lock = lock_rect(pane);
+    let r = Rect::from_min_size(pos2(lock.min.x - 4.0 - w, lock.min.y), vec2(w, LOCK));
+    let left = selector_rect(pane).map_or(pane.min.x + 6.0, |s| s.max.x + 4.0);
+    (r.min.x >= if selector { left } else { pane.min.x + 6.0 }).then_some((action, r))
+}
+
+/// The rectangle of the pane's Save / Save as Preset button, for the corner list that
+/// `pre_activate` skips.
+pub(super) fn corner_action_rect(app: &EffectcraftApp, ctx: &egui::Context, pane: Rect, current: View3D, selector: bool) -> Option<Rect> {
+    corner_action(app, ctx, pane, current, selector).map(|(_, r)| r)
+}
+
+fn corner_action_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, pane: Rect, current: View3D, selector: bool) {
+    let Some((action, r)) = corner_action(app, ui.ctx(), pane, current, selector) else { return };
+    let text = crate::i18n::tr(action.label());
+    let resp = ui.interact(r, egui::Id::unique(("viewer-pane-corner-action", pos)), egui::Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    let p = ui.painter();
+    p.rect_filled(r, 3.0, Color32::from_black_alpha(if resp.hovered() { 170 } else { 110 }));
+    p.text(r.center(), egui::Align2::CENTER_CENTER, text, crate::theme::Tokens::ui(11.0), Color32::from_white_alpha(230));
+    app.auto.add_response(&format!("viewer.pane.{pos}.{}", action.id()), &resp, text);
+    if !resp.clicked() {
+        return;
+    }
+    match action {
+        CornerAction::SaveAs => crate::panels::view_presets::open_save(app, pos),
+        CornerAction::Save => {
+            if let Err(e) = app.session.execute("view.updatePreset", json!({"position": pos})) {
+                app.ui.status = e.to_string();
+            }
+        }
+    }
+}
+
 /// The corner controls of the pane at layout position `pos` in `pane`, showing `current`: its
-/// lock on the top right, and, with `selector`, its view button (`viewer.pane.{pos}.view`, menu
+/// lock on the top right (with "Save as Preset…" or "Save" left of it when they apply), and, with `selector`, its view button (`viewer.pane.{pos}.view`, menu
 /// `viewer.pane.{pos}.menu`) on the top left. Only what fits inside the pane is drawn and
 /// registered. Returns what the menu picked.
 pub(super) fn pane_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, pane: Rect, current: View3D, selector: bool) -> Option<MenuPick> {
@@ -457,6 +537,7 @@ pub(super) fn pane_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usi
     let views = app.session.active_comp_id().and_then(|c| app.session.state.views3d.get(&c).cloned()).unwrap_or_default();
     if pane.width() >= LOCK + 12.0 && pane.height() >= LOCK + 12.0 {
         lock_button(app, ui, pos, lock_rect(pane), views.is_locked(current));
+        corner_action_button(app, ui, pos, pane, current, selector);
     }
     let r = selector.then(|| selector_rect(pane)).flatten()?;
     let prefix = format!("viewer.pane.{pos}.menu");

@@ -34,7 +34,11 @@ pub(super) fn aux_views(
     }
     if panes.len() < 2 {
         multiview::close_idle_menus(&ctx, &[]);
-        let corners = if comp.has_3d() { vec![multiview::lock_rect(main)] } else { vec![] };
+        let mut corners = vec![];
+        if comp.has_3d() {
+            corners.push(multiview::lock_rect(main));
+            corners.extend(multiview::corner_action_rect(app, &ctx, main, views.view_at(active), false));
+        }
         multiview::publish(&ctx, cid, active, vec![(active, main, None)], corners);
         return main;
     }
@@ -123,6 +127,7 @@ pub(super) fn aux_views(
             ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
             corners.extend(multiview::selector_rect(r));
             corners.push(multiview::lock_rect(r));
+            corners.extend(multiview::corner_action_rect(app, &ctx, r, v, true));
             menus.push(pos);
             // A pick of the menu is carried out there (`view.setPaneView`).
             multiview::pane_corners(app, ui, pos, r, v, true);
@@ -131,6 +136,7 @@ pub(super) fn aux_views(
     }
     if comp.has_3d() {
         corners.push(multiview::lock_rect(main));
+        corners.extend(multiview::corner_action_rect(app, &ctx, main, views.view_at(active), false));
     }
     // A menu is drawn only for an inactive pane: the others close, or they would stay open.
     multiview::close_idle_menus(&ctx, &menus);

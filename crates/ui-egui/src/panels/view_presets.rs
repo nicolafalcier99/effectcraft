@@ -1,0 +1,124 @@
+//! Saved 3D view presets (DESIGN §7b): the "Save as Preset" name dialog and the list in
+//! Settings ▸ 3D ▸ View Presets, where a preset is renamed or deleted.
+//!
+//! Automation ids: `dialog.savePreset.name` / `.ok` / `.cancel`,
+//! `settings.3d.viewPresets.{id}.name` / `.delete`.
+
+use crate::i18n::{tr, tr_args};
+use crate::theme::Tokens;
+use crate::{Dialog, EffectcraftApp};
+use egui::{Color32, RichText, vec2};
+use serde_json::json;
+
+/// The open "Save as Preset" dialog: the pane whose view is saved and the typed name.
+#[derive(Clone, Debug, Default)]
+pub struct SaveDraft {
+    pub position: usize,
+    pub name: String,
+}
+
+/// The first "Preset {n}" no saved preset uses, counting from the number of presets plus one.
+fn default_name(app: &EffectcraftApp) -> String {
+    let names: Vec<&str> = app.session.prefs.three_d.view_presets.iter().map(|p| p.name.as_str()).collect();
+    let mut n = names.len().saturating_add(1);
+    loop {
+        let name = tr_args("Preset {}", &[&n]);
+        if !names.contains(&name.as_str()) {
+            return name;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+/// Open the name dialog to save the view of layout position `position` as a preset.
+pub fn open_save(app: &mut EffectcraftApp, position: usize) {
+    app.dialog_state.save_preset = SaveDraft { position, name: default_name(app) };
+    app.dialog = Some(Dialog::SavePreset);
+}
+
+pub fn save_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
+    let mut d = app.dialog_state.save_preset.clone();
+    let (mut ok, mut cancel) = (false, false);
+    let (mut name, mut exists) = (String::new(), false);
+    super::dialogs::modal(ctx, "Save as Preset", vec2(420.0, 130.0), t, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(tr("Name:"));
+            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(300.0));
+            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            app.auto.add("dialog.savePreset.name", r.rect, &d.name);
+            // Enter in the field takes the name.
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                ok = true;
+            }
+        });
+        // Read after the field took this frame's typing, so the button matches what is shown.
+        name = d.name.trim().to_string();
+        exists = app.session.prefs.three_d.view_presets.iter().any(|p| p.name == name);
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let text = if exists { tr("Replace") } else { tr("Save") };
+            let r = ui.add_enabled(!name.is_empty(), egui::Button::new(RichText::new(format!("  {text}  ")).color(Color32::WHITE)).fill(t.accent));
+            app.auto.add("dialog.savePreset.ok", r.rect, text);
+            ok |= r.clicked();
+            let r = ui.button(tr("Cancel"));
+            app.auto.add("dialog.savePreset.cancel", r.rect, "Cancel");
+            cancel = r.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+    });
+    app.dialog_state.save_preset = d.clone();
+    // An empty name is not saved: the button is off and Enter does nothing.
+    if ok && !name.is_empty() {
+        let params = json!({"name": name, "position": d.position, "replace": exists});
+        if let Err(e) = app.session.execute("view.savePreset", params) {
+            app.ui.status = e.to_string();
+        }
+        cancel = true;
+    }
+    if cancel {
+        app.dialog = None;
+    }
+}
+
+/// Settings ▸ 3D ▸ View Presets: a name field and a Delete button per preset; nothing when there
+/// are none.
+pub fn settings_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let presets: Vec<(u32, String)> = app.session.prefs.three_d.view_presets.iter().map(|p| (p.id, p.name.clone())).collect();
+    if presets.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new(tr("View Presets")).font(Tokens::semibold(12.5)).color(t.tab_text_active));
+    ui.separator();
+    let mut changed = false;
+    for (id, name) in presets {
+        ui.horizontal(|ui| {
+            let draft_id = egui::Id::unique(("view-preset-name", id));
+            let mut text = ui.ctx().data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| name.clone());
+            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(240.0));
+            app.auto.add(&format!("settings.3d.viewPresets.{id}.name"), r.rect, &name);
+            if r.lost_focus() {
+                ui.ctx().data_mut(|d| d.remove::<String>(draft_id));
+                if text.trim() != name {
+                    match app.session.execute("view.renamePreset", json!({"id": id, "name": text})) {
+                        Ok(_) => changed = true,
+                        Err(e) => app.ui.status = e.to_string(),
+                    }
+                }
+            } else {
+                ui.ctx().data_mut(|d| d.insert_temp(draft_id, text));
+            }
+            let r = ui.button(tr("Delete"));
+            app.auto.add(&format!("settings.3d.viewPresets.{id}.delete"), r.rect, "Delete");
+            if r.clicked() {
+                match app.session.execute("view.deletePreset", json!({"id": id})) {
+                    Ok(_) => changed = true,
+                    Err(e) => app.ui.status = e.to_string(),
+                }
+            }
+        });
+    }
+    // The commands save the presets at once, so Cancel must not bring them back.
+    if changed && let Some(snap) = app.dialog_state.prefs_snapshot.as_mut() {
+        snap.three_d.view_presets = app.session.prefs.three_d.view_presets.clone();
+    }
+}
