@@ -235,7 +235,7 @@ fn retirement_reaches_existing_workers_and_keeps_cpu_frames_and_completion_live(
     let next = key(1, 1, 0);
     frames.inflight.lock().unwrap().insert(next);
     frames.queue.lock().unwrap().running.insert(next);
-    worker.finish_key(next, false, false, img(), None, None, web_time::Instant::now());
+    worker.finish_key(next, false, None, 0, img(), None, None, web_time::Instant::now());
     assert!(frames.is_cached(&next), "CPU retry can still publish");
     assert_eq!(frames.inflight(), 0);
     assert!(frames.queue.lock().unwrap().running.is_empty());
@@ -3701,9 +3701,15 @@ fn an_effect_found_by_a_short_route_is_not_hidden_by_a_deep_one() {
     assert!(comp_has_effects(&s.project, root));
 }
 
-/// A side pane's frame, as the worker stores the frame of a `request_pane` job.
+/// A side pane's frame, as the worker stores the frame of a `request_pane` job (pane 0's).
 fn insert_pane(f: &Frames, k: FrameKey) {
-    f.cache.lock().unwrap().insert_frame(k, img(), None, None, true);
+    insert_own(f, k, 0, 0);
+}
+
+/// The frame of the `request_pane` job of the side pane at layout position `pos`, the `seq`th
+/// request of all.
+fn insert_own(f: &Frames, k: FrameKey, pos: u8, seq: u64) {
+    f.cache.lock().unwrap().insert_frame(k, img(), None, None, Some(pos), seq);
 }
 
 /// #3845: the cache is full of the viewer's frames (another scale than the side panes'). The
@@ -3935,4 +3941,71 @@ fn a_side_panes_remote_frame_skips_the_remote_disk_cache() {
     assert_eq!(f.dispatch_remote(), 1);
     let sent: Vec<bool> = keys.0.lock().unwrap().iter().map(Option::is_some).collect();
     assert_eq!(sent, [false, true], "the pane's frame has no disk key, prefetch has one");
+}
+
+/// Patched: a side pane navigated by the trackpad (a swipe orbits every view) asks for another
+/// view on every pass, and the frame of its newest angle is always still rendering. While it waits,
+/// the newest frame it asked for that has landed stands in: the same comp, time, scale and options
+/// at the same or an earlier revision, whatever its view; newest by request, not by landing.
+/// Another pane's view, another time and the pane's older requests never stand in. It is kept in a
+/// full cache without counting against it (the slot R4's earlier revision uses: still at most two
+/// frames per position), and once the pane asks for another time it no longer stands in.
+#[test]
+fn a_navigated_side_pane_shows_its_newest_landed_view() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    f.set_budget(4 * 16);
+    let at = |frame| key(1, frame, 0);
+    f.request_urgent(&idle_source(), at(0), ItemId(1), Tick::ZERO, RenderOpts::default());
+    for frame in 0..4 {
+        insert(&f, at(frame));
+    }
+    // Pane 0's frame 9 through views 7 (drawn), 8, 9 and 10 (asked for now), one view per pass.
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    let ask = |k: FrameKey| f.request_pane(&idle_source(), k, ItemId(1), Tick::ZERO, RenderOpts::default(), 0);
+    for v in [8, 9, 10] {
+        ask(view(v));
+    }
+    let stand_in = |f: &Frames, wanted: FrameKey, drawn: FrameKey| f.pane_stand_in(0, &wanted, Some(&drawn)).map(|(k, _)| k.view);
+    assert_eq!(stand_in(&f, view(10), view(7)), None, "nothing has landed yet");
+    // View 9 lands, then view 8 (out of order), another pane's view 11 and pane 0's frame 10.
+    insert_own(&f, view(9), 0, 3);
+    insert_own(&f, view(8), 0, 2);
+    insert_own(&f, view(11), 1, 4);
+    insert_own(&f, FrameKey { frame: 10, view: 12, ..key(1, 9, 0) }, 0, 5);
+    assert_eq!(stand_in(&f, view(10), view(7)), Some(9), "the newest view it asked for: not the last to land, another pane's or another time's");
+    assert_eq!(stand_in(&f, view(10), view(9)), None, "it shows it already");
+    insert(&f, at(4));
+    assert!(f.is_cached(&view(9)), "a full cache keeps it");
+    assert_eq!(f.cached_frames(&at(0)), [1, 2, 3, 4], "and it does not count against it");
+    // The pane asks for another time (a scrub): it holds its last picture until that time is in.
+    let later = FrameKey { frame: 10, ..view(10) };
+    ask(later);
+    assert_eq!(stand_in(&f, later, view(9)), None, "another time's frame never stands in");
+    insert(&f, at(5));
+    assert!(!f.is_cached(&view(9)), "and the frame that stood in goes first");
+}
+
+/// Patched: a layout position that is no side pane any more (it became the active pane, or the
+/// layout went to one view) waits for no frame: the cache keeps nothing for it over the budget,
+/// so nothing it waited for can stand in later for a newer picture of that position.
+#[test]
+fn a_position_that_is_no_side_pane_waits_for_no_frame() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    f.set_budget(4 * 16);
+    let at = |frame| key(1, frame, 0);
+    f.request_urgent(&idle_source(), at(0), ItemId(1), Tick::ZERO, RenderOpts::default());
+    for frame in 0..4 {
+        insert(&f, at(frame));
+    }
+    // Pane 1's frame lands, and before the pane draws it the pane becomes the active one: the
+    // side panes are positions 0 and 2 now.
+    let k = FrameKey { view: 8, ..key(1, 9, 0) };
+    f.request_pane(&idle_source(), k, ItemId(1), Tick::ZERO, RenderOpts::default(), 1);
+    insert_own(&f, k, 1, 2);
+    assert!(f.is_cached(&k), "waited for");
+    f.keep_panes(&[0, 2]);
+    assert!(!f.is_cached(&k), "no side pane any more: its frame went, over the budget");
+    assert_eq!(f.cached_frames(&at(0)), [0, 1, 2, 3], "not the viewer's");
 }

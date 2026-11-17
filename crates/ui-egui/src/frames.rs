@@ -212,10 +212,11 @@ impl FrameKey {
         FrameKey { frame: base.frame, ..*self } == *base
     }
 
-    /// Whether `self` and `o` are the same frame of a comp (time, scale, view and options),
-    /// whatever the comp's content: two revisions of it during an edit.
-    fn same_frame(&self, o: &FrameKey) -> bool {
-        (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
+    /// Whether `self` and `o` are frames of the same comp, time, scale and options, whatever the
+    /// view and the content: two angles of a side pane being navigated, or two revisions of a
+    /// frame during an edit.
+    fn same_time(&self, o: &FrameKey) -> bool {
+        (self.comp, self.frame, self.scale, self.opts) == (o.comp, o.frame, o.scale, o.opts)
     }
 }
 
@@ -272,6 +273,8 @@ struct Cached {
     img: FrameImage,
     /// A side pane's frame (a view of a 2- or 4-view layout; see [`Frames::request_pane`]).
     pane: bool,
+    /// Its job's place in the order of requests (0: unknown).
+    seq: u64,
     /// (the browser's frames are stored by its frame workers, not from here)
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     files: Option<Arc<ReadFiles>>,
@@ -320,11 +323,13 @@ struct Cache {
     /// Scale of the frame on screen (the newest urgent request): frames of other scales go first.
     scale: Option<u32>,
     /// The frame each side pane of the view layout asked for last (by layout position), until the
-    /// pane has drawn it.
+    /// pane has drawn it or is no side pane any more.
     panes: [Option<FrameKey>; 4],
-    /// For each position, the newest earlier revision of that frame that has landed: the pane
-    /// shows it while the frame it asked for renders (a drag in the active pane).
-    landed: [Option<FrameKey>; 4],
+    /// For each position, the frame that stands in while the frame it asked for renders, with its
+    /// job's place in the order of requests: the newest earlier revision of that frame that has
+    /// landed (a drag in the active pane, `Frames::get_for_viewer`), or the newest frame of an
+    /// earlier angle the pane asked for itself (the pane is navigated, `Frames::pane_stand_in`).
+    landed: [Option<(FrameKey, u64)>; 4],
 }
 
 impl Cache {
@@ -337,21 +342,28 @@ impl Cache {
     /// generation when its render started (tests).
     #[cfg(test)]
     fn insert_with(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>) {
-        self.insert_took(k, img, files, since, None, false);
+        self.insert_took(k, img, files, since, None, None, 0);
     }
     /// Keep a frame with the source files it was made of, the disk cache drop generation when its
-    /// render started, and what rendering it took (`None`: not timed); `pane`: a side pane's frame.
-    fn insert_took(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, took: Option<std::time::Duration>, pane: bool) {
-        // An earlier revision of the frame a side pane waits for (it asked for the next one
-        // meanwhile): the pane shows it until that one lands (`Frames::get_for_viewer`).
-        for (wanted, landed) in self.panes.iter().zip(self.landed.iter_mut()) {
+    /// render started, and what rendering it took (`None`: not timed); `from`: the layout position
+    /// of the side pane that asked for it, and `seq` the request's place in the order of all
+    /// requests (its job's).
+    fn insert_took(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, took: Option<std::time::Duration>, from: Option<u8>, seq: u64) {
+        let pane = from.is_some();
+        // A frame that can stand in for the one a side pane waits for: an earlier revision of it
+        // (it asked for the next one meanwhile, a drag in the active pane), whoever asked for it,
+        // or a frame of the same time at an earlier angle the pane asked for itself (it is
+        // navigated: another view on every pass). The newest by revision, then by request, so a
+        // frame landing out of order never takes the place of a newer one.
+        for (pos, (wanted, landed)) in self.panes.iter().zip(self.landed.iter_mut()).enumerate() {
             if let Some(w) = wanted
                 && k != *w
-                && k.revision < w.revision
-                && k.same_frame(w)
-                && landed.is_none_or(|l| l.revision < k.revision)
+                && k.revision <= w.revision
+                && k.same_time(w)
+                && ((k.view == w.view && k.revision < w.revision) || from.is_some_and(|p| usize::from(p) == pos))
+                && landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (k.revision, seq))
             {
-                *landed = Some(k);
+                *landed = Some((k, seq));
             }
         }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
@@ -360,7 +372,7 @@ impl Cache {
             |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
         );
         let used = effectcraft_engine::render::memory::tick();
-        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us }) {
+        if let Some(old) = self.map.insert(k, Cached { img, pane, seq, files, since, used, cost_us }) {
             self.forget(&old.img);
         } else {
             self.order.push_back(k);
@@ -373,17 +385,20 @@ impl Cache {
         self.evict_gpu();
     }
     /// The frames the side panes wait for, until each pane has drawn its own: the frame it asked
-    /// for and the newest earlier revision of it that has landed. Never evicted, and not counted
+    /// for and the frame that stands in meanwhile (`landed`). Never evicted, and not counted
     /// against the budgets, so side panes never push the viewer's or the preview's frames out (at
     /// most eight frames, two for each layout position).
+    fn waited(&self) -> impl Iterator<Item = &FrameKey> {
+        self.panes.iter().flatten().chain(self.landed.iter().flatten().map(|(k, _)| k))
+    }
     fn waited_for(&self, k: &FrameKey) -> bool {
-        self.panes.iter().chain(&self.landed).any(|p| p.as_ref() == Some(k))
+        self.waited().any(|w| w == k)
     }
     /// The bytes of the frames the side panes wait for (GPU frames only, with `gpu`), each once.
     fn waited_bytes(&self, gpu: bool) -> usize {
         let mut seen: Vec<&FrameKey> = Vec::with_capacity(8);
         let mut bytes = 0;
-        for k in self.panes.iter().chain(&self.landed).flatten() {
+        for k in self.waited() {
             if seen.contains(&k) {
                 continue;
             }
@@ -1683,8 +1698,9 @@ impl Frames {
 
     /// Queue the frame the side pane at layout position `pos` (0 to 3) of a 2- or 4-view layout
     /// shows. It renders as prefetch does. It never goes to the disk cache. The RAM cache keeps
-    /// it, and the newest earlier revision of it that lands meanwhile, until the pane asks for
-    /// another frame or has drawn this one ([`Frames::release_pane`]).
+    /// it, and the frame that stands in for it meanwhile (the newest earlier revision of it, or
+    /// the newest earlier angle the pane asked for), until the pane asks for another frame, has
+    /// drawn this one ([`Frames::release_pane`]) or is no side pane ([`Frames::keep_panes`]).
     pub fn request_pane(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, pos: usize) {
         let Ok(pos) = u8::try_from(pos) else { return };
         if usize::from(pos) >= 4 {
@@ -1705,6 +1721,44 @@ impl Frames {
         }
         c.evict_to_budget();
         c.evict_gpu();
+    }
+
+    /// While the side pane at layout position `pos` waits for `wanted`, the newest frame it asked
+    /// for that has landed, of the same comp, time, scale and options at the same or an earlier
+    /// revision, whatever its view: a pane navigated by the trackpad asks for another angle on
+    /// every pass, and without it the picture stayed until the fingers stopped. Never another
+    /// comp's or another time's frame (a scrub holds the last picture until its time is in), never
+    /// the frame `drawn` (the one the pane shows) or one older than it. For when
+    /// [`Frames::get_for_viewer`] has nothing better.
+    pub fn pane_stand_in(&self, pos: usize, wanted: &FrameKey, drawn: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
+        let mut c = self.cache.lock().ok()?;
+        let (k, _) = (*c.landed.get(pos)?)?;
+        if !k.same_time(wanted) || k.revision > wanted.revision || drawn.is_some_and(|d| *d == k || d.revision > k.revision) {
+            return None;
+        }
+        let img = c.map.get(&k).map(|e| e.img.clone())?;
+        c.touch(&k);
+        Some((k, img))
+    }
+
+    /// The layout positions that are side panes in this pass of the view layout: the others (the
+    /// active pane, the panes a layout hides) wait for no frame any more, so what the cache kept
+    /// for them counts against its budgets again, and nothing they waited for stands in later for
+    /// a newer picture of that position.
+    pub fn keep_panes(&self, shown: &[usize]) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        let c = &mut *c;
+        let mut freed = false;
+        for (pos, (slot, landed)) in c.panes.iter_mut().zip(c.landed.iter_mut()).enumerate() {
+            if !shown.contains(&pos) && (slot.is_some() || landed.is_some()) {
+                (*slot, *landed) = (None, None);
+                freed = true;
+            }
+        }
+        if freed {
+            c.evict_to_budget();
+            c.evict_gpu();
+        }
     }
 
     /// Queue the frame the viewer is showing: it jumps ahead of every prefetch job.
@@ -1750,10 +1804,23 @@ impl Frames {
                 }
                 match pane.map(usize::from).and_then(|p| c.panes.get_mut(p).zip(c.landed.get_mut(p))) {
                     Some((slot, landed)) => {
-                        // Another frame (not a later revision of it): its earlier revision is no
-                        // use to the pane any more.
-                        if landed.is_some_and(|l| !l.same_frame(&key)) {
+                        // Another time, scale, options or comp (not a later revision or another
+                        // angle of it): the frame standing in is no use to the pane any more.
+                        if landed.is_some_and(|(l, _)| !l.same_time(&key)) {
                             *landed = None;
+                        }
+                        // The frame the pane asked for last, landed meanwhile, is the newest it
+                        // asked for: it stands in now (a pane navigated by the trackpad asks for
+                        // another angle on every pass, and the frame of its newest one is
+                        // always still rendering).
+                        if let Some(prev) = *slot
+                            && prev != key
+                            && prev.same_time(&key)
+                            && prev.revision <= key.revision
+                            && let Some(e) = c.map.get(&prev)
+                            && landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (prev.revision, e.seq))
+                        {
+                            *landed = Some((prev, e.seq));
                         }
                         *slot = Some(key);
                     }
@@ -1952,12 +2019,12 @@ impl Frames {
                 *b += 1;
             }
             started += 1;
-            let (key, urgent, pane) = (job.key, job.urgent, job.pane.is_some());
+            let (key, urgent, pane, seq) = (job.key, job.urgent, job.pane, job.seq);
             let fw = self.worker();
             let busy = self.remote_busy.clone();
             let t0 = web_time::Instant::now();
             // (a side pane's frames stay out of the disk cache)
-            let disk_key = (remote.disk() && !pane).then(|| frame_disk_key(&w.content_keys, &job.src.project, &key, opts_hash(&job.opts)));
+            let disk_key = (remote.disk() && pane.is_none()).then(|| frame_disk_key(&w.content_keys, &job.src.project, &key, opts_hash(&job.opts)));
             let rj = RemoteJob { project: job.src.project.clone(), revision: key.revision, comp: job.comp, t: job.t, opts: job.opts, disk_key };
             remote.start(
                 rj,
@@ -1968,7 +2035,7 @@ impl Frames {
                     match r {
                         Ok(f) => {
                             let img = egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &f.rgba);
-                            fw.finish_key(key, urgent, pane, FrameImage::Cpu(Arc::new(img)), None, None, t0);
+                            fw.finish_key(key, urgent, pane, seq, FrameImage::Cpu(Arc::new(img)), None, None, t0);
                         }
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
@@ -2182,17 +2249,19 @@ impl Worker {
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
     fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
-        self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
+        self.finish_key(job.key, job.urgent, job.pane, job.seq, img, files, since, t0);
     }
 
-    /// Stores a finished frame in the cache with its read files (`pane`: a side pane's frame),
-    /// records the render time for urgent jobs, then releases the job.
+    /// Stores a finished frame in the cache with its read files (`pane`: the side pane that asked
+    /// for it, `seq`: its job's place in the order of requests), records the render time for
+    /// urgent jobs, then releases the job.
     #[allow(clippy::too_many_arguments)]
     fn finish_key(
         &self,
         key: FrameKey,
         urgent: bool,
-        pane: bool,
+        pane: Option<u8>,
+        seq: u64,
         img: FrameImage,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
@@ -2205,7 +2274,7 @@ impl Worker {
         if let Ok(mut c) = self.cache.lock()
             && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
         {
-            c.insert_took(key, img, files, since, Some(t0.elapsed()), pane);
+            c.insert_took(key, img, files, since, Some(t0.elapsed()), pane, seq);
         }
         // (with the lock released: the accountant asks every cache for its bytes)
         effectcraft_engine::render::memory::Accountant::global().note_growth(ram);

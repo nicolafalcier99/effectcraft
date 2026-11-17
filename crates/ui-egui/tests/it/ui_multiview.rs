@@ -561,6 +561,111 @@ fn the_active_camera_side_pane_follows_a_camera_move() {
     assert_ne!(during.content, before.content, "the Active Camera pane showed the camera moving");
 }
 
+/// A side pane never draws another comp's frame: after a switch to another comp it draws nothing
+/// until that comp's frame has landed, as the active pane does.
+#[test]
+fn side_panes_never_draw_another_comps_frame() {
+    let (mut h, _) = harness(4, "effectcraft");
+    let first = h.state().session.active_comp_id().unwrap();
+    assert!(shown_frame_key(&h.ctx, first, 0).is_some());
+    let top = rect_of(&h, "viewer.pane.0");
+    let first_picture = images_in(&h, top);
+    assert!(!first_picture.is_empty(), "the Top pane draws the first comp's picture");
+    h.state_mut().session.execute("comp.new", json!({"name": "B", "width": 320, "height": 240, "duration": 2})).unwrap();
+    let second = h.state().session.active_comp_id().unwrap();
+    for _ in 0..3 {
+        h.step();
+        // (until the new comp's frame lands)
+        if shown_frame_key(&h.ctx, second, 0).is_none() {
+            let now = images_in(&h, top);
+            assert!(now.iter().all(|t| !first_picture.contains(t)), "pane 0 drew the first comp's picture in the new comp: {now:?}");
+        }
+    }
+    settle(&mut h);
+    assert_eq!(shown_frame_key(&h.ctx, second, 0).map(|k| k.comp), Some(second.0), "then the new comp's own frame");
+}
+
+/// One pass of a trackpad swipe of `d` points over the pane under the pointer; then the frame
+/// workers finish what that pass asked for.
+fn swipe_pass(h: &mut Harness<'_, EffectcraftApp>, d: egui::Vec2) {
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: d,
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+    });
+    h.step();
+    idle(h);
+}
+
+/// Nick's ruling, a swipe orbits every view: a side pane swiped with the trackpad moves its
+/// picture during the swipe, not only once the fingers stop. Each pass asks for another angle,
+/// whose frame is still rendering when the next pass comes; the newest frame of an earlier angle
+/// the pane asked for that has landed stands in, so the picture follows the outlines one frame
+/// behind. The active pane's own swipe-orbit is unaffected: it orbits, and the side pane, not
+/// navigated then, keeps its picture.
+#[test]
+fn a_swiped_side_pane_moves_its_picture_during_the_swipe() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let cid = h.state().session.active_comp_id().unwrap();
+    let before = shown_frame_key(&h.ctx, cid, 0).unwrap_or_else(|| panic!("the Top pane drew a frame"));
+    h.event(Event::PointerMoved(centre(&h, "viewer.pane.0")));
+    h.step();
+    let mut angles = vec![];
+    for _ in 0..8 {
+        swipe_pass(&mut h, egui::vec2(12.0, 0.0));
+        if let Some(k) = shown_frame_key(&h.ctx, cid, 0)
+            && k.view != before.view
+            && !angles.contains(&k.view)
+        {
+            angles.push(k.view);
+        }
+    }
+    assert_eq!(views(&h).view_at(0), View3D::Scratch(0), "the swipe orbited the Top pane into its Custom view");
+    assert!(angles.len() >= 3, "the Top pane's picture moved during the swipe, angle after angle: {angles:?}");
+    assert_eq!(views(&h).active(), 3, "without activating it");
+    // The active pane's own swipe-orbit (once the first swipe and its frames are done).
+    h.run_steps(30);
+    settle(&mut h);
+    let side = shown_frame_key(&h.ctx, cid, 0);
+    h.event(Event::PointerMoved(centre(&h, "viewer.pane.3")));
+    h.step();
+    for _ in 0..4 {
+        swipe_pass(&mut h, egui::vec2(12.0, 0.0));
+    }
+    assert_eq!(views(&h).current, View3D::Scratch(3), "the active pane orbited into its Custom view");
+    assert_eq!(shown_frame_key(&h.ctx, cid, 0), side, "the side pane, not navigated, keeps its picture");
+}
+
+/// A layout position keeps frames in the cache over its budget only while it is a side pane.
+/// Right after a swipe, the frame standing in for the swiped pane's newest angle is kept for it;
+/// switching to one view before that angle is drawn leaves it to the cache as any other frame (it
+/// stayed until the position was a side pane again, and could then stand in for a newer picture).
+#[test]
+fn a_frame_kept_for_a_side_pane_goes_once_it_is_no_side_pane() {
+    let (mut h, _) = harness(4, "aeBlender");
+    let cid = h.state().session.active_comp_id().unwrap();
+    h.event(Event::PointerMoved(centre(&h, "viewer.pane.0")));
+    h.step();
+    for _ in 0..3 {
+        swipe_pass(&mut h, egui::vec2(12.0, 0.0));
+    }
+    let k = shown_frame_key(&h.ctx, cid, 0).unwrap_or_else(|| panic!("the Top pane drew a frame"));
+    let kept_at_zero = |h: &Harness<'_, EffectcraftApp>| {
+        let frames = &h.state().frames;
+        let budget = frames.budget();
+        frames.set_budget(0);
+        let kept = frames.is_cached(&k);
+        frames.set_budget(budget);
+        kept
+    };
+    assert!(kept_at_zero(&h), "while it is a side pane, the frame standing in for its newest angle is kept for it");
+    h.state_mut().session.execute("view.layout", json!({"views": 1})).unwrap();
+    h.step();
+    assert!(!kept_at_zero(&h), "one view: an empty budget took that frame too");
+}
+
 #[test]
 #[ignore = "speed check, run by hand in Task 13"]
 fn four_view_frame_time() {

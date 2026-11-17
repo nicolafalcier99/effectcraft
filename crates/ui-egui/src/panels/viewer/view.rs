@@ -33,6 +33,8 @@ pub(super) fn aux_views(
         app.auto.add(&format!("viewer.pane.{pos}"), *r, &label);
     }
     if panes.len() < 2 {
+        // No side pane: the cache keeps no frame for one.
+        app.frames.keep_panes(&[]);
         multiview::close_idle_menus(&ctx, &[]);
         let mut corners = vec![];
         if comp.has_3d() {
@@ -42,6 +44,8 @@ pub(super) fn aux_views(
         multiview::publish(&ctx, cid, active, vec![(active, main, None)], corners);
         return main;
     }
+    // The frames the cache keeps for side panes are only these panes' (not the active pane's).
+    app.frames.keep_panes(&panes.iter().map(|(pos, _)| *pos).filter(|pos| *pos != active).collect::<Vec<_>>());
     scroll_inactive(app, ui, comp, cid, &panes, active);
     // Navigation by scroll just now moved a pane's view.
     let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
@@ -121,7 +125,8 @@ pub(super) fn aux_views(
         if changed {
             ctx.data_mut(|d| d.insert_temp(id, pic.clone()));
         }
-        let tex = pic.drawn.map(|(_, t)| t.id());
+        // Never another comp's frame (after a comp switch), as the active pane does.
+        let tex = pic.drawn.filter(|(k, _)| k.comp == cid.0).map(|(_, t)| t.id());
         let pp = p.with_clip_rect(inner);
         let b = comp.background;
         pp.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));

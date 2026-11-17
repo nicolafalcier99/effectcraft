@@ -206,10 +206,12 @@ impl EffectcraftApp {
     /// `comp` at `scale` through the 3D view camera `view` (`None`: through the comp's own camera),
     /// a draft of the whole frame (no region of interest). As a passive viewer's: the cached
     /// frame, or while that renders (an edit, a drag) the newest completed revision of the same
-    /// frame after `drawn`, the frame the pane drew last, never another time or view. Until the
-    /// exact frame is cached it stays asked for, one queued frame per pane
-    /// (`Frames::request_pane`, not urgent: the active pane's frame goes first); a frame the pane
-    /// has drawn is not asked for again. The key of the exact frame comes back either way.
+    /// frame after `drawn`, the frame the pane drew last, never another time or view; failing
+    /// that, while the pane is navigated, the newest frame of an earlier angle it asked for
+    /// (`Frames::pane_stand_in`). Until the exact frame is cached it stays asked for, one queued
+    /// frame per pane (`Frames::request_pane`, not urgent: the active pane's frame goes first); a
+    /// frame the pane has drawn is not asked for again. The key of the exact frame comes back
+    /// either way.
     pub(crate) fn pane_frame(
         &self,
         comp: ItemId,
@@ -226,17 +228,26 @@ impl EffectcraftApp {
             format!("{cam:?}").hash(&mut h);
             h.finish() | 1
         });
-        let key = FrameKey { frame, view: view_key, opts: frames::opts_hash(&opts) ^ self.roto_model_stamp(), ..self.frame_series(comp, scale) };
+        // The camera is the key's `view`; its options leave it out, so the frames of two angles of
+        // a pane being navigated are frames of the same options (`Frames::pane_stand_in`).
+        let key = FrameKey {
+            frame,
+            view: view_key,
+            opts: frames::opts_hash(&RenderOpts { view: None, ..opts }) ^ self.roto_model_stamp(),
+            ..self.frame_series(comp, scale)
+        };
         if drawn == Some(key) {
             return (key, None);
         }
         let got = self.frames.get_for_viewer(&key, drawn.as_ref());
-        if got.as_ref().is_none_or(|(k, _)| *k != key)
-            && let Some(c) = self.session.project.comp(comp)
-        {
+        if got.as_ref().is_some_and(|(k, _)| *k == key) {
+            return (key, got);
+        }
+        if let Some(c) = self.session.project.comp(comp) {
             self.frames.request_pane(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts, pos);
         }
-        (key, got)
+        // (asked for first: the frame it asked for last, landed meanwhile, now stands in)
+        (key, got.or_else(|| self.frames.pane_stand_in(pos, &key, drawn.as_ref())))
     }
 
     /// Request a prefetch frame render (no-op if cached/in flight).
