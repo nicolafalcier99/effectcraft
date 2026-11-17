@@ -355,6 +355,53 @@ fn panel_owns_enter(kind: PanelKind) -> bool {
     matches!(kind, PanelKind::Project | PanelKind::EffectsPresets | PanelKind::RenderQueue | PanelKind::Flowchart)
 }
 
+/// Plain Z the same way as Spacebar with the After Effects + Blender keys (Settings ▸ 3D ▸
+/// Navigation) in a comp with 3D layers, outside text editing (`navigate::z_taps`): held for a
+/// viewer drag it dollies the view (DESIGN §6), a tap picks the Zoom tool on the release. True
+/// when the event is only the tap's press or an unarmed release; otherwise Z runs as it goes
+/// down, as before, and a release is no shortcut.
+fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+    if key != egui::Key::Z || (pressed && mods.any()) {
+        return false;
+    }
+    if !pressed {
+        return !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false);
+    }
+    if !crate::panels::viewer::navigate::z_taps(app) {
+        return false;
+    }
+    if app.dialog.is_none() {
+        ctx.data_mut(|d| d.insert_temp(z_tap_id(), true));
+    }
+    true
+}
+
+/// A Z release swallowed by an open menu or lost to a window-focus change must not leave the tap
+/// armed: a later Cmd+Z release would pick the Zoom tool.
+fn drop_stale_z_tap(ctx: &egui::Context) {
+    if crate::widgets::any_menu_open(ctx) || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    }
+}
+
+/// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs).
+/// While a layer is dragged X, Y and Z are its axis keys (DESIGN §7); Z with a modifier (Cmd+Z)
+/// is no tap, so its release won't pick the Zoom tool; F frames the selected layers in the view
+/// under the pointer with the After Effects + Blender keys.
+fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+    if !pressed {
+        return false;
+    }
+    if key == egui::Key::Z && mods.any() {
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    }
+    let axis_key = matches!(key, egui::Key::X | egui::Key::Y | egui::Key::Z) && !mods.command && !mods.ctrl && !mods.alt;
+    if axis_key && crate::panels::viewer::dragging_layers(ctx) {
+        return true;
+    }
+    key == egui::Key::F && !mods.any() && app.dialog.is_none() && crate::panels::viewer::navigate::frame_under_pointer(app, ctx)
+}
+
 fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only: bool) {
     // The clipboard chords of a window with no canvas wait for this frame's pass only, whatever stops it.
     let queued = if tab_only { Vec::new() } else { std::mem::take(&mut app.forwarded.clips) };
@@ -373,6 +420,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     if ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.egui_wants_keyboard_input() {
         ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
+    drop_stale_z_tap(ctx);
     // While a menu or popup list is open, keys go to it, not to the app (Space must not start a
     // preview behind the menu, #279).
     if crate::framework::widget_has_keyboard(ctx) || crate::widgets::any_menu_open(ctx) {
@@ -409,21 +457,11 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
-        // Plain Z the same way with the After Effects + Blender keys (Settings ▸ 3D ▸ Navigation)
-        // in a comp with 3D layers, outside text editing (`navigate::z_taps`): held for a viewer
-        // drag it dollies the view (DESIGN §6), a tap picks the Zoom tool on the release.
-        // Otherwise it runs as it goes down, as before, and a release is no shortcut.
-        if key == egui::Key::Z && (!pressed || !mods.any()) {
-            if !pressed {
-                if !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false) {
-                    continue;
-                }
-            } else if crate::panels::viewer::navigate::z_taps(app) {
-                if app.dialog.is_none() {
-                    ctx.data_mut(|d| d.insert_temp(z_tap_id(), true));
-                }
-                continue;
-            }
+        if viewer_key(app, ctx, key, mods, pressed) {
+            continue;
+        }
+        if z_tap_swallows(app, ctx, key, mods, pressed) {
+            continue;
         }
         // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {

@@ -1,6 +1,7 @@
-use super::geometry::{cam_state, l2c, parent_inverse};
+use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
 use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
+use effectcraft_engine::geom::vec3;
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
 /// pointer covers the axis' on-screen vector `s` (comp px); drag across the axis is ignored.
@@ -44,6 +45,38 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     let a = pinv.apply_vec(cam.right() * k);
     let b = pinv.apply_vec(cam.down() * k);
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
+}
+
+/// The Position change per comp pixel of drag (x, y) that moves `l` along world axis `axis` (0 X,
+/// 1 Y, 2 Z): the axis' projection at the anchor point through the current view camera, as the
+/// gizmo arrows draw it (`zoom` is the picture magnification, which sizes the probe), turned into
+/// parent-space weights by [`axis_drag`]. An axis that points at the camera gets the arrows'
+/// diagonal stub. A 2D layer has no depth: X and Y keep the drag's horizontal or vertical part,
+/// Z does nothing.
+pub(super) fn world_axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32) -> ([f64; 3], [f64; 3]) {
+    const ZERO: [f64; 3] = [0.0; 3];
+    if !l.is_3d() {
+        let (ax, ay) = drag_axes(ectx, l);
+        return match axis {
+            0 => (ax, ZERO),
+            1 => (ZERO, ay),
+            _ => (ZERO, ZERO),
+        };
+    }
+    let zoom = (zoom as f64).max(1e-6);
+    let len = 60.0 / zoom;
+    let unit = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)][axis.min(2)];
+    let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
+    let wp = ectx.world_matrix(l).apply(anchor.into());
+    let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
+    let Some([o, e]) = project_segment(&pc, wp, wp + unit) else { return (ZERO, ZERO) };
+    let mut s = [e[0] - o[0], e[1] - o[1]];
+    if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
+        let k = 24.0 / zoom;
+        s = [k, -k];
+    }
+    let dir = parent_world_inverse(ectx, l).apply_vec(unit);
+    axis_drag([dir.x, dir.y, dir.z], s)
 }
 
 /// Wireframes of cameras (frustum, point of interest) and lights (position, direction) as seen

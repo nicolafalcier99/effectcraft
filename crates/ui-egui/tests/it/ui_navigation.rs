@@ -396,3 +396,138 @@ fn a_locked_view_and_the_default_setting_keep_todays_scroll() {
     wheel(&mut h, active, egui::vec2(0.0, 3.0), egui::MouseWheelUnit::Line, false, Modifiers::NONE);
     assert!(h.state().ui.viewer.zoom.is_some(), "and the active pane zooms its picture");
 }
+
+#[test]
+fn holding_x_keeps_a_layer_drag_on_world_x() {
+    for nav in ["aeBlender", "effectcraft"] {
+        let (mut h, solid) = harness(1, nav);
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        settle(&mut h);
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let p0 = pos3(&mut h, solid, "position");
+        drag_with(&mut h, a, a + egui::vec2(40.0, 25.0), PointerButton::Primary, Modifiers::NONE, &[], &[Key::X]);
+        let p1 = pos3(&mut h, solid, "position");
+        assert!((p1[0] - p0[0]).abs() > 5.0, "{nav}: moved along X: {p0:?} {p1:?}");
+        assert_eq!(&p1[1..], &p0[1..], "{nav}: only X changed");
+        assert_ne!(h.state().ui.tool, Tool::PanBehind, "{nav}: X ran no shortcut");
+        // One merged undo step per drag.
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(pos3(&mut h, solid, "position"), p0, "{nav}: one undo step");
+    }
+}
+
+#[test]
+fn holding_z_moves_a_layer_in_depth_and_y_only_in_y() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a, a + egui::vec2(30.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[], &[Key::Z]);
+    let p1 = pos3(&mut h, solid, "position");
+    assert!((p1[2] - p0[2]).abs() > 1.0, "moved in depth: {p0:?} {p1:?}");
+    assert_eq!((p1[0], p1[1]), (p0[0], p0[1]), "only Z changed");
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Z mid-drag is no Zoom tool");
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, a, a + egui::vec2(30.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[], &[Key::Y]);
+    let p2 = pos3(&mut h, solid, "position");
+    assert!((p2[1] - p1[1]).abs() > 1.0, "moved in Y");
+    assert_eq!((p2[0], p2[2]), (p1[0], p1[2]), "only Y changed");
+}
+
+#[test]
+fn z_tap_still_picks_the_zoom_tool_and_f_frames_the_pane_under_the_pointer() {
+    let (mut h, _) = harness(4, "aeBlender");
+    h.event(egui::Event::PointerMoved(centre(&h, "viewer.pane.1")));
+    h.key_press(Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom);
+    h.state_mut().ui.tool = Tool::Selection;
+    let f0 = views(&h).cam(View3D::Front, 640.0, 360.0);
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert_ne!(views(&h).cam(View3D::Front, 640.0, 360.0), f0, "F framed the Front pane under the pointer");
+}
+
+#[test]
+fn f_on_the_active_camera_view_frames_in_a_custom_view_and_a_locked_view_says_so() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    settle(&mut h);
+    let cam = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+    let c0 = pos3(&mut h, cam, "position");
+    h.event(egui::Event::PointerMoved(centre(&h, &format!("viewer.anchor.{solid}"))));
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert_eq!(pos3(&mut h, cam, "position"), c0, "the camera layer stayed");
+    assert!(!matches!(views(&h).current, View3D::ActiveCamera), "framed in the pane's Custom view");
+    h.state_mut().session.execute("view.3d.front", json!({})).unwrap();
+    h.state_mut().session.execute("view.lock", json!({"locked": true})).unwrap();
+    settle(&mut h);
+    let f0 = views(&h).cam(View3D::Front, 640.0, 360.0);
+    h.event(egui::Event::PointerMoved(centre(&h, &format!("viewer.anchor.{solid}"))));
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert_eq!(views(&h).cam(View3D::Front, 640.0, 360.0), f0, "locked: not framed");
+    assert_eq!(h.state().ui.status, "This view is locked");
+}
+
+#[test]
+fn f_keeps_today_s_meaning_with_the_effectcraft_keys() {
+    let (mut h, _) = harness(4, "effectcraft");
+    h.event(egui::Event::PointerMoved(centre(&h, "viewer.pane.1")));
+    let f0 = views(&h).cam(View3D::Front, 640.0, 360.0);
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert_eq!(views(&h).cam(View3D::Front, 640.0, 360.0), f0);
+}
+
+#[test]
+fn typing_never_navigates() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("layer.newText", json!({"text": "Hi"})).unwrap();
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let l = h.state().session.state.selected_layers[0].0;
+    h.state_mut().session.execute("text.edit", json!({"layer": l})).unwrap();
+    h.run_steps(2);
+    let at = centre(&h, &format!("viewer.anchor.{}", h.state().session.state.selected_layers[0].0));
+    h.event(egui::Event::PointerMoved(at));
+    let c0 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    for k in [Key::Z, Key::F, Key::X] {
+        h.key_press(k);
+    }
+    h.run_steps(2);
+    assert_eq!(views(&h).cam(View3D::Custom1, 640.0, 360.0), c0);
+    assert_ne!(h.state().ui.tool, Tool::Zoom);
+}
+
+/// A Z release lost to a window-focus change, or a Cmd+Z, must not leave the tap armed.
+#[test]
+fn a_stale_z_tap_never_picks_the_zoom_tool_later() {
+    let cmd_z = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        h.event(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+        h.step();
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.event(egui::Event::Key { key: Key::Z, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    };
+    let (mut h, _) = harness(1, "aeBlender");
+    h.key_down(Key::Z);
+    h.run_steps(2);
+    h.event(egui::Event::WindowFocused(false));
+    h.run_steps(2);
+    cmd_z(&mut h);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "focus lost");
+    // A menu opens while Z is down and swallows its release.
+    let (mut h, _) = harness(1, "aeBlender");
+    h.key_down(Key::Z);
+    h.run_steps(2);
+    crate::ui_multiview::click_id(&mut h, "menu.Edit");
+    h.key_up(Key::Z);
+    h.run_steps(2);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    cmd_z(&mut h);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "menu open");
+}

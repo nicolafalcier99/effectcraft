@@ -103,6 +103,13 @@ pub(crate) fn pane_at(ctx: &egui::Context, p: Pos2) -> Option<usize> {
     published(ctx)?.panes.iter().find(|(_, r, _)| r.contains(p)).map(|(pos, ..)| *pos)
 }
 
+/// The layout position of the pane of comp `comp` under screen point `p`: `None` when the panes
+/// last laid out are another comp's.
+pub(crate) fn pane_of(ctx: &egui::Context, comp: ItemId, p: Pos2) -> Option<usize> {
+    published(ctx).filter(|s| s.comp == comp.0)?;
+    pane_at(ctx, p)
+}
+
 /// The picture mapping of the pane at layout position `pos`, as the viewer last drew it.
 #[allow(dead_code)] // No caller yet: for input over a pane outside the viewer's pipeline (wheel, keys).
 pub(crate) fn pane_map(ctx: &egui::Context, pos: usize) -> Option<ViewerMap> {

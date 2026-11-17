@@ -75,7 +75,7 @@ pub(super) fn z_held(app: &EffectcraftApp, ui: &egui::Ui) -> bool {
 /// Z is down now while [`z_taps`], outside a text field: it is the Zoom tool held, so a press is
 /// the Zoom tool's, as when Z picked the tool going down.
 fn zoom_key_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    z_taps(app) && ctx.input(|i| i.key_down(egui::Key::Z)) && !ctx.egui_wants_keyboard_input()
+    z_taps(app) && ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !ctx.egui_wants_keyboard_input()
 }
 
 /// The tool a press acts with now: the Zoom tool while Z is held as it ([`zoom_key_held`]), else
@@ -90,6 +90,28 @@ pub(crate) fn tool_for_press(app: &EffectcraftApp, ctx: &egui::Context) -> Tool 
 /// too: egui gives a press to what took presses on the pass before.
 pub(crate) fn nav_key_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
     crate::panels::space_hand(ctx) || zoom_key_held(app, ctx)
+}
+
+/// F with the pointer over a pane of the active comp's viewer frames the selected layers (all of
+/// them with none selected) in that pane's view: the Active Camera view turns into the pane's
+/// Custom view and the camera layer stays put; a locked view says so. False when F is not ours
+/// (the scheme is off, the comp is 2D, text is edited or the pointer is over no pane): it then
+/// does what it did before.
+pub(crate) fn frame_under_pointer(app: &mut EffectcraftApp, ctx: &egui::Context) -> bool {
+    let Some(cid) = app.session.active_comp_id() else { return false };
+    if !z_taps(app) {
+        return false;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()).and_then(|p| multiview::pane_of(ctx, cid, p)) else { return false };
+    if nav_view(app, cid, pos).is_none() {
+        app.ui.status = crate::i18n::tr(LOCKED_MSG).to_string();
+        return true;
+    }
+    let id = if app.session.state.selected_layers.is_empty() { "view.lookAtAll" } else { "view.lookAtSelected" };
+    if let Err(e) = app.session.execute(id, json!({"position": pos, "navigate": true})) {
+        app.ui.status = e.to_string();
+    }
+    true
 }
 
 fn camera_drag(tool: Tool, position: usize, navigate: bool, cursor: [f64; 2]) -> Gesture {
