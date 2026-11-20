@@ -463,6 +463,33 @@ fn mouse_events(ui: &egui::Ui, origin: egui::Pos2, area: Rect, win: u32, root: &
         }
     }
     st.at = latest;
+    // The wheel or a two-finger swipe over a control that listens for `wheel` (#3065) goes to the
+    // script as a browser's WheelEvent: deltaX / deltaY in pixels, positive when the content
+    // should move left / up. The script then owns that scroll, so the panel's own scroll area
+    // stays put. A pinch (or Cmd + wheel, egui's zoom) comes as a wheel with ctrlKey, as browsers
+    // send it: deltaY = -100 ln(zoom), so spreading the fingers gives a negative deltaY.
+    if let Some((w, p)) = now.filter(|(w, _)| w.enabled && w.mouse.iter().any(|m| m == "wheel")) {
+        let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+        let at = rect_of(origin, w.bounds).min;
+        let wheel = |dx: f32, dy: f32, pinch: bool, acts: &mut Vec<Act>| {
+            acts.push(Act::Mouse(
+                win,
+                w.id,
+                json!({
+                    "type": "wheel", "x": p.x - at.x, "y": p.y - at.y, "screenX": p.x, "screenY": p.y,
+                    "button": 0, "buttons": held, "detail": 0, "deltaX": dx, "deltaY": dy,
+                    "altKey": mods.alt, "ctrlKey": mods.ctrl || pinch, "shiftKey": mods.shift, "metaKey": mods.mac_cmd,
+                }),
+            ));
+        };
+        if scroll != egui::Vec2::ZERO {
+            wheel(-scroll.x, -scroll.y, false, acts);
+            ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
+        if zoom.is_finite() && zoom > 0.0 && (zoom - 1.0).abs() > 1e-4 {
+            wheel(0.0, -100.0 * zoom.ln(), true, acts);
+        }
+    }
     // Presses and releases.
     for e in &events {
         let egui::Event::PointerButton { pos, button, pressed, .. } = e else { continue };

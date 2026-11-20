@@ -94,6 +94,31 @@ fn mouse_events_reach_listeners_with_pointer_details() {
     s.execute("scriptui.close", json!({})).unwrap();
 }
 
+/// A `wheel` listener (#3065) receives the scroll as a browser's WheelEvent: deltaX / deltaY in
+/// pixels, no click count; a pinch comes with ctrlKey.
+#[test]
+fn wheel_events_carry_the_scroll() {
+    let mut s = session();
+    let code = r#"
+      var w = new Window("palette", "Wheel");
+      var pad = w.add("group", undefined, undefined, { name: "pad" });
+      pad.preferredSize = [120, 80];
+      pad.addEventListener("wheel", function (e) {
+        writeLn(e.type + " " + e.clientX + "," + e.clientY + " d" + e.detail + " dx" + e.deltaX + " dy" + e.deltaY +
+          " m" + e.deltaMode + (e.ctrlKey ? " ctrl" : ""));
+      });
+      w.show();
+    "#;
+    let o = run_code(&mut s, code, "wheel.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(s.script_ui.windows[0].root.lookup(&json!("pad")).unwrap().mouse, ["wheel"]);
+    let r = s.execute("scriptui.mouse", json!({"widget": "pad", "type": "wheel", "x": 10, "y": 20, "deltaY": 48.5})).unwrap();
+    assert_eq!(lines(&r), ["wheel 10,20 d0 dx0 dy48.5 m0"]);
+    let r = s.execute("scriptui.mouse", json!({"widget": "pad", "type": "wheel", "deltaX": -3, "deltaY": -12, "ctrlKey": true})).unwrap();
+    assert_eq!(lines(&r), ["wheel 60,40 d0 dx-3 dy-12 m0 ctrl"]);
+    s.execute("scriptui.close", json!({})).unwrap();
+}
+
 #[test]
 fn stop_propagation_capture_and_removal() {
     let mut s = session();

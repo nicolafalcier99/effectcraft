@@ -316,6 +316,53 @@ fn script_windows_send_mouse_events_to_listeners() {
     h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
 }
 
+/// #3065: the wheel over a control with a `wheel` listener reaches the script as deltaX / deltaY
+/// in pixels (positive = the content should move up), and a pinch comes as a wheel with ctrlKey.
+#[test]
+fn the_wheel_and_a_pinch_reach_wheel_listeners() {
+    let mut h = harness();
+    let code = r#"
+      var w = new Window("palette", "Wheel");
+      var pad = w.add("group", undefined, undefined, { name: "pad" });
+      pad.preferredSize = [120, 80];
+      var log = w.add("statictext", undefined, "", { name: "log" });
+      log.preferredSize = [400, 20];
+      var dy = 0, pinch = 0, at = "";
+      pad.addEventListener("wheel", function (e) {
+        if (e.ctrlKey) pinch += e.deltaY; else dy += e.deltaY;
+        at = Math.round(e.clientX) + "," + Math.round(e.clientY) + " d" + e.detail;
+        log.text = "dy " + Math.round(dy) + " pinch " + Math.round(pinch) + " at " + at;
+      });
+      w.show();
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "wheel.jsx"})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    h.run_steps(3);
+    let win = h.state().session.script_ui.windows[0].id;
+    let log = |h: &Harness<'_, EffectcraftApp>| h.state().session.script_ui.windows[0].root.lookup(&json!("log")).map(|w| w.text.clone()).unwrap_or_default();
+    let at = rect(&h, &format!("scriptui.{win}.pad")).min + vec2(10.0, 20.0);
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.run_steps(2);
+    // Scrolling down: the content moves up, egui's delta is negative, the script's positive.
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -30.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Default::default(),
+    };
+    h.input_mut().events.push(wheel);
+    // Frames only as the app asks for them: the scroll is smoothed over a few frames, and with
+    // the panel's own scroll area left out, the view must ask for those frames itself.
+    let steps = h.run_ok();
+    assert_eq!(log(&h), "dy 30 pinch 0 at 10,20 d0", "the whole scroll arrives, smoothed over frames ({steps:?} steps)");
+    // Spreading two fingers (zoom in) is a negative deltaY with ctrlKey: -100 ln(1.2) = -18.
+    h.input_mut().events.push(Event::Zoom(1.2));
+    h.run_steps(3);
+    assert_eq!(log(&h), "dy 30 pinch -18 at 10,20 d0");
+    h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
+}
+
 /// #2584: a drag that starts on a control keeps reaching it outside the script window (moves and
 /// the release), and `MouseEvent.buttons` tells a drag from a hover.
 #[test]

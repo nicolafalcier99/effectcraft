@@ -725,7 +725,7 @@ function __uiSize(d) {
 
 // ScriptUI mouse events: delivered to `addEventListener` listeners of the control under the
 // pointer and its containers (capture, target, bubble), as the JavaScript Tools Guide documents.
-var __uiMouseKinds = ["mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "click"];
+var __uiMouseKinds = ["mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "click", "wheel"];
 
 function __uiMouseListeners(c, type, capture) {
   var m = capture ? c.__capture : c.__listeners;
@@ -746,7 +746,9 @@ function __uiMouseWanted(c, inherited) {
 
 // A ScriptUI MouseEvent. `v`: {x, y (relative to the target control), button (0 left, 1 middle,
 // 2 right), buttons (held: 1 left, 2 right, 4 middle), detail (click count), screenX, screenY,
-// altKey, ctrlKey, metaKey, shiftKey}.
+// altKey, ctrlKey, metaKey, shiftKey}; a `wheel` also has deltaX, deltaY in pixels (deltaMode 0),
+// positive when the content should move left / up, as a browser's WheelEvent. A pinch comes as a
+// wheel with ctrlKey, as in browsers.
 function __uiMouseEvent(type, target, v) {
   var num = function (x, d) {
     x = Number(x);
@@ -764,7 +766,7 @@ function __uiMouseEvent(type, target, v) {
     view: target.window,
     relatedTarget: undefined,
     timeStamp: new Date(),
-    detail: num(v.detail, type === "mousemove" || type === "mouseover" || type === "mouseout" ? 0 : 1),
+    detail: num(v.detail, type === "mousemove" || type === "mouseover" || type === "mouseout" || type === "wheel" ? 0 : 1),
     button: num(v.button, 0),
     buttons: num(v.buttons, 0),
     clientX: num(v.x, 0),
@@ -775,6 +777,10 @@ function __uiMouseEvent(type, target, v) {
     ctrlKey: keys.ctrl,
     metaKey: keys.meta,
     shiftKey: keys.shift,
+    deltaX: num(v.deltaX, 0),
+    deltaY: num(v.deltaY, 0),
+    deltaZ: 0,
+    deltaMode: 0,
     defaultPrevented: false,
     __stopped: false,
     stopPropagation: function () { this.__stopped = true; },

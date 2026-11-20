@@ -429,12 +429,14 @@ pub struct ScriptUiEvent {
     pub kind: String,
     /// The new value: text, number, bool, or selected index(es); for `close`, the result; for
     /// mouse events (and a mouse `click`), the pointer: `{x, y, button, detail, screenX, screenY,
-    /// altKey, ctrlKey, metaKey, shiftKey}` with `x`/`y` relative to the control.
+    /// altKey, ctrlKey, metaKey, shiftKey}` with `x`/`y` relative to the control, and for `wheel`
+    /// also `deltaX`, `deltaY` (pixels, positive when the content should move left / up).
     pub value: Value,
 }
 
-/// The ScriptUI mouse events scripts can listen for (`addEventListener`).
-pub const MOUSE_EVENTS: [&str; 6] = ["mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "click"];
+/// The ScriptUI mouse events scripts can listen for (`addEventListener`). `wheel` is the mouse
+/// wheel or a two-finger swipe over the control (#3065), as a browser's `WheelEvent`.
+pub const MOUSE_EVENTS: [&str; 7] = ["mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "click", "wheel"];
 
 /// The [`ScriptUiEvent::kind`] that answers a script's file dialog ([`ScriptFileDialog`]); its
 /// value is `{host, paths: [path…] | null}` and it goes to the script context `host`, not to a
@@ -865,7 +867,8 @@ pub(crate) fn run_tasks(s: &mut Session, _: &Value) -> Result<Value> {
 /// `scriptui.mouse`: a mouse event on a control, as the pointer would make it: the script's
 /// `addEventListener` listeners on the control and its containers receive a MouseEvent
 /// (`clientX`/`clientY` relative to the control, `button`, `detail` = click count, modifier
-/// keys). A `click` also does what clicking the control does (toggle a checkbox, press a button).
+/// keys; a `wheel` also `deltaX` / `deltaY`). A `click` also does what clicking the control does
+/// (toggle a checkbox, press a button).
 pub(crate) fn mouse(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "scriptui.mouse";
     let window = window_p(s, p, c)?;
@@ -882,7 +885,7 @@ pub(crate) fn mouse(s: &mut Session, p: &Value) -> Result<Value> {
     const FAR: f64 = 1.0e6;
     let num = |k: &str, lo: f64, hi: f64, d: f64| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).map_or(d, |v| v.clamp(lo, hi));
     let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let clicks = if matches!(*ty, "mousemove" | "mouseover" | "mouseout") { 0.0 } else { 1.0 };
+    let clicks = if matches!(*ty, "mousemove" | "mouseover" | "mouseout" | "wheel") { 0.0 } else { 1.0 };
     let value = json!({
         "x": num("x", -FAR, FAR, w.bounds[2] / 2.0),
         "y": num("y", -FAR, FAR, w.bounds[3] / 2.0),
@@ -895,6 +898,8 @@ pub(crate) fn mouse(s: &mut Session, p: &Value) -> Result<Value> {
         "ctrlKey": flag("ctrlKey"),
         "metaKey": flag("metaKey"),
         "shiftKey": flag("shiftKey"),
+        "deltaX": num("deltaX", -FAR, FAR, 0.0),
+        "deltaY": num("deltaY", -FAR, FAR, 0.0),
     });
     dispatch(s, ScriptUiEvent { window, widget, kind: (*ty).to_string(), value })
 }
