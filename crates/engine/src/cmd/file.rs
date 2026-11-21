@@ -55,6 +55,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     s.replace_project(proj, Some(path.to_string()));
     s.stored_paths.add(&s.project, Some(path));
     s.restore_view(&effectcraft_project::saved_view(&text));
+    s.recall_view_setup(path);
     s.note_project_path(path);
     // Values past the limits (a corrupt or hostile file) were brought within them (#788).
     if !repaired.is_empty() {
