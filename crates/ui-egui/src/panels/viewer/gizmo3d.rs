@@ -130,17 +130,44 @@ pub(super) enum PartKind {
     Ring { pivot: Pos2, runs: Vec<Vec<Pos2>>, bounds: Rect, span: [f32; 2], free: f32, sign: f64 },
 }
 
+/// What the gizmo offers (Settings ▸ 3D ▸ 3D Gizmo, the toolbar's Gizmo switch): the axis arrows
+/// that move the layer, the rings that rotate it or the handles that scale it (or all three,
+/// the preferences' choice `all`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Move,
+    Rotate,
+    Scale,
+    All,
+}
+
+impl Mode {
+    /// The mode in the preferences (`move` for anything unknown).
+    pub(super) fn of(app: &EffectcraftApp) -> Mode {
+        match app.session.prefs.three_d.gizmo_mode.as_str() {
+            "rotate" => Mode::Rotate,
+            "scale" => Mode::Scale,
+            "all" => Mode::All,
+            _ => Mode::Move,
+        }
+    }
+}
+
 /// A selected 3D layer's gizmo in one pane.
 pub(super) struct Gizmo {
+    /// The arrows drawn: all but in Rotate (in Scale they are the handles' axes).
     pub(super) arrows: Vec<Arrow>,
+    /// Whether a press on an arrow takes it (Move and All).
+    pub(super) grab_arrows: bool,
     /// The scale handles and rings: none on a locked layer, whose arrows stay on screen but take
     /// no press.
     pub(super) parts: Vec<Part>,
 }
 
 /// The gizmo of 3D layer `l` with anchor point `a` (layer pixels) through the current 3D view
-/// (`VIEW_CAM`) and `map`; `object`: the arrows follow the layer's own axes (see [`axis_arrows`]).
-pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool) -> Gizmo {
+/// (`VIEW_CAM`) and `map`; `object`: the arrows follow the layer's own axes (see [`axis_arrows`]);
+/// `mode`: which of the arrows, rings and scale handles it offers.
+pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, object: bool, mode: Mode) -> Gizmo {
     let arrows = axis_arrows(ectx, l, a, map, object);
     let mut parts = vec![];
     if !l.switches.locked {
@@ -151,7 +178,12 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
         parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g)).map(|p| clear_of_arrows(p, &arrows)));
         parts.extend(rings(ectx, l, a, map));
     }
-    Gizmo { arrows, parts }
+    parts.retain(|p| match p.kind {
+        PartKind::Scale { .. } => matches!(mode, Mode::Scale | Mode::All),
+        PartKind::Ring { .. } => matches!(mode, Mode::Rotate | Mode::All),
+    });
+    let arrows = if mode == Mode::Rotate { vec![] } else { arrows };
+    Gizmo { arrows, grab_arrows: matches!(mode, Mode::Move | Mode::All), parts }
 }
 
 /// The scale handle beyond arrow `g` of layer `layer`: 72 points along the axis where the arrow

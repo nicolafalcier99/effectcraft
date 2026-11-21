@@ -1071,6 +1071,40 @@ fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32,
     x
 }
 
+/// The "Move | Rotate | Scale" switch over the top-left corner of the active pane (`area`): the
+/// gizmo's mode, one click from anywhere in a viewer however narrow its toolbar (which scrolls).
+/// A floating area, so a click on it is the switch's and never the viewer's.
+pub(super) fn gizmo_overlay(app: &mut EffectcraftApp, ctx: &egui::Context, area: Rect, t: &Tokens) {
+    let mode = app.session.prefs.three_d.gizmo_mode.clone();
+    let ppp = ctx.pixels_per_point();
+    let at = area.min + vec2(10.0, 10.0);
+    let mut picked = None;
+    let mut rects = vec![];
+    egui::Area::new(egui::Id::unique("viewer-gizmo-mode")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+        let mut x = at.x;
+        for (id, text) in [("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale")] {
+            let on = mode == id || (id == "move" && !["rotate", "scale", "all"].contains(&mode.as_str()));
+            let shown = crate::i18n::tr(text);
+            let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(11.0), t.text).size().x + 14.0;
+            let r = Rect::from_min_size(pos2((x * ppp).round() / ppp, at.y), vec2(w, 20.0));
+            let resp = widgets::text_button(ui, r, shown, on, t, egui::Id::unique(("vw-gizmo", id)));
+            let resp = resp.on_hover_text(crate::i18n::command_label("view.gizmoMode", &format!("3D Gizmo: {text}")));
+            rects.push((id, text, resp.clone()));
+            if resp.clicked() && !on {
+                picked = Some(id);
+            }
+            x = r.max.x + 2.0;
+        }
+        ui.allocate_space(vec2(x - at.x, 20.0));
+    });
+    for (id, text, resp) in &rects {
+        app.auto.add_response(&format!("viewer.gizmoMode.{id}"), resp, text);
+    }
+    if let Some(id) = picked {
+        let _ = app.session.execute("view.gizmoMode", json!({"value": id}));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

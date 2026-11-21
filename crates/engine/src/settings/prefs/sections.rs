@@ -250,6 +250,9 @@ page!(ThreeD {
     navigation: String = "effectcraft".into(),
     /// Axes the X/Y/Z hold-key lock and the move arrows follow: `world` or `object`.
     axis_space: String = "world".into(),
+    /// What the 3D gizmo of a selected layer offers: `move` (the axis arrows), `rotate` (the
+    /// rotation rings), `scale` (the scale handles) or `all` (the three together).
+    gizmo_mode: String = "move".into(),
     /// Saved 3D view presets, in saved order.
     view_presets: Vec<crate::cmd::view_presets::ViewPreset> = Vec::new(),
 });

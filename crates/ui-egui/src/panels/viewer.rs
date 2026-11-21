@@ -706,10 +706,11 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 // 3D gizmo: axis arrows, rotation rings and scale handles (the same as the inactive
                 // panes of a view layout draw).
                 if l.is_3d() {
-                    let g = gizmo3d::gizmo(ectx, l, a, &map, app.session.prefs.three_d.axis_space == "object");
+                    let g = gizmo3d::gizmo(ectx, l, a, &map, app.session.prefs.three_d.axis_space == "object", gizmo3d::Mode::of(app));
                     gizmo3d::draw(&painter, &g);
                     if !l.switches.locked {
-                        for ar in &g.arrows {
+                        // (Only Move's arrows take a press; Scale's are the handles' axes.)
+                        for ar in g.arrows.iter().filter(|_| g.grab_arrows) {
                             // The inner part stays on the anchor point, which drags the layer freely.
                             axis_hits.push((l.id, gizmo3d::arrow_grab(ar), ar.drag.0, ar.drag.1));
                             app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, ar.name), Rect::from_center_size(ar.tip, vec2(12.0, 12.0)), "3D axis");
@@ -765,6 +766,9 @@ fn phase_scene(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {
                 }
             }
         }
+    }
+    if has_3d && v.overlays {
+        super::viewer_tools::gizmo_overlay(app, &v.ctx, area, &t);
     }
     if has_3d && app.session.prefs.three_d.show_reference_axes {
         let pc = cam_state(ectx).projection(cw as f64, ch as f64);

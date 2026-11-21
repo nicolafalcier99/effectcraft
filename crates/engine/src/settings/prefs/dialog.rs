@@ -343,6 +343,7 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
                 s("threeD.navigation", "Navigation", Kind::Choice(&[("EffectCraft", "effectcraft"), ("After Effects + Blender keys", "aeBlender")]), true),
                 s("threeD.axisSpace", "Axes", Kind::Choice(&[("World", "world"), ("Object", "object")]), true),
+                s("threeD.gizmoMode", "3D Gizmo", Kind::Choice(&[("Move", "move"), ("Rotate", "rotate"), ("Scale", "scale"), ("All together", "all")]), true),
                 ViewPresets,
             ],
         },

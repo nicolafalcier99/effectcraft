@@ -147,3 +147,21 @@ fn axis_space_defaults_to_world_and_switches() {
     assert!(e.contains("world") && e.contains("object"), "{e}");
     assert_eq!(s.prefs.three_d.axis_space, "world", "a bad value changes nothing");
 }
+
+#[test]
+fn the_gizmo_mode_defaults_to_move_and_switches() {
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "threeD.gizmoMode"})).unwrap(), json!("move"));
+    let next = |s: &mut Session| s.execute("view.gizmoMode", json!({})).unwrap()["gizmoMode"].clone();
+    assert_eq!(
+        [next(&mut s), next(&mut s), next(&mut s), next(&mut s)],
+        [json!("rotate"), json!("scale"), json!("move"), json!("rotate")],
+        "round: move, rotate, scale"
+    );
+    assert_eq!(s.execute("view.gizmoMode", json!({"value": "scale"})).unwrap()["gizmoMode"], json!("scale"));
+    assert_eq!(s.execute("view.gizmoMode", json!({"value": "all"})).unwrap()["gizmoMode"], json!("all"));
+    assert_eq!(next(&mut s), json!("move"), "from `all` the round starts again");
+    let e = s.execute("view.gizmoMode", json!({"value": "shear"})).unwrap_err().to_string();
+    assert!(e.contains("move") && e.contains("rotate") && e.contains("scale"), "{e}");
+    assert_eq!(s.prefs.three_d.gizmo_mode, "move", "a bad value changes nothing");
+}

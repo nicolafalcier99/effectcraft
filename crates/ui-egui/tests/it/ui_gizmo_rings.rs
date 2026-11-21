@@ -9,7 +9,16 @@ use egui::{Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::Harness;
 use serde_json::json;
 
-use crate::ui_multiview::{centre, click_id, drag_with, harness, pos3, settle, views};
+use crate::ui_multiview::{centre, click_id, drag_with, pos3, settle, views};
+
+/// The multi-view harness with the gizmo showing its arrows, rings and scale handles together
+/// (`all`: these tests drag one against the other); the modes have their own tests below.
+fn harness(layout: u8, nav: &str) -> (Harness<'static, EffectcraftApp>, u64) {
+    let (mut h, solid) = crate::ui_multiview::harness(layout, nav);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    settle(&mut h);
+    (h, solid)
+}
 
 /// The value of the scalar property `transform/{prop}` of `layer`.
 fn rot(h: &mut Harness<'_, EffectcraftApp>, layer: u64, prop: &str) -> f64 {
@@ -431,4 +440,64 @@ fn scale_handles_stay_on_the_layers_own_axes_in_world_mode() {
     drag_with(&mut h, x, x + d.normalized() * 30.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
     let s1 = pos3(&mut h, solid, "scale");
     assert!(s1[0] > s0[0] + 5.0 && s1[1] == s0[1] && s1[2] == s0[2], "only X scaled: {s0:?} -> {s1:?}");
+}
+
+/// The Gizmo switch picks what a selected 3D layer's gizmo offers: Move the axis arrows, Rotate the
+/// rings, Scale the scale handles (on their axes); a press takes only what is offered, in every pane.
+#[test]
+fn the_gizmo_switch_offers_arrows_rings_or_scale_handles() {
+    let (mut h, solid) = crate::ui_multiview::harness(4, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let ids = |h: &Harness<'_, EffectcraftApp>| {
+        ["x", "y", "z"].map(|a| {
+            (
+                has(h, &format!("viewer.gizmo.{solid}.{a}")),
+                has(h, &format!("viewer.gizmo.{solid}.ring.{a}")),
+                has(h, &format!("viewer.gizmo.{solid}.scale.{a}")),
+            )
+        })
+    };
+    assert_eq!(h.state().session.prefs.three_d.gizmo_mode, "move", "the default");
+    assert!(ids(&h).iter().all(|&(arrow, ring, scale)| arrow && !ring && !scale), "Move: arrows only: {:?}", ids(&h));
+    click_id(&mut h, "viewer.gizmoMode.rotate");
+    settle(&mut h);
+    assert_eq!(h.state().session.prefs.three_d.gizmo_mode, "rotate");
+    let now = ids(&h);
+    assert!(now.iter().all(|&(arrow, _, scale)| !arrow && !scale), "Rotate: no arrows or scale handles: {now:?}");
+    assert!(now.iter().any(|&(_, ring, _)| ring), "Rotate: rings: {now:?}");
+    click_id(&mut h, "viewer.gizmoMode.scale");
+    settle(&mut h);
+    let now = ids(&h);
+    assert!(now.iter().all(|&(arrow, ring, _)| !arrow && !ring), "Scale: the arrows are not grabbed, no rings: {now:?}");
+    assert!(now.iter().any(|&(_, _, scale)| scale), "Scale: handles: {now:?}");
+    // The side panes offer the same.
+    assert!(h.state().auto.find(&format!("viewer.pane.0.gizmo.{solid}.x")).is_none(), "a side pane's arrows are not grabbed in Scale");
+    // Without a value the command takes the next mode, round to Move; an unknown one is an error.
+    h.state_mut().session.execute("view.gizmoMode", json!({})).unwrap();
+    assert_eq!(h.state().session.prefs.three_d.gizmo_mode, "move");
+    assert!(h.state_mut().session.execute("view.gizmoMode", json!({"value": "shear"})).is_err());
+}
+
+/// In Rotate a drag on a ring turns the layer, and a press where an arrow would be moves nothing
+/// by an axis (the arrows are not there); in Scale a handle scales and the arrow's shaft is no handle.
+#[test]
+fn rotate_and_scale_modes_drag_their_own_parts() {
+    let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+    settle(&mut h);
+    let before = rot(&mut h, solid, "rotation");
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, ring, a + (ring - a).rot90(), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    settle(&mut h);
+    assert_ne!(rot(&mut h, solid, "rotation"), before, "the ring turned the layer");
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    settle(&mut h);
+    let s0 = pos3(&mut h, solid, "scale");
+    let handle = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let anchor = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, handle, handle + (handle - anchor).normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert!(pos3(&mut h, solid, "scale")[0] > s0[0], "the handle scaled the layer");
 }

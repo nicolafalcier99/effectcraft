@@ -214,10 +214,10 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         if !l.is_3d() {
             continue;
         }
-        let g = gizmo3d::gizmo(ectx, l, a, map, app.session.prefs.three_d.axis_space == "object");
+        let g = gizmo3d::gizmo(ectx, l, a, map, app.session.prefs.three_d.axis_space == "object", gizmo3d::Mode::of(app));
         gizmo3d::draw(painter, &g);
         if !l.switches.locked {
-            for ar in &g.arrows {
+            for ar in g.arrows.iter().filter(|_| g.grab_arrows) {
                 app.auto.add(&format!("viewer.pane.{pos}.gizmo.{}.{}", l.id.0, ar.name), Rect::from_center_size(ar.tip, vec2(12.0, 12.0)), "3D axis");
                 arrows.push(gizmo3d::arrow_grab(ar));
             }

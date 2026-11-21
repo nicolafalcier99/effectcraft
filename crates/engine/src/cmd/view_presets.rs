@@ -93,6 +93,28 @@ fn axis_space(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"axisSpace": v}))
 }
 
+/// The toolbar's Gizmo switch: whether a selected 3D layer's gizmo moves, rotates or scales it.
+fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.gizmoMode";
+    const MODES: [&str; 3] = ["move", "rotate", "scale"];
+    let cur = s.prefs.three_d.gizmo_mode.clone();
+    let v = match str_p(p, "value") {
+        Some(v) if MODES.contains(&v) || v == "all" => v.to_string(),
+        Some(v) => return Err(bad(CMD, format!("unknown gizmo mode `{v}`: use `move`, `rotate`, `scale` or `all`"))),
+        // Without a value: the next one, move, rotate, scale, move…
+        None => {
+            // (`all` is no step of the round: the round starts again at move.)
+            let next = MODES.iter().position(|m| *m == cur).map_or(0, |at| (at + 1) % MODES.len());
+            MODES.get(next).copied().unwrap_or("move").to_string()
+        }
+    };
+    if v != cur {
+        s.prefs.three_d.gizmo_mode = v.clone();
+        save_settings(s);
+    }
+    Ok(json!({"gizmoMode": v}))
+}
+
 /// Give preset `id`'s view in comp `cid` its saved angle `cam`, wherever it is shown.
 fn reset_preset(s: &mut Session, cid: effectcraft_project::ItemId, id: u32, cam: ViewCam) {
     let v = View3D::Preset(id);
@@ -229,6 +251,15 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("view.lock", "Lock 3D View", [], None, "{view?, position?: 0..3, value?: bool (toggles without it), comp?} → {view, locked}", has_comp, lock),
         cmd!("view.axisSpace", "Axes: World / Object", [], None, "{value?: \"world\"|\"object\" (toggles without it)} → {axisSpace}", always, axis_space),
+        cmd!(
+            "view.gizmoMode",
+            "3D Gizmo: Move / Rotate / Scale",
+            [],
+            None,
+            "{value?: \"move\"|\"rotate\"|\"scale\"|\"all\" (the next of the first three without it)} → {gizmoMode}",
+            always,
+            gizmo_mode
+        ),
         cmd!("view.applyPreset", "Apply View Preset", [], None, "{id, position?: 0..3, comp?} → {view, position}", has_comp, apply_preset),
         cmd!("view.savePreset", "Save View Preset", [], None, "{name, position?: 0..3, replace?: bool, comp?} → {id}", has_comp, save_preset),
         cmd!("view.updatePreset", "Update View Preset", [], None, "{position?: 0..3, comp?} → {id}", has_comp, update_preset),

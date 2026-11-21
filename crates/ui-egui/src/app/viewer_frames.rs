@@ -241,7 +241,7 @@ impl EffectcraftApp {
         let key = FrameKey {
             frame,
             view: view_key,
-            opts: frames::opts_hash(&RenderOpts { view: None, ..opts }) ^ self.roto_model_stamp(),
+            opts: frames::opts_hash(&RenderOpts { view: None, ..opts }) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
             ..self.frame_series(comp, scale)
         };
         if drawn == Some(key) {
