@@ -265,7 +265,27 @@ impl Session {
     /// ([`effectcraft_project::SavedView`]).
     pub fn saved_view(&self) -> effectcraft_project::SavedView {
         let comp_times = self.state.times.iter().filter(|(id, _)| self.project.comp(**id).is_some()).map(|(id, t)| (*id, *t)).collect();
-        effectcraft_project::SavedView { active_comp: self.state.active_comp, open_comps: self.state.open_comps.clone(), comp_times }
+        // The 3D viewing setup of each comp (the view of every layout position, the edited
+        // angles) and the layout. A comp's setup a file could not read back (a non-finite angle)
+        // is left out.
+        let views3d = self
+            .state
+            .views3d
+            .iter()
+            .filter(|(id, _)| self.project.comp(**id).is_some())
+            .filter_map(|(id, v)| {
+                let value = serde_json::to_value(v).ok()?;
+                serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone()).ok().filter(|back| back == v)?;
+                Some((*id, value))
+            })
+            .collect();
+        effectcraft_project::SavedView {
+            active_comp: self.state.active_comp,
+            open_comps: self.state.open_comps.clone(),
+            comp_times,
+            views3d,
+            view_layout: Some(self.state.view_layout).filter(|n| matches!(n, 1 | 2 | 4)),
+        }
     }
 
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
@@ -273,6 +293,17 @@ impl Session {
     /// on the comp [`Session::replace_project`] opened (its first), as files from before the view
     /// was saved do.
     pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
+        // The 3D viewing setup: kept for each comp that is there and whose setup reads back.
+        for (id, value) in &view.views3d {
+            if self.project.comp(*id).is_some()
+                && let Ok(views) = serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone())
+            {
+                self.state.views3d.insert(*id, views);
+            }
+        }
+        if let Some(n) = view.view_layout {
+            self.state.view_layout = n;
+        }
         for (id, t) in &view.comp_times {
             if let Some(comp) = self.project.comp(*id) {
                 let t = comp_frame_at(comp, *t);

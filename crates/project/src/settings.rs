@@ -40,6 +40,13 @@ pub struct SavedView {
     /// at 0, where its layers may not have started yet (#1714).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub comp_times: BTreeMap<ItemId, Tick>,
+    /// Each comp's 3D viewing setup (`views3d`): the view of every layout position, the active
+    /// position and the edited view angles, as the engine writes them (opaque here).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub views3d: BTreeMap<ItemId, serde_json::Value>,
+    /// How many views the viewer showed (`viewLayout`: 1, 2 or 4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_layout: Option<u8>,
 }
 
 /// The view a project file was saved with ([`SavedView`]); empty for older files. Values that
@@ -53,6 +60,10 @@ pub fn saved_view(text: &str) -> SavedView {
         open_comps: Option<serde_json::Value>,
         #[serde(rename = "compTimes", default)]
         comp_times: Option<serde_json::Value>,
+        #[serde(default)]
+        views3d: Option<serde_json::Value>,
+        #[serde(rename = "viewLayout", default)]
+        view_layout: Option<serde_json::Value>,
     }
     let Ok(m) = serde_json::from_str::<Meta>(text) else { return SavedView::default() };
     SavedView {
@@ -67,6 +78,12 @@ pub fn saved_view(text: &str) -> SavedView {
             .as_ref()
             .and_then(serde_json::Value::as_object)
             .map_or_else(BTreeMap::new, |o| o.iter().filter_map(|(k, v)| Some((ItemId(k.parse().ok()?), Tick(v.as_i64()?)))).collect()),
+        views3d: m
+            .views3d
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .map_or_else(BTreeMap::new, |o| o.iter().filter_map(|(k, v)| Some((ItemId(k.parse().ok()?), v.clone()))).collect()),
+        view_layout: m.view_layout.as_ref().and_then(serde_json::Value::as_u64).and_then(|n| u8::try_from(n).ok()).filter(|n| matches!(n, 1 | 2 | 4)),
     }
 }
 

@@ -881,3 +881,45 @@ fn reopening_a_project_restores_layer_times_and_current_time() {
     assert_eq!(s3.time(), c.frame_rate.snap_nearest(c.duration - c.frame_duration()));
     assert_eq!(s3.state.times.get(&b).copied(), Some(Tick::ZERO));
 }
+
+/// A project reopens with the viewing setup it was saved with, for each comp: how many views, the
+/// view of every position, which is active and the angles that were edited. A damaged setup in
+/// the file is ignored and the comp opens with the default views.
+#[test]
+fn reopening_a_project_restores_the_viewing_setup() {
+    use effectcraft_render::three_d::View3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-views-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.setPaneView", json!({"position": 0, "view": "left"})).unwrap();
+    s.execute("view.setPaneView", json!({"position": 1, "view": "custom1"})).unwrap();
+    s.execute("view.orbit", json!({"position": 1, "dx": 40.0, "dy": 10.0})).unwrap_or_default();
+    s.execute("view.activatePane", json!({"position": 2})).unwrap();
+    let saved = s.state.views3d.get(&cid).cloned().unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.view_layout, 4);
+    assert_eq!(s2.state.views3d.get(&cid), Some(&saved), "every position's view, the active one and the angles");
+    assert_eq!(s2.state.views3d.get(&cid).map(|v| v.view_at(0)), Some(View3D::Left));
+    assert_eq!(s2.state.views3d.get(&cid).map(|v| v.active()), Some(2));
+    assert!(!s2.is_dirty());
+
+    // A file from before, or with a damaged setup: the default views, one view.
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["views3d"] = json!({cid.0.to_string(): {"current": 5, "panes": "x"}, "99999": {}});
+    file["viewLayout"] = json!(3);
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s3.state.view_layout, 1);
+    assert!(s3.state.views3d.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
