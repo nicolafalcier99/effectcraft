@@ -106,7 +106,15 @@ pub(super) fn aux_views(
                     if k == key {
                         app.frames.release_pane(pos);
                     }
-                    pic.drawn = Some((k, t));
+                    // A GPU picture that a CPU frame replaces goes back to the renderer: its
+                    // registration would hold a frame's texture for as long as the app runs (a GPU
+                    // frame updates the registration in place and keeps its id).
+                    let id = t.id();
+                    if let Some((_, old)) = pic.drawn.replace((k, t))
+                        && old.id() != id
+                    {
+                        free_native(app, &old);
+                    }
                 }
                 // Not retried every UI frame: the next try waits for a different frame.
                 None => pic.failed = Some(k),
@@ -265,11 +273,14 @@ fn pane_scale(pixels: f32) -> f64 {
     if eighths.is_nan() { 1.0 / 8.0 } else { eighths.clamp(1.0, 8.0) / 8.0 }
 }
 
-/// The render scale of a side pane of a comp at Resolution `res`: the comp's own Resolution when it
-/// is not Auto (Half renders every pane at half size, as the active pane), else what the pane's
-/// magnification needs (`pane_scale`).
+/// The render scale of a side pane of a comp at Resolution `res`, drawn at `pixels` screen pixels
+/// per comp pixel: what the pane's magnification needs (`pane_scale`), and with Half, Third,
+/// Quarter or Custom never more than that Resolution, as the active pane (Half renders every pane
+/// at half size at most). A pane never renders more pixels than it shows, so three small panes of
+/// a comp at Full cost what they cost with Auto.
 fn pane_scale_in(res: effectcraft_engine::project::Resolution, pixels: f32) -> f64 {
-    if res.is_auto() { pane_scale(pixels) } else { res.scale(1.0, 1.0) }
+    let needed = pane_scale(pixels);
+    if res.is_auto() { needed } else { needed.min(res.scale(1.0, 1.0)) }
 }
 
 /// What a side pane drew last: the frame's key and its texture, and the key of a frame that could not be shown.
@@ -323,7 +334,8 @@ fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: crat
             let sampler = || super::zoom_sampler(true);
             let mut ren = rs.renderer.write();
             let id = match old {
-                Some(PaneTex::Gpu(id, _)) => {
+                // (a registration the renderer no longer has is made anew: updating one panics)
+                Some(PaneTex::Gpu(id, _)) if ren.texture(id).is_some() => {
                     ren.update_egui_texture_from_wgpu_texture_with_sampler_options(&rs.device, &view, sampler(), *id);
                     *id
                 }
@@ -437,18 +449,24 @@ mod pane_tests {
         assert_eq!([0.0, -1.0, f32::NAN, f32::NEG_INFINITY].map(pane_scale), [0.125; 4]);
     }
 
-    /// A comp at Half, Third or Quarter renders its side panes at that Resolution whatever their
-    /// magnification, as its active pane does; Auto follows the magnification.
+    /// A comp at Half, Third or Quarter renders its side panes at that Resolution at most, as its
+    /// active pane, and a pane never renders more pixels than it shows: a small pane of a comp at
+    /// Full stays as cheap as with Auto. Auto follows the magnification.
     #[test]
-    fn side_panes_follow_the_comps_resolution() {
+    fn side_panes_render_at_the_comps_resolution_at_most() {
         use effectcraft_engine::project::Resolution;
         for res in [Resolution::Half, Resolution::Third, Resolution::Quarter, Resolution::Custom(5), Resolution::Full] {
             let n = f64::from(res.factor().unwrap_or(1));
-            assert_eq!(pane_scale_in(res, 0.1), 1.0 / n);
-            assert_eq!(pane_scale_in(res, 3.0), 1.0 / n);
+            assert_eq!(pane_scale_in(res, 3.0), 1.0 / n, "a magnified pane: the comp's Resolution");
+            for pixels in [0.1, 0.337, 0.9] {
+                let scale = pane_scale_in(res, pixels);
+                assert!(scale <= 1.0 / n && scale <= pane_scale(pixels), "{res:?} at {pixels}: {scale}");
+                assert!(scale == 1.0 / n || scale == pane_scale(pixels), "one of the two limits");
+            }
         }
         assert_eq!(pane_scale_in(Resolution::Auto, 0.337), pane_scale(0.337));
         assert!(pane_scale_in(Resolution::Half, 0.9) < pane_scale_in(Resolution::Auto, 0.9));
+        assert_eq!(pane_scale_in(Resolution::Full, 0.337), pane_scale(0.337), "Full asks for no more than the pane shows");
     }
 
     #[test]

@@ -1897,6 +1897,11 @@ impl Frames {
             Want::Pane(p) => Some(p),
             _ => None,
         };
+        // The queue is locked first and held through the cache check, as a finishing job holds
+        // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
+        // this request claims either lands claimed or is found here. (The order is always the
+        // queue, then the cache; nothing takes the queue while it holds the cache.)
+        let Ok(mut q) = self.queue.lock() else { return };
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -1929,12 +1934,16 @@ impl Frames {
                         }
                         *slot = Some(key);
                     }
-                    // A frame someone else asks for is no side pane's frame any more.
-                    None => {
-                        if let Some(e) = c.map.get_mut(&key) {
-                            e.pane = false;
+                    // A frame someone else asks for is no side pane's frame any more; one still
+                    // rendering lands as theirs (see `finish_key`).
+                    None => match c.map.get_mut(&key) {
+                        Some(e) => e.pane = false,
+                        None => {
+                            if q.running.contains(&key) {
+                                q.claimed.insert(key);
+                            }
                         }
-                    }
+                    },
                 }
                 c.map.contains_key(&key)
             })
@@ -1942,7 +1951,6 @@ impl Frames {
         if cached {
             return;
         }
-        let Ok(mut q) = self.queue.lock() else { return };
         if q.background_suspended && !urgent {
             return;
         }
@@ -2376,10 +2384,17 @@ impl Worker {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
         let ram = if img.is_gpu() { 0 } else { img.bytes() };
-        if let Ok(mut c) = self.cache.lock()
-            && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
         {
-            c.insert_took(key, img, files, since, Some(t0.elapsed()), pane, seq);
+            // A side pane's job someone else asked for while it rendered lands as theirs. The
+            // queue stays locked until the frame is stored: `request_with` holds it from its cache
+            // check to its claim, so a request either claims the frame first or finds it stored.
+            let q = self.queue.lock().ok();
+            let pane = pane.filter(|_| !q.as_ref().is_some_and(|q| q.claimed.contains(&key)));
+            if let Ok(mut c) = self.cache.lock()
+                && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
+            {
+                c.insert_took(key, img, files, since, Some(t0.elapsed()), pane, seq);
+            }
         }
         // (with the lock released: the accountant asks every cache for its bytes)
         effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
@@ -2393,6 +2408,7 @@ impl Worker {
         }
         if let Ok(mut q) = self.queue.lock() {
             q.running.remove(&key);
+            q.claimed.remove(&key);
             if urgent {
                 q.urgent_running = q.urgent_running.saturating_sub(1);
                 if let Some(i) = q.urgent_cancels.iter().position(|(k, _)| *k == key) {
@@ -2630,6 +2646,9 @@ struct Queue {
     jobs: Vec<Job>,
     background_suspended: bool,
     running: HashSet<FrameKey>,
+    /// Running frames someone other than a side pane asked for: they land as theirs, not as a
+    /// side pane's (the first frames evicted).
+    claimed: HashSet<FrameKey>,
     urgent_running: usize,
     /// The running viewer (urgent) frames and how to call them off.
     urgent_cancels: Vec<(FrameKey, Arc<AtomicBool>)>,
