@@ -1032,21 +1032,46 @@ fn go_to_time_on_click(app: &mut EffectcraftApp, resp: &egui::Response) {
     }
 }
 
-/// The "Views: 1 | 2 | 4" switch (#3391): a label and three text buttons, the current layout
-/// highlighted; a click runs `view.layout`. Returns the x after it.
-fn layout_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32, t: &Tokens) -> f32 {
-    let label = crate::i18n::tr("Views:");
-    let g = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.0), t.text_dim);
-    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g.clone(), t.text_dim);
-    x += g.size().x + 4.0;
+/// The label of a switch of the bar, drawn at `x`; returns the x after it.
+fn switch_label(ui: &egui::Ui, text: &str, x: f32, cy: f32, t: &Tokens) -> f32 {
+    let g = ui.painter().layout_no_wrap(crate::i18n::tr(text).to_string(), Tokens::ui(11.0), t.text_dim);
+    let w = g.size().x;
+    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, t.text_dim);
+    x + w + 5.0
+}
+
+/// The "Axes: World | Object" switch: a label, then one field of two choices, the current one
+/// filled (`widgets::choice_switch`). Returns the x after it.
+fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32, t: &Tokens) -> f32 {
+    const AXES: [(&str, &str); 2] = [("world", "World"), ("object", "Object")];
+    let x = switch_label(ui, "Axes:", x, cy, t);
+    let object = app.session.prefs.three_d.axis_space == "object";
+    let on = |id: &str| (id == "object") == object;
+    let choices = AXES.map(|(id, text)| (crate::i18n::tr(text), on(id), egui::Id::unique(("vw-axes", id))));
+    let (field, responses) = widgets::choice_switch(ui, x, cy, &choices, t);
+    for ((id, text), resp) in AXES.into_iter().zip(responses) {
+        app.auto.add_response(&format!("viewer.axisSpace.{id}"), &resp, text);
+        if resp.clicked() && !on(id) {
+            let _ = app.session.execute("view.axisSpace", json!({"value": id}));
+        }
+    }
+    field.max.x + 2.0
+}
+
+/// The "Views: 1 | 2 | 4" switch: a label, then one field of three choices, the current layout
+/// filled (`widgets::choice_switch`); a click runs `view.layout`. Returns the x after it.
+fn layout_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32, t: &Tokens) -> f32 {
+    const LAYOUTS: [(u8, &str, &str); 3] = [(1, "1", "1 View"), (2, "2", "2 Views"), (4, "4", "4 Views")];
+    let x = switch_label(ui, "Views:", x, cy, t);
     let current = app.session.state.view_layout;
-    for (n, text, tip) in [(1u8, "1", "1 View"), (2, "2", "2 Views"), (4, "4", "4 Views")] {
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(26.0, 20.0));
-        let resp = widgets::text_button(ui, r, text, current == n, t, egui::Id::unique(("vw-layout", n)));
+    let choices = LAYOUTS.map(|(n, text, _)| (text, current == n, egui::Id::unique(("vw-layout", n))));
+    let (field, responses) = widgets::choice_switch(ui, x, cy, &choices, t);
+    for ((n, _, tip), resp) in LAYOUTS.into_iter().zip(responses) {
         // The drawn text is just "1" / "2" / "4": the accessible name is the full "N View(s)", the group
         // label ("Views") is its description, and the current layout is exposed as pressed.
         let name = crate::i18n::command_label("view.layout", tip);
-        crate::a11y::choice_button(&resp, name, label.trim_end_matches([':', '：', ' ', '\u{a0}']), current == n);
+        let group = crate::i18n::tr("Views:");
+        crate::a11y::choice_button(&resp, name, group.trim_end_matches([':', '：', ' ', '\u{a0}']), current == n);
         let resp = resp.on_hover_text(name);
         app.auto.add_response(&format!("viewer.layout.{n}"), &resp, tip);
         if resp.clicked()
@@ -1055,31 +1080,8 @@ fn layout_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f3
         {
             app.ui.status = e.to_string();
         }
-        x = r.max.x + 2.0;
     }
-    x + 4.0
-}
-
-/// The "Axes: World | Object" switch: two text buttons after a label, the active one highlighted.
-/// Returns the x after it.
-fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32, t: &Tokens) -> f32 {
-    let label = crate::i18n::tr("Axes:");
-    let g = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.0), t.text_dim);
-    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g.clone(), t.text_dim);
-    x += g.size().x + 4.0;
-    let object = app.session.prefs.three_d.axis_space == "object";
-    for (id, text, on) in [("world", "World", !object), ("object", "Object", object)] {
-        let shown = crate::i18n::tr(text);
-        let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(11.0), t.text).size().x + 12.0;
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
-        let resp = widgets::text_button(ui, r, shown, on, t, egui::Id::unique(("vw-axes", id)));
-        app.auto.add_response(&format!("viewer.axisSpace.{id}"), &resp, text);
-        if resp.clicked() && !on {
-            let _ = app.session.execute("view.axisSpace", json!({"value": id}));
-        }
-        x = r.max.x + 2.0;
-    }
-    x
+    field.max.x + 2.0
 }
 
 #[cfg(test)]

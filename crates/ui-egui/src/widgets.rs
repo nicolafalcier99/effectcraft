@@ -350,6 +350,53 @@ pub fn icon_button(ui: &mut Ui, rect: Rect, icon: Icon, active: bool, t: &Tokens
     resp
 }
 
+/// The height of a [`choice_switch`], the toolbars' icon buttons' (points).
+pub const SWITCH_H: f32 = 22.0;
+
+/// A switch between a few words or numbers (Move | Rotate | Scale, Views 1 | 2 | 4): one field,
+/// as the drop-downs beside it are, whose current choice is a rounded rectangle filled with the
+/// accent colour, as the toolbars' icon buttons are while they are on. `choices`: each one's
+/// shown text, whether it is the current one and its id; each is at least as wide as it is high,
+/// so a digit gets a square. The field's left edge is at `x`, centred on `cy`. Returns the
+/// field's rectangle and the choices' responses, in order: the caller names them for automation
+/// and acts on a click.
+pub fn choice_switch(ui: &mut Ui, x: f32, cy: f32, choices: &[(&str, bool, egui::Id)], t: &Tokens) -> (Rect, Vec<Response>) {
+    const PAD: f32 = 1.0;
+    let font = Tokens::ui(11.5);
+    let side = SWITCH_H - 2.0 * PAD;
+    let widths: Vec<f32> =
+        choices.iter().map(|(text, ..)| (ui.painter().layout_no_wrap((*text).to_string(), font.clone(), t.text).size().x + 14.0).max(side)).collect();
+    let field = Rect::from_min_size(pos2(x, cy - SWITCH_H / 2.0), vec2(widths.iter().sum::<f32>() + 2.0 * PAD, SWITCH_H));
+    ui.painter().rect_filled(field, 4.0, t.field_bg);
+    ui.painter().rect_stroke(field, 4.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    let mut left = field.min.x + PAD;
+    let responses = choices
+        .iter()
+        .zip(widths)
+        .map(|((text, on, id), w)| {
+            let r = Rect::from_min_size(pos2(left, field.min.y + PAD), vec2(w, side));
+            left += w;
+            let resp = ui.interact(r, *id, Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *on, *text));
+            let (fill, ink) = match (*on, resp.hovered()) {
+                (true, true) => (Some(t.accent_hover), Color32::WHITE),
+                (true, false) => (Some(t.accent), Color32::WHITE),
+                (false, true) => (Some(t.hover), t.text),
+                (false, false) => (None, t.text),
+            };
+            if let Some(fill) = fill {
+                ui.painter().rect_filled(r, 3.0, fill);
+            }
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, *text, font.clone(), ink);
+            // The one that is on reads as pressed, so colour is not its only signal.
+            crate::a11y::toggle_button(&resp, text, *on);
+            focus_outline(ui, &resp, t);
+            resp
+        })
+        .collect();
+    (field, responses)
+}
+
 /// Keep keyboard focus visible on custom-painted controls, including their active state.
 pub fn focus_outline(ui: &Ui, response: &Response, t: &Tokens) {
     if response.has_focus() {

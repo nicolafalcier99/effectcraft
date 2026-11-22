@@ -274,6 +274,41 @@ fn the_layout_buttons_switch_between_one_two_and_four_views() {
     assert_eq!((views(&h).view_at(0), views(&h).view_at(3)), (first, last), "switching keeps every pane's view");
 }
 
+/// The three switches of the 3D viewer (Views, Axes and the gizmo's Move | Rotate | Scale) say
+/// which choice is on as a pressed button, not by its colour alone, and a click moves that state.
+#[test]
+fn the_viewer_switches_report_the_choice_that_is_on() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, _) = harness(1, "effectcraft");
+    // (other buttons carry the same words, the Scale property's for one: the switch's is the one
+    // that says whether it is pressed)
+    let on = |h: &Harness<'_, EffectcraftApp>, name: &str| {
+        let states: Vec<Toggled> =
+            h.query_all_by_label(name).filter(|n| n.accesskit_node().role() == Role::Button).filter_map(|n| n.accesskit_node().toggled()).collect();
+        assert_eq!(states.len(), 1, "one switch choice named {name}: {states:?}");
+        states.first().copied()
+    };
+    let pressed = |h: &Harness<'_, EffectcraftApp>, names: &[&str]| names.iter().map(|n| on(h, n) == Some(Toggled::True)).collect::<Vec<_>>();
+    assert_eq!(pressed(&h, &["1 View", "2 Views", "4 Views"]), [true, false, false]);
+    click_id(&mut h, "viewer.layout.4");
+    settle(&mut h);
+    assert_eq!(pressed(&h, &["1 View", "2 Views", "4 Views"]), [false, false, true]);
+    assert_eq!(pressed(&h, &["World", "Object"]), [true, false]);
+    click_id(&mut h, "viewer.axisSpace.object");
+    settle(&mut h);
+    assert_eq!(pressed(&h, &["World", "Object"]), [false, true]);
+    assert_eq!(pressed(&h, &["Move", "Rotate", "Scale"]), [true, false, false]);
+    click_id(&mut h, "viewer.gizmoMode.scale");
+    settle(&mut h);
+    assert_eq!(pressed(&h, &["Move", "Rotate", "Scale"]), [false, false, true]);
+    // The preferences' fourth gizmo choice lights none of the three.
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    settle(&mut h);
+    assert_eq!(pressed(&h, &["Move", "Rotate", "Scale"]), [false, false, false]);
+    assert!(["Move", "Rotate", "Scale"].iter().all(|n| on(&h, n) == Some(Toggled::False)), "each still says it is off");
+}
+
 #[test]
 fn the_layout_buttons_show_in_2d_comps_too() {
     let (mut h, solid) = harness(1, "effectcraft");

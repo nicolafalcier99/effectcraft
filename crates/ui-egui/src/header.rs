@@ -270,25 +270,24 @@ fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     x
 }
 
-/// The "Move | Rotate | Scale" switch (the 3D gizmo's mode): three text buttons, the current one
-/// highlighted, then a gap; returns the x after it.
-fn gizmo_mode_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32) -> f32 {
+/// The "Move | Rotate | Scale" switch (the 3D gizmo's mode): one field of three choices, the
+/// current one filled (`widgets::choice_switch`), then a gap; returns the x after it.
+fn gizmo_mode_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32) -> f32 {
+    const MODES: [(&str, &str); 3] = [("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale")];
     let t = app.tokens;
     let mode = app.session.prefs.three_d.gizmo_mode.clone();
-    for (id, text) in [("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale")] {
-        let on = mode == id || (id == "move" && !["rotate", "scale", "all"].contains(&mode.as_str()));
-        let shown = tr(text);
-        let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(11.0), t.text).size().x + 14.0;
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
-        let resp = widgets::text_button(ui, r, shown, on, &t, egui::Id::unique(("hdr-gizmo", id)));
+    // (`all`, the preferences' fourth choice, lights none; anything unknown is Move, as the gizmo reads it)
+    let on = |id: &str| mode == id || (id == "move" && !["rotate", "scale", "all"].contains(&mode.as_str()));
+    let choices = MODES.map(|(id, text)| (tr(text), on(id), egui::Id::unique(("hdr-gizmo", id))));
+    let (field, responses) = widgets::choice_switch(ui, x, cy, &choices, &t);
+    for ((id, text), resp) in MODES.into_iter().zip(responses) {
         let resp = resp.on_hover_text(crate::i18n::command_label("view.gizmoMode", &format!("3D Gizmo: {text}")));
         app.auto.add_response(&format!("viewer.gizmoMode.{id}"), &resp, text);
-        if resp.clicked() && !on {
+        if resp.clicked() && !on(id) {
             let _ = app.session.execute("view.gizmoMode", json!({"value": id}));
         }
-        x = r.max.x + 2.0;
     }
-    x + 12.0
+    field.max.x + 12.0
 }
 
 /// The Snapping checkbox, its label and options menu; returns the x where it started.
