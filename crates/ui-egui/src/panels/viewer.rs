@@ -767,9 +767,6 @@ fn phase_scene(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {
             }
         }
     }
-    if has_3d && v.overlays {
-        super::viewer_tools::gizmo_overlay(app, &v.ctx, area, &t);
-    }
     if has_3d && app.session.prefs.three_d.show_reference_axes {
         let pc = cam_state(ectx).projection(cw as f64, ch as f64);
         let o3 = effectcraft_engine::geom::vec3(cw as f64 / 2.0, ch as f64 / 2.0, 0.0);

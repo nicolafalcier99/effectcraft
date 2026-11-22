@@ -839,3 +839,46 @@ fn four_view_frame_time_with_stacked_gizmos() {
         println!("{name}: 4-view step median {:.2} ms, p90 {:.2} ms ({rings} ring ids)", ms[30], ms[54]);
     }
 }
+
+/// A press on a middle button at the centre of the automation element `id`.
+fn middle_click_id(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
+    let p = centre(h, id);
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+}
+
+/// The magnification popup's rows take a press anywhere along the row, not only on the words, and
+/// a middle click on the magnification box goes back to Fit.
+#[test]
+fn the_magnification_rows_take_the_whole_row_and_a_middle_click_fits() {
+    let (mut h, _) = harness(1, "effectcraft");
+    click_id(&mut h, "viewer.magnification");
+    h.run_steps(2);
+    let item = |h: &Harness<'_, EffectcraftApp>, label: &str| {
+        (0..15).find_map(|i| {
+            h.state()
+                .auto
+                .find(&format!("viewer.magnification.{i}"))
+                .filter(|e| e.label == label)
+                .map(|e| egui::Rect::from_min_size(egui::pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3])))
+        })
+    };
+    let row = item(&h, "200%").expect("the popup lists 200%");
+    assert!(row.width() >= 150.0, "the row spans the popup, not the text: {row:?}");
+    // A press at the far right of the row, well past the words.
+    let p = egui::pos2(row.right() - 4.0, row.center().y);
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    let ppp = h.ctx.pixels_per_point();
+    assert!(h.state().ui.viewer.zoom.is_some_and(|z| (z * ppp - 2.0).abs() < 0.01), "200% chosen from the end of its row: {:?}", h.state().ui.viewer.zoom);
+    // Middle click on the box: Fit, with no popup opened.
+    middle_click_id(&mut h, "viewer.magnification");
+    assert_eq!(h.state().ui.viewer.zoom, None, "a middle click fits");
+    assert!(item(&h, "200%").is_none(), "and opens no popup");
+}

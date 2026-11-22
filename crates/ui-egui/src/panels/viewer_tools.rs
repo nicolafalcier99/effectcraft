@@ -642,19 +642,23 @@ fn popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, it
     widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, items.len().saturating_sub(seps), seps, |ui| {
         ui.set_min_width(170.0);
         let mut chosen = None;
-        for (i, (label, on)) in items.iter().enumerate() {
-            if label == "-" {
-                ui.separator();
-                continue;
+        // Justified: each row spans the popup, so a press anywhere along it takes the entry, not
+        // only a press on its words.
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            for (i, (label, on)) in items.iter().enumerate() {
+                if label == "-" {
+                    ui.separator();
+                    continue;
+                }
+                // The item is the English source: the drawn text is looked up in the catalog, while
+                // the automation label stays English for scripts and tests.
+                let r = ui.selectable_label(*on, crate::i18n::tr(label));
+                app.auto.add(&format!("viewer.{auto}.{i}"), r.rect, label);
+                if r.clicked() {
+                    chosen = Some(i);
+                }
             }
-            // The item is the English source: the drawn text is looked up in the catalog, while
-            // the automation label stays English for scripts and tests.
-            let r = ui.selectable_label(*on, crate::i18n::tr(label));
-            app.auto.add(&format!("viewer.{auto}.{i}"), r.rect, label);
-            if r.clicked() {
-                chosen = Some(i);
-            }
-        }
+        });
         chosen
     })
 }
@@ -684,12 +688,19 @@ pub(crate) fn magnification_menu(
     let t = app.tokens;
     let ppp = ui.ctx().pixels_per_point();
     let pop = format!("{id}-pop");
-    let response = widgets::dropdown(ui, r, &magnification_label(zoom * ppp * 100.0), &t, egui::Id::unique(id))
-        .on_hover_text(crate::i18n::tr("Magnification ratio popup"));
+    let response = widgets::dropdown(ui, r, &magnification_label(zoom * ppp * 100.0), &t, egui::Id::unique(id)).on_hover_text(format!(
+        "{}\n{}",
+        crate::i18n::tr("Magnification ratio popup"),
+        crate::i18n::tr("Middle click: Fit")
+    ));
+    app.auto.add_response(auto_id, &response, "Magnification");
+    // A middle click goes straight back to Fit (keeping Fit up to 100% when that is on).
+    if response.clicked_by(egui::PointerButton::Middle) {
+        return Some((None, fit_up));
+    }
     if response.clicked() {
         toggle_popup(ui, &pop);
     }
-    app.auto.add_response(auto_id, &response, "Magnification");
     const MAGS: [&str; 15] = ["Fit", "Fit up to 100%", "-", "1.5%", "3.1%", "6.25%", "12.5%", "25%", "33.3%", "50%", "100%", "200%", "400%", "800%", "1600%"];
     let cur = (zoom * ppp * 100.0 * 10.0).round() / 10.0;
     let items: Vec<(String, bool)> = MAGS
@@ -1069,40 +1080,6 @@ fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32,
         x = r.max.x + 2.0;
     }
     x
-}
-
-/// The "Move | Rotate | Scale" switch over the top-left corner of the active pane (`area`): the
-/// gizmo's mode, one click from anywhere in a viewer however narrow its toolbar (which scrolls).
-/// A floating area, so a click on it is the switch's and never the viewer's.
-pub(super) fn gizmo_overlay(app: &mut EffectcraftApp, ctx: &egui::Context, area: Rect, t: &Tokens) {
-    let mode = app.session.prefs.three_d.gizmo_mode.clone();
-    let ppp = ctx.pixels_per_point();
-    let at = area.min + vec2(10.0, 10.0);
-    let mut picked = None;
-    let mut rects = vec![];
-    egui::Area::new(egui::Id::unique("viewer-gizmo-mode")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
-        let mut x = at.x;
-        for (id, text) in [("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale")] {
-            let on = mode == id || (id == "move" && !["rotate", "scale", "all"].contains(&mode.as_str()));
-            let shown = crate::i18n::tr(text);
-            let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(11.0), t.text).size().x + 14.0;
-            let r = Rect::from_min_size(pos2((x * ppp).round() / ppp, at.y), vec2(w, 20.0));
-            let resp = widgets::text_button(ui, r, shown, on, t, egui::Id::unique(("vw-gizmo", id)));
-            let resp = resp.on_hover_text(crate::i18n::command_label("view.gizmoMode", &format!("3D Gizmo: {text}")));
-            rects.push((id, text, resp.clone()));
-            if resp.clicked() && !on {
-                picked = Some(id);
-            }
-            x = r.max.x + 2.0;
-        }
-        ui.allocate_space(vec2(x - at.x, 20.0));
-    });
-    for (id, text, resp) in &rects {
-        app.auto.add_response(&format!("viewer.gizmoMode.{id}"), resp, text);
-    }
-    if let Some(id) = picked {
-        let _ = app.session.execute("view.gizmoMode", json!({"value": id}));
-    }
 }
 
 #[cfg(test)]
