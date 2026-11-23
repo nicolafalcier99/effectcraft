@@ -206,7 +206,7 @@ fn divider(p: &egui::Painter, x0: f32, w: f32, y: f32, t: &Tokens) {
 }
 
 fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
-    let (dx, h) = (if left { -3.5 } else { 3.5 }, 4.0);
+    let (dx, h) = (if left { -5.0 } else { 5.0 }, 6.0);
     p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
 }
 
@@ -225,21 +225,21 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         let now = ectx.time;
         let half = ectx.comp.frame_duration().0 / 2;
         let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
-        let cells = [("prev", r.min.x + 4.0), ("key", r.min.x + 16.0), ("next", r.min.x + 28.0)];
+        let cells = [("prev", r.min.x + 9.0), ("key", r.min.x + 27.0), ("next", r.min.x + 45.0)];
         for (what, cx) in cells {
-            let cr = Rect::from_center_size(pos2(cx, cy), vec2(12.0, 16.0));
+            let cr = Rect::from_center_size(pos2(cx, cy), vec2(18.0, 20.0));
             let resp = ui.interact(cr, egui::Id::unique(("props-nav", uid, what)), Sense::click());
             let col = if resp.hovered() { t.text } else { t.text_dim };
             match what {
                 "prev" => triangle(p, cr.center(), true, col),
                 "next" => triangle(p, cr.center(), false, col),
                 _ => {
-                    let kr = Rect::from_center_size(cr.center(), vec2(10.0, 10.0));
+                    let kr = Rect::from_center_size(cr.center(), vec2(12.0, 12.0));
                     if on_key {
                         icons::paint(p, kr, Icon::Keyframe, t.keyframe);
                     } else {
                         let c = kr.center();
-                        let d = 4.5;
+                        let d = 5.5;
                         p.add(egui::Shape::closed_line(
                             vec![pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d), pos2(c.x - d, c.y)],
                             Stroke::new(1.0, col),
@@ -265,9 +265,9 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             actions.push(("prop.toggleAnimation".into(), json!({"layer": lid, "prop": uid, "selected": true})));
         }
     }
-    p.text(pos2(r.min.x + 42.0, cy), Align2::LEFT_CENTER, &pr.name, Tokens::ui(12.0), t.text);
+    p.text(pos2(r.min.x + 56.0, cy), Align2::LEFT_CENTER, &pr.name, Tokens::ui(12.0), t.text);
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
-    let label = Rect::from_min_max(pos2(r.min.x + 42.0, r.min.y), pos2(vx - 20.0, r.max.y));
+    let label = Rect::from_min_max(pos2(r.min.x + 56.0, r.min.y), pos2(vx - 20.0, r.max.y));
     let resp = ui.interact(label, egui::Id::unique(("props-label", uid)), Sense::click());
     crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &pr.name);
     app.auto.add(&format!("{base}.label"), label, &pr.name);
