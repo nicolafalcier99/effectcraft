@@ -198,3 +198,13 @@ fn every_3d_view_finds_its_japanese_row() {
     }
     crate::i18n::ui::set_current("en");
 }
+
+/// Moving, scaling, rotating and panning follow the pointer's travel and carry on past the screen's
+/// edge; drawing a box or a shape does not (its end is where the pointer is).
+#[test]
+fn only_gestures_that_follow_the_pointers_travel_wrap_at_the_screens_edge() {
+    let pan = Gesture::Pan { start_pan: [0.0, 0.0] };
+    let marquee = Gesture::Marquee { start: Pos2::ZERO };
+    assert!(pan.wraps());
+    assert!(!marquee.wraps());
+}

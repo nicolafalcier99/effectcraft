@@ -10,6 +10,7 @@ struct Scrub {
     warps: Vec<Pos2>,
     standard: bool,
     ordinary: bool,
+    object: bool,
     angle: bool,
     angle_rects: Option<(Rect, Rect)>,
     modifiers: Modifiers,
@@ -27,6 +28,7 @@ impl Scrub {
             warps: Vec::new(),
             standard: false,
             ordinary: false,
+            object: false,
             angle: false,
             angle_rects: None,
             modifiers: Modifiers::NONE,
@@ -46,6 +48,12 @@ impl Scrub {
                     Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)),
                     crate::widgets::drag_value(egui::DragValue::new(&mut self.value).speed(1.0).max_decimals(3)),
                 );
+            } else if self.object {
+                // A viewer gesture: the drag's travel moves the object, and it opts in as
+                // `phase_press` does for the gestures `Gesture::wraps` lets through.
+                let resp = ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("object"), egui::Sense::drag());
+                crate::pointer_wrap::track(&resp);
+                self.value += f64::from(resp.drag_delta().x);
             } else if self.ordinary {
                 ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("ordinary"), egui::Sense::drag());
             } else if self.angle {
@@ -235,6 +243,35 @@ fn object_drag_does_not_wrap_and_failed_warp_is_not_retried() {
     let value = s.value;
     s.move_to(pos2(779.0, 108.0));
     assert_eq!(s.value, value - 20.0);
+}
+
+/// Dragging an object past the screen's edge: the pointer reappears on the other side and the
+/// object moves by the pointer's travel only, never by the jump.
+#[test]
+fn an_object_drag_that_opts_in_wraps_without_the_object_jumping() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let start = s.value;
+    let mut travelled = 0.0;
+    for _ in 0..4 {
+        s.move_to(pos2(799.0, 108.0));
+        let target = *s.warps.last().expect("an opted-in object drag must wrap at the screen's edge");
+        assert!(target.x < 16.0, "it reappears on the opposite side");
+        let before = s.value;
+        s.move_to(target);
+        assert_eq!(s.value, before, "the jump itself must not move the object");
+        s.move_to(target + vec2(25.0, 0.0));
+        assert_eq!(s.value, before + 25.0);
+        travelled += 25.0;
+    }
+    assert!(s.value - start >= travelled, "four laps across the screen keep adding up");
+    // The same gesture without the opt-in, as a box drawn on the canvas, stays where the pointer is.
+    let mut s = Scrub::new();
+    s.ordinary = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    assert!(s.warps.is_empty());
 }
 
 #[test]

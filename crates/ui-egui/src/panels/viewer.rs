@@ -1862,6 +1862,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
         }
     }
+    // A drag that follows the pointer's travel carries on past the screen's edge.
+    if gesture.as_ref().is_some_and(Gesture::wraps) {
+        crate::pointer_wrap::track(resp);
+    }
     v.gesture = gesture;
 }
 

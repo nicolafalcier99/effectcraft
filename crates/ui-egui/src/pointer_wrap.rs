@@ -1,4 +1,6 @@
-//! Continuous numeric scrubbing across native monitor edges.
+//! Continuous dragging across native monitor edges: number scrubs and the viewer's move, scale,
+//! rotate and camera drags. At the screen's edge the real pointer reappears on the opposite
+//! side while the drag's coordinates stay continuous.
 
 use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Response, Vec2};
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -18,7 +20,9 @@ fn state_id() -> Id {
     Id::unique("numeric-pointer-wrap")
 }
 
-/// Opt in only number scrubs, never object, keyframe, panel or scrollbar drags.
+/// Opt a drag in. Only drags that follow the pointer's travel opt in (number scrubs, the viewer's
+/// move, scale, rotate and camera gestures: `Gesture::wraps`), never box, keyframe, panel or
+/// scrollbar drags.
 pub(crate) fn track(response: &Response) {
     if response.dragged_by(PointerButton::Primary) {
         let pass = response.ctx.cumulative_pass_nr();
