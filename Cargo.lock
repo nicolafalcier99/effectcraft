@@ -3064,6 +3064,7 @@ dependencies = [
  "image",
  "kurbo",
  "log",
+ "objc2-core-graphics",
  "pollster 1.0.1",
  "rayon",
  "serde",

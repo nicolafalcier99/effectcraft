@@ -174,7 +174,19 @@ pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
         let mut target = origin;
         target.x = (to.x * ppp).round() as i32;
         target.y = (to.y * ppp).round() as i32;
-        match window.set_cursor_position(target) {
+        // macOS holds back the mouse's own events for a while after a program moves the cursor
+        // (0.25 s by default, often longer): the drag froze after each wrap, and a hand that
+        // stopped and let go there lost the gesture (a trace showed 100 to 800 ms with no
+        // pointer event after each warp). As SDL does, no suppression for this move, then the
+        // default back.
+        #[cfg(target_os = "macos")]
+        #[allow(deprecated)] // Apple's replacement covers posted events, not cursor warps.
+        let _ = objc2_core_graphics::CGSetLocalEventsSuppressionInterval(0.0);
+        let moved = window.set_cursor_position(target);
+        #[cfg(target_os = "macos")]
+        #[allow(deprecated)]
+        let _ = objc2_core_graphics::CGSetLocalEventsSuppressionInterval(0.25);
+        match moved {
             // Remember the actual device pixel to avoid fractional-DPI drift on every wrap.
             Ok(()) => Some(pos2(target.x as f32 / ppp, target.y as f32 / ppp)),
             Err(e) => {

@@ -379,3 +379,32 @@ fn real_properties_and_angle_drags_keep_each_gesture_in_one_undo_step() {
         assert_eq!(app.session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.find(uid).unwrap().value, original);
     }
 }
+
+/// Past the right edge, back past the left edge, then past the right edge again, in small steps
+/// as a hand moves: every crossing wraps and the object follows the hand.
+#[test]
+fn an_object_drag_wraps_back_and_forth_in_small_steps() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let mut real = pos2(115.0, 108.0);
+    let mut travelled = s.value;
+    for (dir, laps) in [(1.0f32, 1), (-1.0, 2), (1.0, 2), (-1.0, 1)] {
+        let mut crossed = 0;
+        while crossed < laps {
+            let next = pos2((real.x + dir * 3.0).clamp(0.0, 799.0), real.y);
+            travelled += f64::from(next.x - real.x);
+            let warps = s.warps.len();
+            s.move_to(next);
+            real = next;
+            if s.warps.len() > warps {
+                crossed += 1;
+                real = *s.warps.last().unwrap();
+                s.move_to(real);
+            }
+            assert!((s.value - travelled).abs() < 1e-3, "dir {dir}: value {} vs hand travel {travelled}", s.value);
+            assert!(s.warps.len() < 40, "runaway warps");
+        }
+    }
+    assert_eq!(s.warps.len(), 6);
+}
