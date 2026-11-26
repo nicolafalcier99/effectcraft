@@ -427,3 +427,56 @@ fn a_gizmo_arrow_wins_over_the_box_handle_under_it() {
     assert!((p1[0] - p0[0] - 30.0).abs() < 1e-6, "moved 30 px along x: {p0:?} -> {p1:?}");
     assert_eq!(&p1[1..], &p0[1..]);
 }
+
+/// A layer far from the view's camera showed one blue arrow at 45 degrees. Its arrows were
+/// sized in world units, so all three projected under 12 points and each became the same
+/// diagonal stub. They keep their size on screen now: red and green stay visible.
+#[test]
+fn a_far_3d_layer_keeps_three_readable_gizmo_arrows() {
+    let (mut h, solid) = gizmo_harness(80, 60);
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/position", "value": [320.0, 180.0, 40000.0]})).unwrap();
+    settle(&mut h);
+    let (x, y, z) =
+        (centre(&h, &format!("viewer.gizmo.{solid}.x")), centre(&h, &format!("viewer.gizmo.{solid}.y")), centre(&h, &format!("viewer.gizmo.{solid}.z")));
+    assert!(x.distance(y) > 20.0 && x.distance(z) > 20.0 && y.distance(z) > 20.0, "three separate arrow tips: x {x:?}, y {y:?}, z {z:?}");
+    assert!((x.y - y.y).abs() > 20.0 && (x.x - y.x).abs() > 20.0, "x points sideways and y up or down: x {x:?}, y {y:?}");
+}
+
+/// A selected layer far from the view's camera follows the arrow of a near one along the same
+/// axis. Its gizmo is sized for its distance, and so is the probe that turns the drag into its
+/// movement: it took the weights of the short diagonal stub its arrows used to be, so it crept
+/// along behind the pointer and a drag across the axis moved it too.
+#[test]
+fn a_far_selected_3d_layer_follows_another_layers_arrow_along_the_axis() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut solid = |x: f64, y: f64, z: f64| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 80, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, y, z]})).unwrap();
+        id
+    };
+    let (near, far) = (solid(120.0, 90.0, 0.0), solid(320.0, 180.0, 40000.0));
+    s.execute("layer.select", json!({"layers": [near, far]})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+
+    // Across the near layer's X arrow: neither layer moves.
+    let (n0, f0) = (transform(&mut h, near, "position"), transform(&mut h, far, "position"));
+    let x = centre(&h, &format!("viewer.gizmo.{near}.x"));
+    drag(&mut h, x, x + egui::vec2(0.0, 40.0));
+    assert_eq!(transform(&mut h, near, "position"), n0, "a drag across the arrow leaves the grabbed layer");
+    let f1 = transform(&mut h, far, "position");
+    assert!((0..3).all(|i| (f1[i] - f0[i]).abs() < 1e-6), "and the far layer: {f0:?} -> {f1:?}");
+
+    // Along it: the far layer stays under the pointer as the near one does.
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{near}.x"));
+    let tip = centre(&h, &format!("viewer.gizmo.{far}.x"));
+    drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+    settle(&mut h);
+    let f2 = transform(&mut h, far, "position");
+    assert_eq!(&f2[1..], &f1[1..], "only x changes: {f1:?} -> {f2:?}");
+    let travelled = centre(&h, &format!("viewer.gizmo.{far}.x")).x - tip.x;
+    assert!((travelled - 40.0).abs() < 8.0, "the far layer follows the pointer's 40 points on screen, it moved {travelled}");
+}

@@ -1,6 +1,6 @@
 use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
-use super::gizmo3d::{ARROW_GRAB, segment_distance};
+use super::gizmo3d::{ARROW_GRAB, segment_distance, size_for_distance};
 use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
 use effectcraft_engine::geom::vec3;
 
@@ -61,9 +61,12 @@ pub(super) fn axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32, ob
         };
     }
     let zoom = (zoom as f64).max(1e-6);
-    let len = 60.0 / zoom;
-    let unit = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)][axis.min(2)];
     let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
+    // The probe is as long as the arrow the gizmo draws, which grows for a layer far from the
+    // camera: an unscaled one fell under 12 points there and took the stub's weights, while the
+    // arrow on screen showed the real axis.
+    let len = 60.0 / zoom * size_for_distance(ectx, l, anchor, zoom, [ectx.comp.width as f64, ectx.comp.height as f64]);
+    let unit = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)][axis.min(2)];
     let m = ectx.world_matrix(l);
     let wp = m.apply(anchor.into());
     // The axis as a vector in world space: the layer's own axis turned by its world matrix, as the
