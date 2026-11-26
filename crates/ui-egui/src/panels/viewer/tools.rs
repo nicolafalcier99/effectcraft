@@ -12,7 +12,7 @@ pub(super) fn axis_drag(dir: [f64; 3], s: [f64; 2]) -> ([f64; 3], [f64; 3]) {
 }
 
 /// The gizmo arrow under screen point `p`.
-pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2) -> Option<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])> {
+pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)], p: Pos2) -> Option<(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)> {
     let dist = |s: [Pos2; 2]| segment_distance(p, s);
     hits.iter().filter(|h| dist(h.1) < ARROW_GRAB).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
 }

@@ -205,7 +205,7 @@ struct Vw<'a> {
     comp: &'a Comp,
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
-    axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)>,
     /// The 3D gizmos' scale handles and rotation rings, which a press takes after the arrows.
     gizmo_hits: Vec<gizmo3d::Part>,
     vertex_hits: Vec<VertexHit>,
@@ -712,7 +712,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                         // (Only Move's arrows take a press; Scale's are the handles' axes.)
                         for ar in g.arrows.iter().filter(|_| g.grab_arrows) {
                             // The inner part stays on the anchor point, which drags the layer freely.
-                            axis_hits.push((l.id, gizmo3d::arrow_grab(ar), ar.drag.0, ar.drag.1));
+                            axis_hits.push((l.id, gizmo3d::arrow_grab(ar), ar.drag.0, ar.drag.1, ar.axis));
                             app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, ar.name), Rect::from_center_size(ar.tip, vec2(12.0, 12.0)), "3D axis");
                         }
                         gizmo_hits.extend(g.parts);
@@ -1440,12 +1440,25 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 let cpt = map.to_comp(press);
                 // A gizmo arrow is drawn over the box handles, so it is grabbed first: move along
                 // that axis only, without snapping.
-                if let Some((lid, _, ax, ay)) = axis_at(&axis_hits, press) {
+                if let Some((lid, _, ax, ay, axis)) = axis_at(&axis_hits, press) {
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
                     p0.map(|p0| {
-                        // Alt duplicates the layer and moves the copy along the axis.
-                        let layers = vec![(lid, p0, ax, ay)];
+                        // The arrow of one selected layer moves every selected layer along that axis
+                        // (After Effects): the others take the weights of the same axis at their own
+                        // anchor points, as a held X, Y or Z key gives them.
+                        let object = app.session.prefs.three_d.axis_space == "object";
+                        let mut layers = vec![(lid, p0, ax, ay)];
+                        for o in selected_others(app, comp, lid) {
+                            if let Some(tr) = o.transform() {
+                                let (wx, wy) = tools::axis_weights(ectx, o, axis, map.zoom, object);
+                                layers.push((o.id, ectx.v3(o, tr, "position", [0.0; 3]), wx, wy));
+                            }
+                        }
+                        // A layer whose parent is moved too rides along: moving it as well would add the drag twice.
+                        let led = led_by_a_moved_ancestor(comp, &layers);
+                        // Alt duplicates the layers and moves the copies along the axis.
                         let layers = if mods.alt { alt_duplicate(app, ui, layers) } else { layers };
+                        let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
                         Gesture::Move { layers, start: cpt, snap_src: None }
                     })
                 } else if let Some(part) = gizmo3d::part_at(&gizmo_hits, press) {
