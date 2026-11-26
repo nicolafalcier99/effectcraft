@@ -428,6 +428,55 @@ fn a_gizmo_arrow_wins_over_the_box_handle_under_it() {
     assert_eq!(&p1[1..], &p0[1..]);
 }
 
+/// With a camera driven by expressions (a shake layer, and a Focus Distance that reads
+/// `toWorld`), dragging a 3D layer's blue arrow shifted the layer off its axis, and two layers'
+/// blue arrows pointed different ways.
+#[test]
+fn a_gizmo_arrow_moves_along_its_axis_under_an_expression_driven_camera() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let shake = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.rename", json!({"layer": shake, "name": "Shake"})).unwrap();
+    s.execute(
+        "prop.setExpression",
+        json!({"layer": shake, "path": "transform/position", "expression": "[320 + 15 * Math.sin(time * 9), 180 + 10 * Math.cos(time * 7), 0]"}),
+    )
+    .unwrap();
+    let mut solid = |name: &str, x: f64, y: f64, z: f64| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 80, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.rename", json!({"layer": id, "name": name})).unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, y, z]})).unwrap();
+        id
+    };
+    // Read by the camera's Focus Distance expression.
+    solid("Focus", 200.0, 160.0, 150.0);
+    let virus = solid("Virus", 420.0, 220.0, -100.0);
+    let cam = s.execute("layer.newCamera", json!({"name": "Cam", "type": "oneNode"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute(
+        "prop.setExpression",
+        json!({"layer": cam, "path": "transform/position", "expression": "var s = thisComp.layer(\"Shake\").transform.position; [value[0] + s[0] - 320, value[1] + s[1] - 180, value[2]]"}),
+    )
+    .unwrap();
+    s.execute(
+        "prop.setExpression",
+        json!({"layer": cam, "path": "cameraOptions/focusDistance", "expression": "var m = thisComp.layer(\"Focus\"); var c = toWorld([0, 0, 0]); var f = normalize(sub(toWorld([0, 0, 1]), c)); dot(sub(m.toWorld(m.transform.anchorPoint), c), f)"}),
+    )
+    .unwrap();
+    s.execute("layer.select", json!({"layers": [virus]})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    h.state_mut().session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.4));
+    settle(&mut h);
+
+    let v0 = transform(&mut h, virus, "position");
+    let z = centre(&h, &format!("viewer.gizmo.{virus}.z"));
+    let anchor = centre(&h, &format!("viewer.gizmo.{virus}.x"));
+    drag(&mut h, z, z + (z - anchor).normalized() * 40.0);
+    let v1 = transform(&mut h, virus, "position");
+    assert!((v1[2] - v0[2]).abs() > 5.0, "the blue arrow moves the layer in depth: {v0:?} -> {v1:?}");
+    assert!((v1[0] - v0[0]).abs() < 1e-6 && (v1[1] - v0[1]).abs() < 1e-6, "and only in depth: {v0:?} -> {v1:?}");
+}
+
 /// A layer far from the view's camera showed one blue arrow at 45 degrees. Its arrows were
 /// sized in world units, so all three projected under 12 points and each became the same
 /// diagonal stub. They keep their size on screen now: red and green stay visible.
