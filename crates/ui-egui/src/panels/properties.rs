@@ -205,7 +205,8 @@ fn divider(p: &egui::Painter, x0: f32, w: f32, y: f32, t: &Tokens) {
     p.line_segment([pos2(x0 - 4.0, y), pos2(x0 + w + 4.0, y)], Stroke::new(1.0, t.separator));
 }
 
-fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
+/// A keyframe navigator arrow (previous key when `left`), shared with the timeline's rows.
+pub(crate) fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
     let (dx, h) = (if left { -5.0 } else { 5.0 }, 6.0);
     p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
 }

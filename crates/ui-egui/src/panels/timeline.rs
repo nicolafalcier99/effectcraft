@@ -4168,16 +4168,20 @@ fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
         let lt = layer.layer_time(time);
         let at_key = effectcraft_engine::keyframe::key_at(&prop.keys, lt).is_some();
         let nav_x = if vis.keys { cw.keys + 12.0 } else { cw.av + 18.0 };
-        let prev = Rect::from_center_size(pos2(nav_x, cy), vec2(12.0, 14.0));
-        let mid = Rect::from_center_size(pos2(nav_x + 16.0, cy), vec2(14.0, 14.0));
-        let next = Rect::from_center_size(pos2(nav_x + 32.0, cy), vec2(12.0, 14.0));
-        icons::paint(&lp, prev.shrink(2.0), Icon::ChevronLeft, t.text_dim);
-        icons::paint(&lp, next.shrink(2.0), Icon::ChevronRight, t.text_dim);
+        // The same size as the Properties panel's navigator (the chevrons were too small to see
+        // and to hit).
+        let prev = Rect::from_center_size(pos2(nav_x, cy), vec2(18.0, 20.0));
+        let mid = Rect::from_center_size(pos2(nav_x + 18.0, cy), vec2(18.0, 20.0));
+        let next = Rect::from_center_size(pos2(nav_x + 36.0, cy), vec2(18.0, 20.0));
+        let hover = |r: Rect| ui.rect_contains_pointer(r);
+        super::properties::triangle(&lp, prev.center(), true, if hover(prev) { t.text } else { t.text_dim });
+        super::properties::triangle(&lp, next.center(), false, if hover(next) { t.text } else { t.text_dim });
         let kc = if at_key { t.keyframe_selected } else { Color32::TRANSPARENT };
+        let d = 5.5;
         lp.add(egui::Shape::convex_polygon(
-            vec![mid.center() + vec2(0.0, -5.0), mid.center() + vec2(5.0, 0.0), mid.center() + vec2(0.0, 5.0), mid.center() + vec2(-5.0, 0.0)],
+            vec![mid.center() + vec2(0.0, -d), mid.center() + vec2(d, 0.0), mid.center() + vec2(0.0, d), mid.center() + vec2(-d, 0.0)],
             kc,
-            Stroke::new(1.0, t.text_dim),
+            Stroke::new(1.0, if hover(mid) { t.text } else { t.text_dim }),
         ));
         if ui.interact(prev, egui::Id::unique(("kprev", uid)), Sense::click()).clicked()
             && let Some(k) = prop.keys.iter().rev().find(|k| layer.comp_time(k.time).0 < time.0 - fr.frame_duration().0 / 2)
