@@ -300,7 +300,8 @@ fn z_held_with_the_ae_blender_keys_navigates_over_the_track_points() {
     a.session.execute("layer.select", json!({"layers": [plate]})).unwrap();
     a.session.state.selected_props = vec![(effectcraft_engine::project::LayerId(plate), uid)];
     a.session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "aeBlender"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     let at = rect(&h, "viewer.cameraTracker.point.7").center();

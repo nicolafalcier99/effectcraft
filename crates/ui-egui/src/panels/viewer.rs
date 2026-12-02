@@ -111,7 +111,9 @@ struct Grabs {
     handles: Vec<Pos2>,
     vertices: Vec<Pos2>,
     keys: Vec<Pos2>,
-    axes: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    axes: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)>,
+    /// The 3D gizmos' scale handles and rotation rings.
+    gizmo: Vec<gizmo3d::Part>,
     /// Region-of-interest handles.
     roi: Vec<Pos2>,
     /// Visible, unlocked guides on screen: (x or y, vertical).
@@ -135,6 +137,7 @@ pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
             || g.vertices.iter().any(|v| v.distance(pos) < reach)
             || g.keys.iter().any(|k| k.distance(pos) < 6.0)
             || axis_at(&g.axes, pos).is_some()
+            || gizmo3d::part_at(&g.gizmo, pos).is_some()
             || g.roi.iter().any(|h| h.distance(pos) < 6.0)
             || g.guides.iter().any(|&(at, vertical)| (if vertical { pos.x } else { pos.y } - at).abs() < 4.0)
     })
@@ -2234,6 +2237,7 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         vertices: v.vertex_hits.iter().map(|h| h.pos).collect(),
         keys: v.key_hits.iter().map(|h| h.pos).collect(),
         axes: v.axis_hits.clone(),
+        gizmo: v.gizmo_hits.clone(),
         roi: roi.unwrap_or_default(),
         guides,
     };

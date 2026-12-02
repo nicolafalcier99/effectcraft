@@ -121,7 +121,10 @@ fn a_2d_comp_has_no_pane_controls() {
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap();
     s.execute("view.layout", json!({"views": 4})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
     for p in 0..4 {
         assert!(h.state().auto.find(&format!("viewer.pane.{p}.lock")).is_none(), "pane {p}");

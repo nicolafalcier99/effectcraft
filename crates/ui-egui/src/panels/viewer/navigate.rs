@@ -123,7 +123,12 @@ fn camera_drag(tool: Tool, position: usize, navigate: bool, cursor: [f64; 2]) ->
 /// held-key navigation turns, pans and dollies the way that tool does (about the cursor, the scene
 /// or the point of interest).
 fn variant(app: &EffectcraftApp, base: Tool) -> Tool {
-    Tool::SLOTS.iter().position(|slot| slot.contains(&base)).and_then(|si| app.ui.slot_tools.get(si).copied()).filter(|t| t.camera_group() == base.camera_group()).unwrap_or(base)
+    Tool::SLOTS
+        .iter()
+        .position(|slot| slot.contains(&base))
+        .and_then(|si| app.ui.slot_tools.get(si).copied())
+        .filter(|t| t.camera_group() == base.camera_group())
+        .unwrap_or(base)
 }
 
 /// The navigation a drag starting now in the pane at `pos` asks for before the tool's own gesture,
@@ -214,12 +219,17 @@ pub(super) fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, d
     // Shift's direction, kept from the press on.
     let id = egui::Id::unique("viewer-nav-middle");
     let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
-    let (axis, total, pivot) = if pressed { (None, Vec2::ZERO, None) } else { ui.data(|m| m.get_temp::<(Option<bool>, Vec2, Option<[f64; 3]>)>(id)).unwrap_or_default() };
+    let (axis, total, pivot) =
+        if pressed { (None, Vec2::ZERO, None) } else { ui.data(|m| m.get_temp::<(Option<bool>, Vec2, Option<[f64; 3]>)>(id)).unwrap_or_default() };
     let (d, axis, total) = one_direction(d, v.mods.shift, axis, total);
     let cursor = ui.input(|i| i.pointer.press_origin()).map_or([v.cw as f64 / 2.0, v.ch as f64 / 2.0], |at| v.map.to_comp(at));
     match send(app, Step { tool: variant(app, Tool::PanCamera), pos, navigate: true, cursor, pivot }, d, v.zoom, &drag_merge_key(ui)) {
-        Ok(found) => ui.data_mut(|m| m.insert_temp(id, (axis, total, pivot.or(found)))),
-        Err(e) => app.ui.status = e,
+        Ok(found) => {
+            ui.data_mut(|m| m.insert_temp(id, (axis, total, pivot.or(found))));
+        }
+        Err(e) => {
+            app.ui.status = e;
+        }
     }
     true
 }

@@ -3374,7 +3374,7 @@ fn preview_frames_ahead_of_the_playhead_outlive_old_footage() {
     {
         let mut c = frames.cache.lock().unwrap();
         for i in 10..12 {
-            c.insert_took(key(1, i, 0), img(), None, None, Some(std::time::Duration::from_micros(100)));
+            c.insert_took(key(1, i, 0), img(), None, None, Landing { took: Some(std::time::Duration::from_micros(100)), ..Landing::default() });
         }
     }
     let preview: Arc<dyn MemoryHolder> = Arc::new(PreviewMemory(frames.cache.clone()));
@@ -3709,7 +3709,7 @@ fn insert_pane(f: &Frames, k: FrameKey) {
 /// The frame of the `request_pane` job of the side pane at layout position `pos`, the `seq`th
 /// request of all.
 fn insert_own(f: &Frames, k: FrameKey, pos: u8, seq: u64) {
-    f.cache.lock().unwrap().insert_frame(k, img(), None, None, Some(pos), seq);
+    f.cache.lock().unwrap().insert_took(k, img(), None, None, Landing { from: Some(pos), seq, ..Landing::default() });
 }
 
 /// #3845: the cache is full of the viewer's frames (another scale than the side panes'). The
@@ -4066,7 +4066,7 @@ fn a_position_that_is_no_side_pane_waits_for_no_frame() {
 
 /// A viewer frame (no side pane's), the `seq`th request of all.
 fn insert_seq(f: &Frames, k: FrameKey, seq: u64) {
-    f.cache.lock().unwrap().insert_frame(k, img(), None, None, None, seq);
+    f.cache.lock().unwrap().insert_took(k, img(), None, None, Landing { seq, ..Landing::default() });
 }
 
 /// Patched: the active pane orbited by a swipe or a held-key drag asks for another angle on every

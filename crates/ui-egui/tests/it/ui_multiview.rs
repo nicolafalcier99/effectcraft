@@ -22,7 +22,10 @@ pub(crate) fn harness(layout: u8, nav: &str) -> (Harness<'static, EffectcraftApp
     s.execute("layer.select", json!({"layers": [solid]})).unwrap();
     s.execute("view.layout", json!({"views": layout})).unwrap();
     s.execute("prefs.set", json!({"key": "threeD.navigation", "value": nav})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
     (h, solid)
 }
@@ -790,7 +793,10 @@ fn four_view_frame_time() {
     s.execute("file.openDemoProject", json!({})).unwrap();
     s.execute("comp.open", json!({"comp": "3D Showcase"})).unwrap();
     s.execute("view.layout", json!({"views": 4})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
     let mut ms = vec![];
     for f in 0..60 {
@@ -824,7 +830,10 @@ fn four_view_frame_time_with_stacked_gizmos() {
         for (pos, v) in [(0, "custom1"), (1, "custom2"), (2, "custom3"), (3, "default")] {
             s.execute("view.setPaneView", json!({"position": pos, "view": v})).unwrap();
         }
-        let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
         settle(&mut h);
         let a = &h.state().auto;
         let rings =
@@ -881,4 +890,23 @@ fn the_magnification_rows_take_the_whole_row_and_a_middle_click_fits() {
     middle_click_id(&mut h, "viewer.magnification");
     assert_eq!(h.state().ui.viewer.zoom, None, "a middle click fits");
     assert!(item(&h, "200%").is_none(), "and opens no popup");
+}
+
+/// A side pane made active, then focused as the window's Tab stop, leaves the keys to the app as
+/// the one-view viewer does: a tool shortcut still runs.
+#[test]
+fn a_focused_side_pane_leaves_the_keys_to_the_app() {
+    use craft_ui::runtime::focus::{FocusTarget, request};
+    let (mut h, _) = harness(4, "effectcraft");
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    settle(&mut h);
+    let pane = egui::Id::unique(("viewer-interact", 0usize));
+    request(&h.ctx, FocusTarget::Id(pane));
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(pane), "the active side pane has the focus");
+    key(&h, Key::H, true, Modifiers::NONE);
+    h.step();
+    key(&h, Key::H, false, Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().ui.tool, effectcraft_ui_egui::state::Tool::Hand, "a tool shortcut runs");
 }

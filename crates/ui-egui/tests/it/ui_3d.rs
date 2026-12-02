@@ -177,7 +177,12 @@ fn four_views_look() {
     s.execute("view.savePreset", json!({"name": "Hero", "position": 1})).unwrap();
     s.execute("view.lock", json!({"position": 2, "value": true})).unwrap();
     s.execute("view.activatePane", json!({"position": 0})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_pixels_per_point(1.0).wgpu().build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_pixels_per_point(1.0)
+        .wgpu()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
     let img = h.render_serialized().expect("render");
     if let Some(d) = &dir {
@@ -389,7 +394,10 @@ fn a_gizmo_arrow_moves_every_selected_3d_layer_together() {
     let (a, b, locked) = (solid(120.0, 90.0), solid(420.0, 250.0), solid(300.0, 180.0));
     s.execute("layer.setSwitch", json!({"layer": locked, "switch": "lock", "value": true})).unwrap();
     s.execute("layer.select", json!({"layers": [a, b, locked]})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
     let (a0, b0, l0) = (transform(&mut h, a, "position"), transform(&mut h, b, "position"), transform(&mut h, locked, "position"));
 
@@ -464,7 +472,10 @@ fn a_gizmo_arrow_moves_along_its_axis_under_an_expression_driven_camera() {
     )
     .unwrap();
     s.execute("layer.select", json!({"layers": [virus]})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.4));
     settle(&mut h);
 
@@ -507,7 +518,10 @@ fn a_far_selected_3d_layer_follows_another_layers_arrow_along_the_axis() {
     };
     let (near, far) = (solid(120.0, 90.0, 0.0), solid(320.0, 180.0, 40000.0));
     s.execute("layer.select", json!({"layers": [near, far]})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
 
     // Across the near layer's X arrow: neither layer moves.

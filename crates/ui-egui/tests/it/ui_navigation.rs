@@ -41,6 +41,27 @@ fn option_drag_on_empty_space_orbits_and_on_the_layer_duplicates() {
     assert_eq!(h.state().session.active_comp().unwrap().layers.len(), n + 1, "Option-drag on the layer duplicates it");
 }
 
+/// Held-key navigation turns the way the tool picked in the toolbar's Orbit slot does: about the
+/// point under the press by default (the point of interest goes round too), about the point of
+/// interest with Orbit Around Camera POI picked (it stays).
+#[test]
+fn option_drag_orbits_the_way_the_orbit_slot_s_tool_does() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let empty = empty_point(&h, 3);
+    let poi = |h: &Harness<'_, EffectcraftApp>| views(h).cam(View3D::Custom1, 640.0, 360.0).poi;
+    let p0 = poi(&h);
+    drag_with(&mut h, empty, empty + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_ne!(poi(&h), p0, "about the point under the press");
+    let slot = Tool::SLOTS.iter().position(|s| s.contains(&Tool::OrbitTarget)).unwrap();
+    h.state_mut().ui.slot_tools[slot] = Tool::OrbitTarget;
+    let (p1, e1) = (poi(&h), eye(&h, View3D::Custom1));
+    drag_with(&mut h, empty, empty + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e1, "orbited");
+    assert_eq!(poi(&h), p1, "about the point of interest");
+}
+
 #[test]
 fn space_z_and_middle_drags_move_the_view_camera() {
     let (mut h, _) = harness(1, "aeBlender");
@@ -67,13 +88,15 @@ fn shift_keeps_an_orbit_level_and_alt_right_drag_dollies() {
     drag_with(&mut h, c, c + egui::vec2(60.0, 20.0), PointerButton::Primary, Modifiers::ALT | Modifiers::SHIFT, &[], &[]);
     assert_ne!(eye(&h, View3D::Custom1), e0, "orbited");
     assert!((eye(&h, View3D::Custom1)[1] - y0).abs() < 1e-6, "Shift kept the orbit horizontal: the eye's height is unchanged");
-    let dist = |h: &Harness<'_, EffectcraftApp>| {
-        let c = views(h).cam(View3D::Custom1, 640.0, 360.0);
-        (0..3).map(|i| (c.eye[i] - c.poi[i]).powi(2)).sum::<f64>().sqrt()
-    };
-    let d0 = dist(&h);
+    // A dolly moves the eye along the view (the Dolly slot's tool says towards what); a pan or an
+    // orbit would move it across.
+    let c0 = views(&h).cam(View3D::Custom1, 640.0, 360.0);
+    let forward: [f64; 3] = std::array::from_fn(|i| c0.poi[i] - c0.eye[i]);
+    let len = forward.iter().map(|v| v * v).sum::<f64>().sqrt();
     drag_with(&mut h, c, c + egui::vec2(0.0, -40.0), PointerButton::Secondary, Modifiers::ALT, &[], &[]);
-    assert!((dist(&h) - d0).abs() > 1.0, "Alt + right-drag dollied");
+    let e1 = eye(&h, View3D::Custom1);
+    let along = (0..3).map(|i| (e1[i] - c0.eye[i]) * forward[i] / len).sum::<f64>();
+    assert!(along.abs() > 1.0, "Alt + right-drag dollied: the eye moved {along} along the view");
 }
 
 #[test]

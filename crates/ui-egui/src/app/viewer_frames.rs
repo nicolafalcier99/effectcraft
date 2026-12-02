@@ -136,7 +136,10 @@ impl EffectcraftApp {
             view: self.view_hash(comp),
             // (the camera is the key's `view`: two angles of a pane being navigated are frames of
             // the same options, `Frames::viewer_stand_in`)
-            opts: frames::opts_hash(&RenderOpts { view: None, ..self.frame_opts(comp, scale) }) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
+            opts: frames::opts_hash(&RenderOpts { view: None, ..self.frame_opts(comp, scale) })
+                ^ self.roto_model_stamp()
+                ^ self.lut_stamp()
+                ^ self.purge_stamp(),
         }
     }
 

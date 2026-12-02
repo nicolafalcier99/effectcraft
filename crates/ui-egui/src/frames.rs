@@ -352,6 +352,16 @@ struct Cache {
     active: Option<ActiveAsks>,
 }
 
+/// How a finished frame came to the cache: what rendering it took (`None`: not timed), the layout
+/// position of the side pane that asked for it (`from`), and `seq`, the request's place in the
+/// order of all requests (its job's).
+#[derive(Clone, Copy, Default)]
+struct Landing {
+    took: Option<std::time::Duration>,
+    from: Option<u8>,
+    seq: u64,
+}
+
 impl Cache {
     /// A frame without its source files (tests).
     #[cfg(test)]
@@ -362,13 +372,12 @@ impl Cache {
     /// generation when its render started (tests).
     #[cfg(test)]
     fn insert_with(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>) {
-        self.insert_took(k, img, files, since, None, None, 0);
+        self.insert_took(k, img, files, since, Landing::default());
     }
     /// Keep a frame with the source files it was made of, the disk cache drop generation when its
-    /// render started, and what rendering it took (`None`: not timed); `from`: the layout position
-    /// of the side pane that asked for it, and `seq` the request's place in the order of all
-    /// requests (its job's).
-    fn insert_took(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, took: Option<std::time::Duration>, from: Option<u8>, seq: u64) {
+    /// render started, and how it came ([`Landing`]).
+    fn insert_took(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, landing: Landing) {
+        let Landing { took, from, seq } = landing;
         let pane = from.is_some();
         // A frame the active pane asked for earlier, landing after it asked for the next angle
         // (`Frames::viewer_asks`): the newest by revision, then by request.
@@ -2393,7 +2402,7 @@ impl Worker {
             if let Ok(mut c) = self.cache.lock()
                 && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
             {
-                c.insert_took(key, img, files, since, Some(t0.elapsed()), pane, seq);
+                c.insert_took(key, img, files, since, Landing { took: Some(t0.elapsed()), from: pane, seq });
             }
         }
         // (with the lock released: the accountant asks every cache for its bytes)

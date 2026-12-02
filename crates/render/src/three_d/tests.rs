@@ -913,7 +913,7 @@ fn camera_tools_never_produce_nan_cameras() {
     r.dolly(10.0, false);
     nan_free(&r);
     // Looking straight down: orbiting about a pivot still has an axis to pitch about.
-    let mut down = Rig { eye: vec3(0.0, -500.0, 0.0), poi: Vec3::ZERO, zoom: 800.0, ortho: false };
+    let mut down = Rig { eye: vec3(0.0, -500.0, 0.0), poi: Vec3::ZERO, zoom: 800.0, ortho: false, down: vec3(0.0, 1.0, 0.0) };
     down.orbit_about(vec3(50.0, 0.0, 50.0), 20.0, -30.0);
     nan_free(&down);
     let cam = down.state();
@@ -959,6 +959,7 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     let c = super::camera::bounds_center(&[vec3(0.0, 0.0, 0.0), vec3(100.0, 50.0, -40.0), vec3(20.0, 10.0, 60.0)]).unwrap();
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
+}
 
 #[test]
 fn new_views_have_ids_labels_and_serde() {
@@ -1093,6 +1094,24 @@ fn an_orbit_keeps_a_rolled_view_s_roll() {
     let mut r = Rig::from_view(&c);
     for (yaw, pitch) in [(90.0, 0.0), (0.0, 25.0), (180.0, 0.0), (-45.0, -40.0)] {
         r.orbit(yaw, pitch);
+        let roll = roll_of(&rig_cam(&r));
+        assert!((roll - 30.0).abs() < 1e-6, "after {yaw} {pitch}: roll {roll}");
+    }
+}
+
+/// Orbiting about a point (the cursor and scene variants of the Orbit tool) turns the screen's
+/// down with the eye, as `orbit` does: a rolled view keeps its roll.
+#[test]
+fn an_orbit_about_a_point_keeps_a_rolled_view_s_roll() {
+    let mut c = default_view_cam(View3D::Custom1, 1920.0, 1080.0);
+    let s = c.state();
+    let (f, d) = (s.forward(), s.down());
+    let (sn, cs) = 30f64.to_radians().sin_cos();
+    c.down = super::camera::arr(d * cs + f.cross(d) * sn);
+    let mut r = Rig::from_view(&c);
+    let pivot = r.poi + vec3(300.0, -120.0, 400.0);
+    for (yaw, pitch) in [(90.0, 0.0), (0.0, 25.0), (180.0, 0.0), (-45.0, -40.0)] {
+        r.orbit_about(pivot, yaw, pitch);
         let roll = roll_of(&rig_cam(&r));
         assert!((roll - 30.0).abs() < 1e-6, "after {yaw} {pitch}: roll {roll}");
     }
