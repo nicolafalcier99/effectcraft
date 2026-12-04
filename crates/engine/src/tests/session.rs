@@ -966,3 +966,76 @@ fn the_viewing_setup_is_remembered_for_each_project_without_a_save() {
     assert_eq!(store.read("view-setups.json"), before);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Undoing a comp's creation rewinds the ids, so the next new comp can get the undone comp's id:
+/// it starts at the default views, not the undone comp's, and neither the project file nor the
+/// setup remembered for the file brings the old comp's views back for it.
+#[test]
+fn a_comp_made_after_undoing_another_starts_at_the_default_views() {
+    use crate::config::MemoryConfig;
+    use effectcraft_render::three_d::Views3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-views-reuse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("reuse.ecproj").to_string_lossy().to_string();
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let orbited = s.state.views3d.get(&a).cloned().unwrap();
+    assert_ne!(orbited, Views3D::default(), "A's views were moved");
+    s.sync_view_setup(1.0, true);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(a).is_none());
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    let b = s.active_comp_id().unwrap();
+    assert_eq!(b, a, "B has the id A had");
+    assert_eq!(s.state.views3d.get(&b).cloned().unwrap_or_default(), Views3D::default(), "B starts at the default views");
+    s.sync_view_setup(3.0, true);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.sync_view_setup(5.0, true);
+
+    for (what, config) in [("the project file", None), ("the setup remembered for the file", Some(store))] {
+        let mut s2 = Session { config: config.map(|c| c as std::sync::Arc<dyn crate::config::ConfigStore>), ..Default::default() };
+        s2.execute("file.open", json!({"path": path})).unwrap();
+        assert!(s2.project.comp(b).is_some());
+        assert_eq!(s2.state.views3d.get(&b).cloned().unwrap_or_default(), Views3D::default(), "B reopens at the default views from {what}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp that leaves the project and comes back by undo or redo is the same comp, so it comes
+/// back with the 3D views it left with: after its deletion is undone (and redone and undone
+/// again), and after its creation is undone and redone.
+#[test]
+fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let views = s.state.views3d[&cid].clone();
+    assert_ne!(views.cam(View3D::Custom1, 640.0, 360.0), default_view_cam(View3D::Custom1, 640.0, 360.0), "the orbit moved Custom View 1");
+
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    assert!(s.project.comp(cid).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(cid).is_some());
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "undoing the deletion brings the comp back with its views");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert!(s.project.comp(cid).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "and so does undoing it after a redo");
+
+    while s.project.comp(cid).is_some() {
+        assert!(s.undo(), "the comp's creation can be undone");
+    }
+    while s.project.comp(cid).is_none() {
+        assert!(s.redo(), "the comp's creation can be redone");
+    }
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
+}

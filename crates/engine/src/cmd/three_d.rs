@@ -364,16 +364,50 @@ pub(super) fn active_view_cam(s: &Session, cid: ItemId, t: Tick) -> Result<ViewC
     Ok(camera::view_cam_of(&camera::active_camera(&ctx)))
 }
 
+/// Where viewer navigation starts when it leaves the Active Camera view at time `t`: what the
+/// camera sees ([`active_view_cam`]), turning about what the camera looks at. That is a two-node
+/// camera's point of interest, at its depth on the view axis (Rotation can turn the camera away
+/// from it, and the view starts looking where the camera looks). A camera without one, or with it
+/// not in front, keeps the point one Zoom ahead, the one its own orbit turns about.
+fn navigation_start(s: &Session, cid: ItemId, t: Tick) -> Result<ViewCam> {
+    let start = active_view_cam(s, cid, t)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let ctx = EvalCtx {
+        project: &s.project,
+        comp_id: cid,
+        comp,
+        time: t,
+        expr: s.expr.as_deref(),
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let eye = Vec3::from(start.eye);
+    let forward = (Vec3::from(start.poi) - eye).normalize();
+    let depth = comp
+        .active_camera(t)
+        .filter(|l| camera::is_two_node(l))
+        .and_then(|l| Some((l, ctx.v3(l, l.transform()?, "poi", [comp.width as f64 / 2.0, comp.height as f64 / 2.0, 0.0]))))
+        .map(|(l, poi)| (camera::parent_world(&ctx, l).apply(Vec3::from(poi)) - eye).dot(forward))
+        .filter(|d| d.is_finite() && *d > 1e-6);
+    Ok(match depth {
+        Some(d) => ViewCam { poi: camera::arr(eye + forward * d), ..start },
+        None => start,
+    })
+}
+
 /// The view a camera command edits at position `pos` showing `v`. `ActiveCamera` means the camera
 /// layer. Viewer navigation (`navigate`) never edits that layer: the pane becomes a Custom view
-/// that starts where the camera is. `orbit` on a fixed view does the same from that view.
+/// that starts where the camera is ([`navigation_start`]). `orbit` on a fixed view does the same
+/// from that view.
 #[allow(clippy::too_many_arguments)]
 fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool, orbit: bool, w: f64, h: f64, t: Tick) -> Result<View3D> {
     let start = if v == View3D::ActiveCamera {
         if !navigate {
             return Ok(v);
         }
-        active_view_cam(s, cid, t)?
+        navigation_start(s, cid, t)?
     } else if orbit && v.is_fixed() {
         camera::persp_from(&views(s, cid).cam(v, w, h), w)
     } else {
@@ -392,6 +426,9 @@ fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool
 fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let v = view_p(p, "view.set3DView")?;
+    // (A preset picked by command shows its saved angle. Not in `view_p`: `view.set3DViewCamera`
+    // names a view to move it, and Switch to Last 3D View goes back to a view as it was left.)
+    super::view_presets::pick(s, cid, v);
     Ok(switch_view(s, cid, v))
 }
 
@@ -414,6 +451,7 @@ fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(CMD, "pane: 0 (active) to 3, or position: 0 to 3")),
     };
+    super::view_presets::pick(s, cid, v);
     switch_view_at(s, cid, pos, v);
     let vs = views(s, cid);
     Ok(json!({

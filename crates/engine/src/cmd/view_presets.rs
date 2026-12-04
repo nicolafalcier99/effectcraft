@@ -98,15 +98,17 @@ fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.gizmoMode";
     const MODES: [&str; 3] = ["move", "rotate", "scale"];
     let cur = s.prefs.three_d.gizmo_mode.clone();
-    let v = match str_p(p, "value") {
-        Some(v) if MODES.contains(&v) || v == "all" => v.to_string(),
-        Some(v) => return Err(bad(CMD, format!("unknown gizmo mode `{v}`: use `move`, `rotate`, `scale` or `all`"))),
+    let v = match p.get("value") {
         // Without a value: the next one, move, rotate, scale, move…
-        None => {
+        None | Some(Value::Null) => {
             // (`all` is no step of the round: the round starts again at move.)
             let next = MODES.iter().position(|m| *m == cur).map_or(0, |at| (at + 1) % MODES.len());
             MODES.get(next).copied().unwrap_or("move").to_string()
         }
+        Some(Value::String(v)) if MODES.contains(&v.as_str()) || v == "all" => v.clone(),
+        Some(Value::String(v)) => return Err(bad(CMD, format!("unknown gizmo mode `{v}`: use `move`, `rotate`, `scale` or `all`"))),
+        // (A value that is not text, a number say, is not "no value" either.)
+        Some(v) => return Err(bad(CMD, format!("unknown gizmo mode {v}: use `move`, `rotate`, `scale` or `all`"))),
     };
     if v != cur {
         s.prefs.three_d.gizmo_mode = v.clone();
@@ -121,6 +123,36 @@ fn reset_preset(s: &mut Session, cid: effectcraft_project::ItemId, id: u32, cam:
     let vs = views(s, cid);
     vs.bases.insert(v, cam);
     vs.cams.remove(&v);
+}
+
+/// Picking view `v` of comp `cid` by command (`view.set3DView`, `view.setPaneView`) shows a preset
+/// at its saved angle, as its menu row does (`view.applyPreset`): a move of its view is dropped. A
+/// comp keeps one camera per view, so every pane showing the preset follows. Any other view, and a
+/// preset the settings no longer hold, is left as it is.
+pub(super) fn pick(s: &mut Session, cid: effectcraft_project::ItemId, v: View3D) {
+    let View3D::Preset(id) = v else { return };
+    let (Some(i), Ok((w, h))) = (find(s, id), comp_wh(s, cid)) else { return };
+    let cam = preset_cam(&s.prefs.three_d.view_presets[i], w, h);
+    reset_preset(s, cid, id, cam);
+}
+
+/// The project changed: each comp's preset angles (`Views3D::bases`) are the presets' cameras at
+/// the size the comp has now. A base is built for one comp size, and a comp changes size in
+/// several ways (Composition Settings, Scale Composition, a crop, undo and redo), so this runs
+/// with every project change ([`Session::bump`]). A moved view (`Views3D::cams`) stays where it
+/// was put, like a moved built-in view, and so does the start of a pane's Custom view.
+pub(crate) fn fit_bases_to_comps(s: &mut Session) {
+    for (cid, vs) in s.state.views3d.iter_mut().filter(|(_, vs)| !vs.bases.is_empty()) {
+        let Some(comp) = s.project.comp(*cid) else { continue };
+        let (w, h) = (comp.width as f64, comp.height as f64);
+        for (v, base) in &mut vs.bases {
+            if let View3D::Preset(id) = v
+                && let Some(preset) = s.prefs.three_d.view_presets.iter().find(|p| p.id == *id)
+            {
+                *base = preset_cam(preset, w, h);
+            }
+        }
+    }
 }
 
 /// Show preset `id` at `pos`, going to its saved angle.

@@ -165,3 +165,152 @@ fn the_gizmo_mode_defaults_to_move_and_switches() {
     assert!(e.contains("move") && e.contains("rotate") && e.contains("scale"), "{e}");
     assert_eq!(s.prefs.three_d.gizmo_mode, "move", "a bad value changes nothing");
 }
+
+/// A `value` of `view.gizmoMode` that is not text (a number, a flag, a list, an object) is refused
+/// as an unknown mode is and leaves the saved mode alone; only a missing or `null` value steps on.
+#[test]
+fn a_gizmo_mode_value_that_is_not_text_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    let before = s.prefs.three_d.gizmo_mode.clone();
+    for value in [json!(42), json!(true), json!(["rotate"]), json!({"mode": "rotate"})] {
+        let r = s.execute("view.gizmoMode", json!({"value": value}));
+        assert!(r.is_err(), "`{value}` was taken: {r:?}");
+        assert_eq!(s.prefs.three_d.gizmo_mode, before, "`{value}` changed the mode");
+    }
+    let stepped = s.execute("view.gizmoMode", json!({"value": null})).unwrap();
+    assert_eq!(stepped["gizmoMode"], json!(s.prefs.three_d.gizmo_mode), "null is no value");
+    assert_ne!(s.prefs.three_d.gizmo_mode, before, "null is no value: the next mode");
+}
+
+fn same_cam(a: &effectcraft_render::three_d::camera::ViewCam, b: &effectcraft_render::three_d::camera::ViewCam) -> bool {
+    let near = |x: [f64; 3], y: [f64; 3]| (0..3).all(|i| (x[i] - y[i]).abs() < 1e-6);
+    near(a.eye, b.eye) && near(a.poi, b.poi) && near(a.down, b.down) && (a.zoom - b.zoom).abs() < 1e-6 && a.ortho == b.ortho
+}
+
+/// A session whose comp of `w` x `h` holds one solid and shows the new preset "Hero" (an orbited
+/// and panned view) in the active pane. Returns it with the preset's id.
+fn hero(w: u32, h: u32) -> (Session, u32) {
+    let mut s = session(w, h);
+    s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 50, "height": 50})).unwrap();
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0, "pitch": -15.0})).unwrap();
+    s.execute("camera.pan", json!({"dx": 40.0, "dy": -25.0})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": "Hero"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    (s, id)
+}
+
+/// A preset whose view was not moved keeps its picture when its comp changes size, as a built-in
+/// view does: it shows what picking it again shows there, however the size changed (Composition
+/// Settings, Scale Composition, a crop, undoing one). A moved preset's view stays where it was put.
+#[test]
+fn a_preset_follows_its_comp_to_another_size_unless_it_was_moved() {
+    let (mut s, id) = hero(640, 360);
+    let cid = s.active_comp_id().unwrap();
+    let layer = s.project.comp(cid).unwrap().layers.iter().next().unwrap().id.0;
+    let size = |s: &Session| s.project.comp(cid).map(|c| (c.width as f64, c.height as f64)).unwrap();
+    let v = View3D::Preset(id);
+    let resizes = [
+        ("comp.settings", json!({"width": 1280, "height": 720})),
+        ("comp.scale", json!({"factor": 0.5})),
+        ("comp.cropToLayerBounds", json!({"layers": [layer]})),
+        ("edit.undo", json!({})),
+    ];
+    let mut left_behind = vec![];
+    for (cmd, p) in resizes {
+        let before = size(&s);
+        s.execute(cmd, p).unwrap();
+        let (w, h) = size(&s);
+        assert_ne!((w, h), before, "{cmd} changes the comp's size");
+        let followed = vs(&s).cam(v, w, h);
+        assert!(!vs(&s).is_changed(v), "{cmd}: the preset was not moved");
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        let picked = vs(&s).cam(v, w, h);
+        if !same_cam(&followed, &picked) {
+            left_behind.push(format!("{cmd}, now {w}x{h}: looks at {:?}, picked again at {:?}", followed.poi, picked.poi));
+        }
+    }
+    assert!(left_behind.is_empty(), "the preset stays framed for the old size after {left_behind:#?}");
+    s.execute("camera.orbit", json!({"yaw": 10.0})).unwrap();
+    let (w, h) = size(&s);
+    let moved = vs(&s).cam(v, w, h);
+    s.execute("comp.settings", json!({"width": 1280, "height": 720})).unwrap();
+    assert!(vs(&s).is_changed(v), "a moved preset is still marked as moved");
+    assert!(same_cam(&vs(&s).cam(v, 1280.0, 720.0), &moved), "and its view stays where it was put");
+}
+
+/// Picking a preset by command shows its saved angle, as its menu row does, also after its view
+/// was moved: `view.set3DView` and `view.setPaneView` (the active position or another) drop the
+/// move. Going back with Switch to Last 3D View is no pick: it shows the view as it was left.
+#[test]
+fn picking_a_moved_preset_by_command_shows_its_saved_angle() {
+    let (mut s, id) = hero(1280, 720);
+    let v = View3D::Preset(id);
+    let saved = vs(&s).cam(v, 1280.0, 720.0);
+    let active = vs(&s).active();
+    let picks = [
+        ("view.set3DView", json!({"view": v.id()})),
+        ("view.setPaneView", json!({"pane": 0, "view": v.id()})),
+        ("view.setPaneView", json!({"position": active, "view": v.id()})),
+        ("view.setPaneView", json!({"position": (active + 1) % 4, "view": v.id()})),
+    ];
+    let mut kept_the_move = vec![];
+    for (cmd, p) in picks {
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+        let moved = vs(&s).cam(v, 1280.0, 720.0);
+        assert!(!same_cam(&moved, &saved), "the orbit moves the preset's view");
+        s.execute("view.3d.front", json!({})).unwrap();
+        s.execute("view.3d.last", json!({})).unwrap();
+        assert!(same_cam(&vs(&s).cam(v, 1280.0, 720.0), &moved), "Last 3D View shows it as it was left");
+        s.execute("view.3d.front", json!({})).unwrap();
+        s.execute(cmd, p.clone()).unwrap();
+        if vs(&s).is_changed(v) || !same_cam(&vs(&s).cam(v, 1280.0, 720.0), &saved) {
+            kept_the_move.push(format!("{cmd} {p}"));
+        }
+    }
+    assert!(kept_the_move.is_empty(), "a pick shows the saved angle; these kept the move: {kept_the_move:?}");
+}
+
+/// Opening a project is no pick: a preset's view that was moved and then saved with the project
+/// (or remembered for its file) comes back as it was left, still marked as moved, and Reset 3D
+/// View still has the saved angle to go back to.
+#[test]
+fn a_moved_preset_reopens_as_it_was_left() {
+    use crate::config::MemoryConfig;
+    let dir = std::env::temp_dir().join(format!("ec-test-preset-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.ecproj").to_string_lossy().to_string();
+    let (mut s, id) = hero(1280, 720);
+    let cid = s.active_comp_id().unwrap();
+    let v = View3D::Preset(id);
+    let saved = vs(&s).cam(v, 1280.0, 720.0);
+    s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    let moved = vs(&s).cam(v, 1280.0, 720.0);
+    assert!(!same_cam(&moved, &saved), "the orbit moves the preset's view");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    // Moved once more after the Save: the per-file memory has this one.
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    s.config = Some(store.clone());
+    s.execute("camera.orbit", json!({"yaw": 5.0})).unwrap();
+    let moved_later = vs(&s).cam(v, 1280.0, 720.0);
+    s.sync_view_setup(1.0, true);
+
+    for (what, config, left) in [("the project file", None, moved), ("the per-file memory", Some(store), moved_later)] {
+        let mut s2 = Session { config: config.map(|c| c as std::sync::Arc<dyn crate::config::ConfigStore>), ..Default::default() };
+        s2.prefs.three_d.view_presets = s.prefs.three_d.view_presets.clone();
+        s2.execute("file.open", json!({"path": path})).unwrap();
+        let back = s2.state.views3d.get(&cid).cloned().unwrap_or_default();
+        assert_eq!(back.current, v, "{what}: the preset is shown");
+        assert!(same_cam(&back.cam(v, 1280.0, 720.0), &left), "{what}: at the angle it was left at");
+        assert!(back.is_changed(v), "{what}: still marked as moved");
+        // An edit of the project (it runs the work done on every project change) leaves it there.
+        s2.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap();
+        let after = s2.state.views3d.get(&cid).cloned().unwrap_or_default();
+        assert!(same_cam(&after.cam(v, 1280.0, 720.0), &left), "{what}: an edit leaves the moved view alone");
+        s2.execute("view.reset3DView", json!({})).unwrap();
+        let reset = s2.state.views3d.get(&cid).cloned().unwrap_or_default();
+        assert!(same_cam(&reset.cam(v, 1280.0, 720.0), &saved), "{what}: Reset 3D View goes back to the saved angle");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

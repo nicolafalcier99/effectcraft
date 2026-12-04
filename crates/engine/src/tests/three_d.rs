@@ -764,3 +764,53 @@ fn a_camera_set_on_an_orbited_view_is_level() {
     let d = c.down();
     assert!((d.y - 1.0).abs() < 1e-9, "a level look from the side has the world's down on screen: {d:?}");
 }
+
+/// The view navigation starts from the Active Camera view turns about what the camera looks at:
+/// for a two-node camera its point of interest, however far that is from the Zoom distance, so an
+/// orbit keeps the camera's distance to it. It still looks where the camera looks when Rotation
+/// turns the camera away from its point of interest, and a one-node camera, whose point of
+/// interest is not in use, gets the point one Zoom ahead, as its own orbit does. Breaks if the
+/// view's point of interest is placed one Zoom ahead for every camera, taken off the view axis as
+/// it is, or read from a camera that does not use one.
+#[test]
+fn the_view_navigation_starts_from_a_camera_turns_about_its_point_of_interest() {
+    use effectcraft_geom::Vec3;
+    let two_node =
+        |s: &mut Session| s.execute("layer.newCamera", json!({"position": [200, 100, -700], "poi": [400, 220, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let custom = View3D::Scratch(3);
+    let mut s = session();
+    let cam = two_node(&mut s);
+    let (pos, poi) = (Vec3::from(prop(&s, cam, "transform/position").as_vec3()), Vec3::from(prop(&s, cam, "transform/poi").as_vec3()));
+    s.execute("camera.orbit", json!({"yaw": 25, "pitch": -10, "navigate": true})).unwrap();
+    assert_eq!(vs3d(&s).current, custom, "navigation left the camera view for the pane's Custom view");
+    let eye = Vec3::from(vs3d(&s).cams[&custom].eye);
+    assert!((eye - pos).length() > 1.0, "the view turned");
+    let (was, now) = ((pos - poi).length(), (eye - poi).length());
+    assert!((now - was).abs() < 1e-6 * was, "about the camera's point of interest: its distance to it stays ({was} -> {now})");
+    // The point of interest off the view axis (two-node), and not in use (one-node).
+    for one_node in [false, true] {
+        let mut s = session();
+        let cam = two_node(&mut s);
+        if one_node {
+            s.execute("layer.autoOrient", json!({"layer": cam, "mode": "off"})).unwrap();
+        }
+        s.execute("prop.set", json!({"layer": cam, "path": "transform/rotationY", "value": 25})).unwrap();
+        let layer = active_cam(&s);
+        s.execute("camera.orbit", json!({"yaw": 0, "pitch": 0, "navigate": true})).unwrap();
+        let started = vs3d(&s).cams[&custom];
+        let v = started.state();
+        assert!(
+            (v.forward() - layer.forward()).length() < 1e-9,
+            "one-node {one_node}: looking where the camera looks: {:?} / {:?}",
+            v.forward(),
+            layer.forward()
+        );
+        let ahead = (Vec3::from(started.poi) - v.eye).length();
+        assert_eq!(
+            (ahead - layer.zoom).abs() < 1e-6 * layer.zoom,
+            one_node,
+            "one-node {one_node}: only a camera without a point of interest turns one Zoom ahead ({ahead} / {})",
+            layer.zoom
+        );
+    }
+}

@@ -237,7 +237,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                 _ => {
                     let kr = Rect::from_center_size(cr.center(), vec2(12.0, 12.0));
                     if on_key {
-                        icons::paint(p, kr, Icon::Keyframe, t.keyframe);
+                        icons::paint(p, kr, Icon::Keyframe, if resp.hovered() { t.text } else { t.keyframe });
                     } else {
                         let c = kr.center();
                         let d = 5.5;

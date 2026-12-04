@@ -339,6 +339,105 @@ fn a_locked_view_ignores_every_navigation_drag() {
     assert_eq!(h.state().ui.tool, Tool::Selection, "Z held for a drag did not pick the Zoom tool");
 }
 
+/// Hold `button` (with `mods`, the `keys` down before the press) at `from`, move four steps of
+/// `step`, run `mid` with the button still down, move four more and release. Returns what `read`
+/// gave before the press, at `mid` and after the release.
+fn drag_around<T>(
+    h: &mut Harness<'_, EffectcraftApp>,
+    (from, step): (egui::Pos2, egui::Vec2),
+    (button, mods, keys): (PointerButton, Modifiers, &[Key]),
+    read: impl Fn(&mut Harness<'_, EffectcraftApp>) -> T,
+    mid: impl FnOnce(&mut Harness<'_, EffectcraftApp>),
+) -> [T; 3] {
+    let key = |h: &Harness<'_, EffectcraftApp>, key: Key, pressed: bool| {
+        h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods })
+    };
+    let start = read(h);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::ModifiersChanged(mods));
+    for k in keys {
+        key(h, *k, true);
+    }
+    h.event(egui::Event::PointerButton { pos: from, button, pressed: true, modifiers: mods });
+    h.step();
+    for i in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + step * i as f32));
+        h.step();
+    }
+    let reached = read(h);
+    mid(h);
+    for i in 5..=8 {
+        h.event(egui::Event::PointerMoved(from + step * i as f32));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: from + step * 8.0, button, pressed: false, modifiers: mods });
+    for k in keys {
+        key(h, *k, false);
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    h.run_steps(3);
+    [start, reached, read(h)]
+}
+
+/// A view locked while a navigation drag is under way (`view.lock` from a script, the button
+/// still down) stops that drag: the view stays where the lock found it for the rest of the drag
+/// and the status line says why. So for every drag that moves the view: Option + drag, Space, Z,
+/// Alt + right-drag, the middle button, a toolbar camera tool, and Z on the Active Camera view,
+/// which magnifies its picture.
+#[test]
+fn locking_a_view_stops_the_navigation_drag_under_way() {
+    let step = egui::vec2(6.0, 5.0);
+    let lock = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.state_mut().session.execute("view.lock", json!({"value": true})).unwrap();
+        h.state_mut().ui.status.clear();
+    };
+    let mut faults = vec![];
+    for (name, button, mods, keys, tool) in [
+        ("Option + drag", PointerButton::Primary, Modifiers::ALT, vec![], Tool::Selection),
+        ("Space + drag", PointerButton::Primary, Modifiers::NONE, vec![Key::Space], Tool::Selection),
+        ("Z + drag", PointerButton::Primary, Modifiers::NONE, vec![Key::Z], Tool::Selection),
+        ("Alt + right-drag", PointerButton::Secondary, Modifiers::ALT, vec![], Tool::Selection),
+        ("middle-drag", PointerButton::Middle, Modifiers::NONE, vec![], Tool::Selection),
+        ("the Orbit tool", PointerButton::Primary, Modifiers::NONE, vec![], Tool::Orbit),
+    ] {
+        let (mut h, _) = harness(1, "aeBlender");
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        h.state_mut().ui.tool = tool;
+        settle(&mut h);
+        let at = empty_point(&h, 3);
+        let cam = |h: &mut Harness<'_, EffectcraftApp>| views(h).cam(View3D::Custom1, 640.0, 360.0);
+        let [start, reached, end] = drag_around(&mut h, (at, step), (button, mods, &keys), cam, lock);
+        assert_ne!(reached, start, "{name}: unlocked, the drag moves the view");
+        if end != reached {
+            faults.push(format!("{name}: the view went on moving after the lock"));
+        } else if button != PointerButton::Middle && !h.state().ui.status.contains("locked") {
+            // (The middle button slides the picture on a locked view, as a press there does.)
+            faults.push(format!("{name}: the status line does not say why: {:?}", h.state().ui.status));
+        }
+    }
+    // Z on the Active Camera view magnifies the picture; the toolbar's tool moves the camera layer.
+    for (name, keys, tool) in
+        [("Z + drag on the Active Camera view", vec![Key::Z], Tool::Selection), ("the Orbit tool on the Active Camera view", vec![], Tool::Orbit)]
+    {
+        let (mut h, _) = harness(1, "aeBlender");
+        h.state_mut().ui.tool = tool;
+        h.run_steps(2);
+        let camera = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.is_camera()).unwrap().id.0;
+        let at = empty_point(&h, 3);
+        let seen = move |h: &mut Harness<'_, EffectcraftApp>| (h.state().ui.viewer.zoom, pos3(h, camera, "position"));
+        let [start, reached, end] = drag_around(&mut h, (at, step), (PointerButton::Primary, Modifiers::NONE, &keys), seen, lock);
+        assert_ne!(reached, start, "{name}: unlocked, the drag moves the view");
+        if end != reached {
+            faults.push(format!("{name}: the view went on moving after the lock"));
+        } else if !h.state().ui.status.contains("locked") {
+            faults.push(format!("{name}: the status line does not say why: {:?}", h.state().ui.status));
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+}
+
 /// Z works like Spacebar with the AE + Blender keys: a tap (released with no drag) still picks the
 /// Zoom tool, on its release. With the EffectCraft keys it picks it as it goes down, as before.
 #[test]
@@ -694,4 +793,94 @@ fn f_over_the_old_viewer_rectangle_does_not_frame_once_it_is_closed() {
     h.key_press(Key::F);
     h.run_steps(2);
     assert_eq!(front_cam(&h), f0);
+}
+
+/// A trackpad swipe of `delta` points at `at` with `mods` held: the fingers' own events, or
+/// (`momentum`) the tail the system sends after they lift.
+fn swipe(h: &mut Harness<'_, EffectcraftApp>, at: egui::Pos2, delta: egui::Vec2, momentum: bool, mods: Modifiers) {
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    h.event(egui::Event::ModifiersChanged(mods));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        modifiers: mods,
+        // egui only takes a scroll's delta from a Move event.
+        phase: egui::TouchPhase::Move,
+        source: if momentum { egui::MouseWheelSource::Momentum } else { egui::MouseWheelSource::Trackpad },
+    });
+    // egui spreads a scroll over the frames that follow it.
+    h.run_steps(30);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+/// Alt turns a trackpad swipe into a dolly. Its momentum after the fingers lift is the swipe's
+/// tail, not a new gesture: it moves neither the view nor the picture. A pinch after it is a new
+/// gesture and still dollies. Breaks if `navigate::scroll_nav` checks momentum only for the pan
+/// part of a scroll, or drops every zoom once a swipe has ended in momentum.
+#[test]
+fn alt_swipe_momentum_moves_nothing_and_a_later_pinch_still_dollies() {
+    let (mut h, _) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let over = centre(&h, "viewer.pane.3");
+    let cam = |h: &Harness<'_, EffectcraftApp>| views(h).cam(View3D::Custom1, 640.0, 360.0);
+    let c0 = cam(&h);
+    swipe(&mut h, over, egui::vec2(0.0, 40.0), false, Modifiers::ALT);
+    let c1 = cam(&h);
+    assert_ne!(dist(&c1), dist(&c0), "Alt + swipe dollies");
+    swipe(&mut h, over, egui::vec2(0.0, 40.0), true, Modifiers::ALT);
+    assert_eq!(cam(&h), c1, "its momentum moves nothing");
+    assert_eq!((h.state().ui.viewer.zoom, h.state().ui.viewer.pan), (None, [0.0, 0.0]), "the flat picture stayed");
+    h.event(egui::Event::Zoom(1.25));
+    h.run_steps(3);
+    assert!(dist(&cam(&h)) < dist(&c1), "a pinch after the momentum dollies in");
+}
+
+/// Z held with Cmd (an Undo chord not yet let go) is no Zoom tool held: the press is the selected
+/// tool's and so is its drag, which must not turn into a dolly once it starts moving. Breaks if
+/// the press-time Z latch (`navigate::note_press`) stops excluding Cmd / Ctrl while
+/// `zoom_key_held` still does.
+#[test]
+fn z_held_with_cmd_leaves_the_press_and_its_drag_to_the_tool() {
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    h.state_mut().ui.tool = Tool::Pen;
+    let z = |pressed, modifiers| egui::Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers };
+    h.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+    h.event(z(true, Modifiers::COMMAND));
+    h.run_steps(2);
+    // Whatever the chord itself did (Undo), the view is still a 3D comp's Custom View 1.
+    assert!(h.state().session.active_comp().unwrap().has_3d() && views(&h).current == View3D::Custom1, "still navigable");
+    // The Pen's press starts a path: a mask on the selected layer, or a new shape layer.
+    let (made, e0) = (layer_count(&h) + mask_count(&h, solid), eye(&h, View3D::Custom1));
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::COMMAND, &[], &[]);
+    h.event(z(false, Modifiers::NONE));
+    h.run_steps(2);
+    assert!(layer_count(&h) + mask_count(&h, solid) > made, "the press was the Pen's");
+    assert_eq!(eye(&h, View3D::Custom1), e0, "the Pen's drag did not dolly the view");
+}
+
+/// A Z tap completed on its release still knows which key it was, so a shortcut bound to the
+/// key's position (`Physical+Z`, with none bound to its name) runs on the tap as it ran on the
+/// press before. Breaks if the release that completes the tap reaches the shortcuts without its
+/// physical key.
+#[test]
+fn a_z_tap_runs_a_shortcut_bound_to_the_key_s_position() {
+    let z = |pressed| egui::Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed, repeat: false, modifiers: Modifiers::NONE };
+    for nav in ["effectcraft", "aeBlender"] {
+        let (mut h, _) = harness(1, nav);
+        h.state_mut().session.execute("shortcuts.set", json!({"command": "tool.zoom", "keys": "Physical+Z"})).unwrap();
+        h.run_steps(2);
+        h.event(z(true));
+        h.run_steps(2);
+        // The default setting runs it as the key goes down: the binding itself works.
+        assert_eq!(h.state().ui.tool == Tool::Zoom, nav == "effectcraft", "{nav}: down");
+        h.event(z(false));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.tool, Tool::Zoom, "{nav}: tapped");
+    }
 }

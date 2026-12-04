@@ -662,3 +662,51 @@ fn speed_graph_fit_selection_frames_the_curve_between_the_keys() {
     click_with(&mut h, pos2(fit[0] + fit[2] / 2.0, fit[1] + fit[3] / 2.0), Default::default());
     frames_peak(&h, "lone key");
 }
+
+/// Everything painted wholly inside `cell`.
+fn painted_in(h: &Harness<'_, EffectcraftApp>, cell: egui::Rect) -> Vec<String> {
+    fn walk(s: &egui::Shape, cell: egui::Rect, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, cell, out)),
+            egui::Shape::Noop => {}
+            s if cell.expand(0.5).contains_rect(s.visual_bounding_rect()) => out.push(format!("{s:?}")),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    h.output().shapes.iter().for_each(|c| walk(&c.shape, cell, &mut out));
+    out
+}
+
+/// The Properties panel's key diamond shows the pointer is on it, empty (off a key) and filled (on
+/// one), as the arrows beside it do. Breaks if the diamond is painted in a colour that does not
+/// follow `hovered()`, as the filled one was.
+#[test]
+fn the_properties_key_diamond_changes_under_the_pointer_on_and_off_a_key() {
+    let (mut h, _, uid) = harness();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Properties);
+    h.run_steps(4);
+    let id = format!("properties.prop.{uid}.keyKey");
+    let mut still = vec![];
+    let mut looks = vec![];
+    for (time, state) in [(0.5, "off a key"), (1.0, "on a key")] {
+        h.state_mut().session.execute("time.set", json!({"time": time})).unwrap();
+        h.run_steps(4);
+        let e = h.state().auto.find(&id).unwrap_or_else(|| panic!("no {id}")).rect;
+        let cell = egui::Rect::from_min_size(pos2(e[0], e[1]), egui::vec2(e[2], e[3]));
+        h.input_mut().events.push(Event::PointerMoved(pos2(2.0, 2.0)));
+        h.run_steps(3);
+        let away = painted_in(&h, cell);
+        h.input_mut().events.push(Event::PointerMoved(cell.center()));
+        h.run_steps(3);
+        let over = painted_in(&h, cell);
+        assert!(!away.is_empty() && !over.is_empty(), "{state}: the diamond is painted inside its cell");
+        if away == over {
+            still.push(state);
+        }
+        looks.push(away);
+    }
+    assert!(still.is_empty(), "the diamond changes under the pointer; it did not {still:?}");
+    // The two times really show the two states.
+    assert_ne!(looks[0], looks[1], "the diamond on a key differs from the one off a key");
+}
