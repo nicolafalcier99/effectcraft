@@ -348,6 +348,49 @@ fn a_scale_handle_stops_at_one_percent() {
 
 /// Rings and scale handles belong to unlocked 3D layers only; the arrows of a locked layer stay
 /// on screen as before but take no press.
+/// A primary drag from `from` by way of `mid` to `to`, where the button goes up. With `moving` the
+/// pointer is still on its way as the button goes up: the last stretch and the release arrive in
+/// one frame. Without it the pointer is on `to` a frame before the release.
+fn drag_released(h: &mut Harness<'_, EffectcraftApp>, [from, mid, to]: [Pos2; 3], moving: bool) {
+    use egui::Event;
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(mid));
+    h.step();
+    let release = Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    if moving {
+        // (the harness gives every queued event a frame of its own: these two share one)
+        h.input_mut().events.extend([Event::PointerMoved(to), release]);
+    } else {
+        h.event(Event::PointerMoved(to));
+        h.event(release);
+    }
+    h.run_steps(3);
+}
+
+/// A scale handle released while the pointer is still moving scales by the whole drag, up to where
+/// the button went up, as it does when the pointer rests there a frame before.
+#[test]
+fn a_scale_handle_released_on_the_move_scales_up_to_the_release() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let handle = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let out = (handle - centre(&h, &format!("viewer.anchor.{solid}"))).normalized();
+    let mut pulled = |moving: bool| {
+        drag_released(&mut h, [handle, handle + out * 30.0, handle + out * 60.0], moving);
+        let s = pos3(&mut h, solid, "scale");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+        s
+    };
+    let (rested, moving) = (pulled(false), pulled(true));
+    assert!(rested[0] > pos3(&mut h, solid, "scale")[0], "the handle took the press: {rested:?}");
+    assert!((moving[0] - rested[0]).abs() < 0.5, "released on the move X is {}, rested first {}", moving[0], rested[0]);
+}
+
 #[test]
 fn two_d_and_locked_layers_have_no_rings_or_scale_handles() {
     let (mut h, solid) = harness(1, "effectcraft");

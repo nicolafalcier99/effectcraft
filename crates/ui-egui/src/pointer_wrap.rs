@@ -20,6 +20,12 @@ fn state_id() -> Id {
     Id::unique("numeric-pointer-wrap")
 }
 
+/// The temp-data id of where the real pointer is (a `Pos2`) after a wrapped drag was let go: its
+/// last frame was placed where the drag is, and the frame after puts the pointer back.
+fn restore_id() -> Id {
+    Id::unique("pointer-wrap-restore")
+}
+
 /// Opt a drag in. Only drags that follow the pointer's travel opt in (number scrubs, the viewer's
 /// move, scale, rotate and camera gestures: `Gesture::wraps`), never box, keyframe, panel or
 /// scrollbar drags.
@@ -41,53 +47,90 @@ pub(crate) fn track(response: &Response) {
 /// this frame carries pointer events from the control channel (an agent's `ui.drag`), whose
 /// gesture must never move the user's real cursor.
 pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -> bool {
+    let pointer_event = |e: &Event| matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::Touch { .. });
+    // The frame after a wrapped drag was let go: the pointer is where it really is again, so that
+    // hovering and the wheel find it there before it next moves.
+    if let Some(real) = ctx.data_mut(|d| d.remove_temp::<Pos2>(restore_id()))
+        && !raw.events.iter().any(pointer_event)
+    {
+        raw.events.insert(0, Event::PointerMoved(real));
+    }
     let lost_focus = !raw.focused || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
     let (down, last_pos, modifiers) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.modifiers));
-    ctx.data_mut(|d| {
+    let (ended, restore) = ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<State>(state_id());
-        if lost_focus
-            && down
-            && state.numeric.is_some()
-            && let Some(pos) = last_pos
-        {
-            // The OS may deliver the eventual button-up to another app. Explicitly
-            // finish this scrub so focus returning cannot restart it or leave Undo merged.
-            raw.events.push(Event::PointerButton { pos: pos - state.offset, button: PointerButton::Primary, pressed: false, modifiers });
-        }
+        // The OS may deliver the eventual button-up to another app. Explicitly
+        // finish this scrub so focus returning cannot restart it or leave Undo merged.
+        let finish = if lost_focus && down && state.numeric.is_some() { last_pos } else { None };
         let touch = injected || raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
         if lost_focus
             || touch
             || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false) | Event::PointerButton { button: PointerButton::Primary, .. }))
         {
             let ended = state.numeric.is_some();
+            let mut restore = None;
+            if ended && !touch {
+                // The frame that ends the drag is placed like every frame before it, so a gesture
+                // that reads the pointer on the release finds it where the drag is, not one wrap
+                // back. A new press in the same frame is where the pointer really is.
+                let mut at = last_pos;
+                let mut pressed_again = false;
+                for event in &mut raw.events {
+                    if matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: true, .. }) {
+                        pressed_again = true;
+                        break;
+                    }
+                    if let Some(p) = rebase(state, event) {
+                        at = Some(p);
+                    }
+                }
+                if let Some(pos) = finish.and(at) {
+                    raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
+                }
+                restore = at.filter(|_| !pressed_again && state.offset != Vec2::ZERO).map(|p| p - state.offset);
+            } else if let Some(pos) = finish {
+                raw.events.push(Event::PointerButton { pos: pos - state.offset, button: PointerButton::Primary, pressed: false, modifiers });
+            }
             *state = State {
                 #[cfg(any(not(target_arch = "wasm32"), test))]
                 disabled: touch,
                 ..Default::default()
             };
-            return ended;
+            return (ended, restore);
         }
         if state.numeric.is_none() {
-            return false;
+            return (false, None);
         }
         // Mouse capture can report leaving the client area mid-scrub. Keep the
         // drag's previous coordinate until its next captured movement arrives.
         raw.events.retain(|e| !matches!(e, Event::PointerGone));
         for event in &mut raw.events {
-            let p = match event {
-                Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => p,
-                _ => continue,
-            };
-            if let Some((from, to)) = state.pending
-                && p.distance_sq(to) < p.distance_sq(from)
-            {
-                state.offset += from - to;
-                state.pending = None;
-            }
-            *p += state.offset;
+            rebase(state, event);
         }
-        false
-    })
+        (false, None)
+    });
+    if let Some(real) = restore {
+        ctx.data_mut(|d| d.insert_temp(restore_id(), real));
+        ctx.request_repaint();
+    }
+    ended
+}
+
+/// Put a pointer event of a wrapped drag where the drag is: the warp the OS has acknowledged by
+/// now joins the drag's offset, and the offset is added to the event's position, which comes back.
+fn rebase(state: &mut State, event: &mut Event) -> Option<Pos2> {
+    let p = match event {
+        Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => p,
+        _ => return None,
+    };
+    if let Some((from, to)) = state.pending
+        && p.distance_sq(to) < p.distance_sq(from)
+    {
+        state.offset += from - to;
+        state.pending = None;
+    }
+    *p += state.offset;
+    Some(*p)
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
