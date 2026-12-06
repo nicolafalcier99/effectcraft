@@ -608,6 +608,29 @@ fn on_the_active_camera_view_the_wheel_magnifies_and_a_swipe_makes_a_custom_view
     assert_eq!(pos3(&mut h, cam, "position"), p0, "the camera layer never moved");
 }
 
+/// On the Active Camera view a pinch is the picture's, also in a frame where a swipe's momentum is
+/// still arriving: the momentum moves nothing and the pinch magnifies the picture. Breaks if
+/// `navigate::scroll_nav` using up the momentum also keeps the pinch from the picture.
+#[test]
+fn on_the_active_camera_view_a_pinch_during_a_swipe_s_momentum_magnifies_the_picture() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let over = centre(&h, "viewer.pane.3");
+    h.event(egui::Event::PointerMoved(over));
+    h.step();
+    let before = views(&h);
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(40.0, 0.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Momentum,
+    });
+    h.input_mut().events.push(egui::Event::Zoom(1.25));
+    h.run_steps(3);
+    assert!(h.state().ui.viewer.zoom.is_some(), "the pinch magnified the picture");
+    assert_eq!(views(&h), before, "the momentum moved no 3D view");
+}
+
 #[test]
 fn a_locked_view_and_the_default_setting_keep_todays_scroll() {
     let (mut h, _) = harness(4, "aeBlender");
