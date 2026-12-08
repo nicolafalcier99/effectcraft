@@ -710,3 +710,40 @@ fn the_properties_key_diamond_changes_under_the_pointer_on_and_off_a_key() {
     // The two times really show the two states.
     assert_ne!(looks[0], looks[1], "the diamond on a key differs from the one off a key");
 }
+
+/// A key made at frame 1 of the 30 fps comp, with the comp then at 24 fps and the time at its
+/// frame 1: the key is within half a frame of the time but not on it. The Properties diamond looks
+/// "on a key" (filled) only when pressing it removes one (`prop.toggleKey` looks for a key at
+/// exactly the current layer time, as the Timeline's diamond does). Breaks if the Properties panel
+/// decides "on a key" with a tolerance the command does not use.
+#[test]
+fn the_properties_diamond_looks_on_a_key_only_when_pressing_it_removes_one() {
+    let (mut h, id, uid) = harness();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Properties);
+    h.run_steps(4);
+    let key_id = format!("properties.prop.{uid}.keyKey");
+    let look = |h: &mut Harness<'_, EffectcraftApp>, time: f64| {
+        h.state_mut().session.execute("time.set", json!({"time": time})).unwrap();
+        h.run_steps(4);
+        h.input_mut().events.push(Event::PointerMoved(pos2(2.0, 2.0)));
+        h.run_steps(3);
+        let e = h.state().auto.find(&key_id).unwrap_or_else(|| panic!("no {key_id}")).rect;
+        let cell = egui::Rect::from_min_size(pos2(e[0], e[1]), egui::vec2(e[2], e[3]));
+        (painted_in(h, cell), cell)
+    };
+    let (on, _) = look(&mut h, 1.0);
+    let (off, _) = look(&mut h, 0.5);
+    assert_ne!(on, off, "the diamond on a key differs from the one off a key");
+    h.state_mut().session.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 1.0 / 30.0, "value": 50})).unwrap();
+    h.state_mut().session.execute("comp.settings", json!({"frameRate": 24})).unwrap();
+    let (now, cell) = look(&mut h, 1.0 / 24.0);
+    assert!(now == on || now == off, "the diamond looks on or off a key");
+    let keys =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(id).unwrap().props.prop("transform/opacity").unwrap().keys.len();
+    let before = keys(&h);
+    click_with(&mut h, cell.center(), Default::default());
+    let after = keys(&h);
+    assert_ne!(before, after, "pressing the Properties diamond adds or removes a key");
+    let looks_on = now == on;
+    assert_eq!(looks_on, after < before, "the Properties diamond looks on a key ({looks_on}) only when pressing it removes one ({before} -> {after} keys)");
+}

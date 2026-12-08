@@ -631,6 +631,35 @@ fn on_the_active_camera_view_a_pinch_during_a_swipe_s_momentum_magnifies_the_pic
     assert_eq!(views(&h), before, "the momentum moved no 3D view");
 }
 
+/// On the Active Camera view a Shift + swipe slides the picture and an Alt + swipe magnifies it.
+/// Their momentum after the fingers lift, with the key still held, is no new gesture: it moves
+/// the picture no further, as momentum moves nothing on the other views. Breaks if
+/// `navigate::scroll_nav` leaves a tail's pan or zoom to the picture on the Active Camera view.
+#[test]
+fn on_the_active_camera_view_a_modified_swipe_s_momentum_moves_nothing() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let over = centre(&h, "viewer.pane.3");
+    h.event(egui::Event::PointerMoved(over));
+    h.step();
+    let scroll = |h: &mut Harness<'_, EffectcraftApp>, delta: egui::Vec2, source: egui::MouseWheelSource, mods: Modifiers| {
+        h.input_mut().events.push(egui::Event::ModifiersChanged(mods));
+        h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers: mods, phase: egui::TouchPhase::Move, source });
+        // egui spreads a scroll over the frames that follow it.
+        h.run_steps(30);
+    };
+    scroll(&mut h, egui::vec2(40.0, 0.0), egui::MouseWheelSource::Trackpad, Modifiers::SHIFT);
+    let pan = h.state().ui.viewer.pan;
+    assert_ne!(pan, [0.0, 0.0], "Shift + swipe slid the picture");
+    scroll(&mut h, egui::vec2(40.0, 0.0), egui::MouseWheelSource::Momentum, Modifiers::SHIFT);
+    assert_eq!(h.state().ui.viewer.pan, pan, "its momentum with Shift held slid it no further");
+    scroll(&mut h, egui::vec2(0.0, 40.0), egui::MouseWheelSource::Trackpad, Modifiers::ALT);
+    let picture = (h.state().ui.viewer.zoom, h.state().ui.viewer.pan);
+    assert!(picture.0.is_some(), "Alt + swipe magnified the picture");
+    scroll(&mut h, egui::vec2(0.0, 40.0), egui::MouseWheelSource::Momentum, Modifiers::ALT);
+    assert_eq!((h.state().ui.viewer.zoom, h.state().ui.viewer.pan), picture, "its momentum with Alt held magnified it no further");
+    assert_eq!(views(&h).current, View3D::ActiveCamera, "still looking through the camera");
+}
+
 #[test]
 fn a_locked_view_and_the_default_setting_keep_todays_scroll() {
     let (mut h, _) = harness(4, "aeBlender");
@@ -687,6 +716,79 @@ fn holding_z_moves_a_layer_in_depth_and_y_only_in_y() {
     let p2 = pos3(&mut h, solid, "position");
     assert!((p2[1] - p1[1]).abs() > 1.0, "moved in Y");
     assert_eq!((p2[0], p2[2]), (p1[0], p1[2]), "only Y changed");
+}
+
+/// The input of the frame a layer drag starts in can bring the pointer's move past the drag
+/// distance and then an axis key. The key keeps that drag on its axis too and runs no shortcut (Y
+/// would pick the Pan Behind tool, Z the Zoom tool). Breaks if the shortcuts look for a running
+/// layer drag before the viewer has started it in that frame.
+#[test]
+fn an_axis_key_that_arrives_after_the_move_that_starts_the_drag_keeps_it_on_its_axis() {
+    for nav in ["effectcraft", "aeBlender"] {
+        let (mut h, solid) = harness(1, nav);
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        settle(&mut h);
+        for (key, moved) in [(Key::Y, 1), (Key::Z, 2)] {
+            h.state_mut().ui.tool = Tool::Selection;
+            settle(&mut h);
+            // On the layer, away from the gizmo's arrows at its anchor point.
+            let a = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+            let (p0, a0) = (pos3(&mut h, solid, "position"), pos3(&mut h, solid, "anchor"));
+            // The first of the eight moves (about 12 points) is past the drag distance: the drag
+            // starts in its frame, whose input then has the key (pushed into one frame's input:
+            // `Harness::event` gives each event a frame of its own).
+            let to = a + egui::vec2(80.0, 50.0);
+            let press =
+                |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let key_event = |pressed: bool| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            h.input_mut().events.push(egui::Event::PointerMoved(a));
+            h.step();
+            h.input_mut().events.push(press(true, a));
+            h.step();
+            for i in 1..=8 {
+                h.input_mut().events.push(egui::Event::PointerMoved(a + (to - a) * (i as f32 / 8.0)));
+                if i == 1 {
+                    h.input_mut().events.push(key_event(true));
+                }
+                h.step();
+            }
+            h.input_mut().events.push(press(false, to));
+            h.step();
+            h.input_mut().events.push(key_event(false));
+            h.run_steps(4);
+            assert_eq!(h.state().ui.tool, Tool::Selection, "{nav} {key:?} ran no shortcut in the drag's first frame");
+            assert_eq!(pos3(&mut h, solid, "anchor"), a0, "{nav} {key:?}: the anchor point stays");
+            let p1 = pos3(&mut h, solid, "position");
+            for i in 0..3 {
+                if i == moved {
+                    assert!((p1[i] - p0[i]).abs() > 1.0, "{nav} {key:?} moved the layer along world axis {i}: {p0:?} -> {p1:?}");
+                } else {
+                    assert!((p1[i] - p0[i]).abs() < 1e-6, "{nav} {key:?} left world axis {i} alone: {p0:?} -> {p1:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Y pressed while the button is held still on a layer, so no drag starts, still picks its tool:
+/// a key held back until the viewer has had its frame runs its shortcut then. Breaks if a key held
+/// back that way is dropped.
+#[test]
+fn an_axis_key_with_the_button_held_still_runs_its_shortcut() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    h.event(egui::Event::PointerMoved(a));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Key { key: Key::Y, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().ui.tool, Tool::PanBehind, "Y picked its tool with the button held");
+    h.event(egui::Event::Key { key: Key::Y, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
 }
 
 #[test]

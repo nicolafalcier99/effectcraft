@@ -406,7 +406,7 @@ pub(super) fn zoom_about(viewer: &mut crate::state::ViewerState, at: Pos2, comp_
 /// picture's magnification in that pane, as for a drag). On the Active Camera view a swipe orbits
 /// into the pane's Custom view while the wheel, a pinch and Shift + swipe are left to the picture
 /// (false). Momentum after the fingers lift moves nothing, whether it would orbit, pan or (with
-/// Alt, Cmd or Ctrl held) dolly. Returns whether the scroll's pan and whether its zoom are used;
+/// Alt, Cmd or Ctrl held) dolly, nor on the Active Camera view the picture. Returns whether the scroll's pan and whether its zoom are used;
 /// one that is not is left to today's picture pan or zoom (on the Active Camera view a pinch still
 /// magnifies the picture in a frame whose pan, a swipe's tail, is used up), or to nothing in a
 /// pane that is not active.
@@ -420,9 +420,9 @@ pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scro
     let mut sent: Vec<(&str, serde_json::Value)> = vec![];
     if moving {
         if scroll.momentum {
-            // The swipe's tail is not a new swipe; a Shift + swipe's tail on the Active Camera
-            // view stays the picture's.
-            used = swipe || !on_camera;
+            // The swipe's tail is not a new swipe, nor a new pan: on the Active Camera view a
+            // Shift + swipe's tail slides the picture no further either.
+            used = true;
         } else if swipe {
             used = true;
             let d = scroll.pan;
@@ -437,9 +437,10 @@ pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scro
         }
     }
     // A swipe's tail that zooms (Alt, Cmd or Ctrl still held) is no new gesture either: it is
-    // used up and dollies nothing. A pinch is never a tail.
+    // used up and dollies nothing, nor magnifies the Active Camera view's picture. A pinch is
+    // never a tail.
     let tail = scroll.momentum && !scroll.pinch;
-    if zooming && !on_camera && tail {
+    if zooming && tail {
         zoom_used = true;
     } else if zooming && !on_camera {
         zoom_used = true;

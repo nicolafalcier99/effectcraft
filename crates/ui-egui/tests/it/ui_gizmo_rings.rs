@@ -170,6 +170,38 @@ fn a_ring_turns_the_layer_with_the_pointer_from_the_front_and_the_back() {
     }
 }
 
+/// On a ring seen at a slant the layer keeps up with the pointer: with X Rotation 60° the Z ring
+/// is an ellipse half as tall as wide in the Front and Back views, and dragging along it from its
+/// 15° point to its 45° point turns Rotation by those 30°, not by the 19° the pointer's angle round
+/// the anchor point on screen goes.
+#[test]
+fn a_ring_seen_at_a_slant_turns_the_layer_as_far_as_the_pointer_goes_along_it() {
+    for view in ["view.3d.front", "view.3d.back"] {
+        // (Rotate: rings only, so no arrow is nearer the press than the ring)
+        let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+        h.state_mut().session.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 60.0})).unwrap();
+        h.state_mut().session.execute(view, json!({})).unwrap();
+        settle(&mut h);
+        // The layer's own X and Y on screen (to its right and bottom edges' middles) give the ring's
+        // two radii; the ring's registered point gives its size.
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let (ex, ey) = (centre(&h, &format!("viewer.handle.{solid}.5")) - a, centre(&h, &format!("viewer.handle.{solid}.6")) - a);
+        let q = centre(&h, &format!("viewer.gizmo.{solid}.ring.z")) - a;
+        let det = ex.x * ey.y - ex.y * ey.x;
+        let k = egui::vec2((q.x * ey.y - q.y * ey.x) / det, (ex.x * q.y - ex.y * q.x) / det).length();
+        assert!(ey.length() < ex.length() * 0.6, "{view}: the ring is seen at a slant: {ex:?} {ey:?}");
+        let at = |deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            a + (ex * c + ey * s) * k
+        };
+        drag_with(&mut h, at(15.0), at(45.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+        let (x, y, z) = (rot(&mut h, solid, "rotationX"), rot(&mut h, solid, "rotationY"), rot(&mut h, solid, "rotation"));
+        assert!(x == 60.0 && y == 0.0, "{view}: the Z ring took the press: {x} {y} {z}");
+        assert!((z - 30.0).abs() < 2.0, "{view}: the pointer went 30° along the ring, the layer {z}°");
+    }
+}
+
 /// A ring dragged straight through the anchor point does not flip the layer: there the pointer's
 /// angle round the anchor point swings half a turn, and the turn waits until the pointer is out
 /// of the ring's middle again.
@@ -543,4 +575,37 @@ fn rotate_and_scale_modes_drag_their_own_parts() {
     let anchor = centre(&h, &format!("viewer.anchor.{solid}"));
     drag_with(&mut h, handle, handle + (handle - anchor).normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
     assert!(pos3(&mut h, solid, "scale")[0] > s0[0], "the handle scaled the layer");
+}
+
+/// Line pieces the frame paints in the X axis' red (an arrow is three: its shaft and its two barbs).
+fn red_pieces(h: &Harness<'_, EffectcraftApp>) -> usize {
+    let red = egui::Color32::from_rgb(0xe0, 0x50, 0x50);
+    h.output().shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == red)).count()
+}
+
+/// Paths the frame paints in the X axis' red (a ring is one).
+fn red_paths(h: &Harness<'_, EffectcraftApp>) -> usize {
+    let red = egui::Color32::from_rgb(0xe0, 0x50, 0x50);
+    h.output().shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(red))).count()
+}
+
+/// A locked 3D layer keeps its arrows on screen in every mode of the Gizmo switch, Rotate included,
+/// and never shows a ring. Breaks if the Rotate mode drops the arrows before looking at the lock
+/// (`gizmo3d::gizmo`).
+#[test]
+fn a_locked_layer_keeps_its_arrows_in_every_mode() {
+    let locked_pieces = |mode: &str| {
+        let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+        h.state_mut().session.execute("view.gizmoMode", json!({"value": mode})).unwrap();
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "locked", "value": true})).unwrap();
+        settle(&mut h);
+        (red_pieces(&h), red_paths(&h))
+    };
+    let (in_move, _) = locked_pieces("move");
+    for mode in ["scale", "rotate", "all"] {
+        let (pieces, paths) = locked_pieces(mode);
+        assert_eq!(pieces, in_move, "a locked layer in {mode} paints its X arrow as in Move");
+        assert_eq!(paths, 0, "a locked layer in {mode} shows no ring");
+    }
 }

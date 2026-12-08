@@ -61,6 +61,18 @@ pub(crate) fn dragging_layers(app: &EffectcraftApp, ctx: &egui::Context) -> bool
         && ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))).is_some_and(|g| matches!(g, Gesture::Move { .. }))
 }
 
+/// X, Y and Z pressed now may be axis keys of a layer drag that the viewer has yet to start: the
+/// left button is down in a comp with 3D layers and the viewer has no gesture for it yet. The
+/// pointer move that starts the drag can come in the same input as the key, and the viewer starts
+/// the drag only when it is drawn, after the shortcuts. Their shortcuts wait until then
+/// ([`crate::menus::handle_waiting_axis_keys`]).
+pub(crate) fn axis_key_waits(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    app.session.active_comp().is_some_and(Comp::has_3d)
+        && app.session.state.text_edit.is_none()
+        && ctx.input(|i| i.pointer.primary_down())
+        && ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))).is_none()
+}
+
 /// Viewer mapping published each frame (for the control channel and other panels).
 #[derive(Clone, Copy, Debug)]
 pub struct ViewerMap {

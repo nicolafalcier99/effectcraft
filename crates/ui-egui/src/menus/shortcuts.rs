@@ -211,14 +211,72 @@ fn only_shift(m: egui::Modifiers) -> bool {
 
 /// Dispatch keyboard shortcuts (skipped while typing in a text field).
 pub fn handle_shortcuts(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    handle_shortcuts_impl(app, ctx, false);
+    handle_shortcuts_impl(app, ctx, Pass::Frame);
 }
 
 /// Tab can acquire widget focus while the current frame is drawn. Dispatch its application
 /// binding only afterward, and only when no widget owned focus before or after layout.
 pub fn handle_tab_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
-        handle_shortcuts_impl(app, ctx, true);
+        handle_shortcuts_impl(app, ctx, Pass::Tab);
+    }
+}
+
+/// The temp-data id of the X, Y and Z events the frame's pass held back for
+/// [`handle_waiting_axis_keys`].
+fn waiting_axis_keys_id() -> egui::Id {
+    egui::Id::unique("shortcut-waiting-axis-keys")
+}
+
+/// X, Y and Z held back by the frame's pass ([`crate::panels::viewer::axis_key_waits`]): after the
+/// panels, the viewer has started the layer drag this frame's pointer move may start, so a key
+/// that keeps that drag on an axis runs no shortcut and any other runs its shortcut now.
+pub fn handle_waiting_axis_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    if let Some(keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+        handle_shortcuts_impl(app, ctx, Pass::AxisKeys(keys));
+    }
+}
+
+/// While a layer is dragged in a comp with 3D layers, X, Y and Z pressed are its axis keys (DESIGN
+/// §7; in a 2D comp they keep their shortcuts, §4): they run no shortcut then (true). In the
+/// frame's pass, X, Y and Z (a Z release too, which ends a Z tap) that may come with the pointer
+/// move that starts the drag are held back until the viewer has started it (also true).
+fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: KeyEvent, frame_pass: bool) -> bool {
+    let (key, mods, pressed, _) = event;
+    if !matches!(key, egui::Key::X | egui::Key::Y | egui::Key::Z) || mods.command || mods.ctrl || mods.alt {
+        return false;
+    }
+    if pressed && crate::panels::viewer::dragging_layers(app, ctx) {
+        return true;
+    }
+    if frame_pass && crate::panels::viewer::axis_key_waits(app, ctx) {
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<KeyEvent>>(waiting_axis_keys_id()).push(event));
+        return true;
+    }
+    false
+}
+
+/// The keys a pass of [`handle_shortcuts_impl`] dispatches.
+enum Pass {
+    /// Every key but Tab, before the panels are drawn.
+    Frame,
+    /// Tab, after the panels ([`handle_tab_shortcut`]).
+    Tab,
+    /// These X, Y and Z events, after the panels ([`handle_waiting_axis_keys`]).
+    AxisKeys(Vec<KeyEvent>),
+}
+
+impl Pass {
+    /// The key events this pass dispatches (see [`collect_key_events`] for the arguments).
+    fn events(self, ctx: &egui::Context, start: Option<egui::Modifiers>, clipboard: bool, project: bool, queued: &[egui::Event]) -> Vec<KeyEvent> {
+        let tab = match self {
+            Pass::AxisKeys(keys) => return keys,
+            Pass::Frame => false,
+            Pass::Tab => true,
+        };
+        let mut events = collect_key_events(ctx, start, clipboard, project, queued);
+        events.retain(|(key, _, _, _)| (*key == egui::Key::Tab) == tab);
+        events
     }
 }
 
@@ -388,30 +446,30 @@ fn drop_stale_z_tap(ctx: &egui::Context) {
     }
 }
 
-/// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs).
-/// While a layer is dragged in a comp with 3D layers X, Y and Z are its axis keys (DESIGN §7; in a
-/// 2D comp they keep their shortcuts, §4); Z with a modifier (Cmd+Z)
-/// is no tap, so its release won't pick the Zoom tool; F frames the selected layers in the view
-/// under the pointer with the After Effects + Blender keys.
-fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+/// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs): the
+/// axis keys ([`axis_key_taken`]; `frame_pass`: the pass before the panels); Z with a modifier
+/// (Cmd+Z) is no tap, so its release won't pick the Zoom tool; F frames the selected layers in the
+/// view under the pointer with the After Effects + Blender keys.
+fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, event: KeyEvent, frame_pass: bool) -> bool {
+    let (key, mods, pressed, _) = event;
+    if axis_key_taken(app, ctx, event, frame_pass) {
+        return true;
+    }
     if !pressed {
         return false;
     }
     if key == egui::Key::Z && mods.any() {
         ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
-    let axis_key = matches!(key, egui::Key::X | egui::Key::Y | egui::Key::Z) && !mods.command && !mods.ctrl && !mods.alt;
-    if axis_key && crate::panels::viewer::dragging_layers(app, ctx) {
-        return true;
-    }
     key == egui::Key::F && !mods.any() && app.dialog.is_none() && crate::panels::viewer::navigate::frame_under_pointer(app, ctx)
 }
 
-fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only: bool) {
+fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pass) {
+    let frame_pass = matches!(pass, Pass::Frame);
     // The clipboard chords of a window with no canvas wait for this frame's pass only, whatever stops it.
-    let queued = if tab_only { Vec::new() } else { std::mem::take(&mut app.forwarded.clips) };
+    let queued = if frame_pass { std::mem::take(&mut app.forwarded.clips) } else { Vec::new() };
     let start = modifiers_at_start(ctx);
-    if !tab_only && app.dialog.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if frame_pass && app.dialog.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         escape_dialog(app, ctx);
         return;
     }
@@ -437,9 +495,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     // The paste event's text: Edit ▸ Paste pastes SVG markup as a shape layer.
     let pasted =
         if clipboard { ctx.input(|i| i.events.iter().rev().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None })) } else { None };
-    let mut events = collect_key_events(ctx, start, clipboard, project, &queued);
-    events.retain(|(key, _, _, _)| (*key == egui::Key::Tab) == tab_only);
-    if !tab_only && clipboard && app.dialog.is_none() {
+    let events = pass.events(ctx, start, clipboard, project, &queued);
+    if frame_pass && clipboard && app.dialog.is_none() {
         numpad_star_marker(app, ctx);
     }
     if events.is_empty() {
@@ -462,7 +519,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
-        if viewer_key(app, ctx, key, mods, pressed) {
+        if viewer_key(app, ctx, (key, mods, pressed, physical_key), frame_pass) {
             continue;
         }
         if z_tap_swallows(app, ctx, key, mods, pressed) {

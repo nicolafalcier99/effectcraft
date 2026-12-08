@@ -71,15 +71,16 @@ pub(super) enum Gesture {
         axis: usize,
         /// The anchor point on screen as the drag began.
         pivot: Pos2,
-        /// The pointer's angle about `pivot` on the last frame (degrees, as atan2 gives it).
+        /// The pointer's angle about the anchor point in the ring's plane on the last frame
+        /// (degrees; not a number where no point of the plane in front of the camera shows there).
         last_angle: f64,
         /// The turn so far, summed frame by frame like `Rotate`'s, so it counts past a full turn.
         turned: f64,
         /// The Rotation as the drag began.
         start: f64,
-        /// −1 when turning the Rotation up turns the layer counter-clockwise on screen (its axis
-        /// points at the view's camera): the layer then still turns with the pointer.
-        sign: f64,
+        /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a screen point to
+        /// the point of the plane it shows, whose angle round the anchor point is the Rotation's.
+        plane: [[f64; 3]; 3],
         /// The ring's middle round `pivot` (points), where the pointer's angle means nothing: the
         /// turn waits while the pointer is there.
         free: f32,

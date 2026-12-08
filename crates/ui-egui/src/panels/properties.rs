@@ -223,9 +223,9 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let base = format!("properties.prop.{uid}");
     if pr.is_animated() {
         // ◀ ◆ ▶: previous key, add/remove key at the CTI, next key.
-        let now = ectx.time;
-        let half = ectx.comp.frame_duration().0 / 2;
-        let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
+        // On a key exactly at the current layer time, the one `prop.toggleKey` removes (as in the
+        // Timeline); a key a part of a frame away (after a frame rate change) is not.
+        let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(ectx.time)).is_some();
         let cells = [("prev", r.min.x + 9.0), ("key", r.min.x + 27.0), ("next", r.min.x + 45.0)];
         for (what, cx) in cells {
             let cr = Rect::from_center_size(pos2(cx, cy), vec2(18.0, 20.0));

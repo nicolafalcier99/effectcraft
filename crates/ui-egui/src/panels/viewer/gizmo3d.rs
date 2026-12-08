@@ -125,10 +125,10 @@ pub(super) enum PartKind {
     /// camera (screen points), within `bounds` and between `span[0]` and `span[1]` points of
     /// `pivot`. Within `free` points of `pivot` it takes no press: there the anchor point drags
     /// the layer, as next to the arrows' tails (a ring seen nearly edge-on runs close to the
-    /// anchor point). `sign` is 1 when turning the Rotation up turns the layer clockwise on
-    /// screen, −1 when that is counter-clockwise (the axis points at the camera, or a parent is
-    /// mirrored), so the layer turns with the pointer.
-    Ring { pivot: Pos2, runs: Vec<Vec<Pos2>>, bounds: Rect, span: [f32; 2], free: f32, sign: f64 },
+    /// anchor point). `plane` takes a screen point to the point of the ring's plane it shows
+    /// ([`plane_angle`]), so the layer turns as far as the pointer goes along the ring, whichever
+    /// way and however slanted the view sees it.
+    Ring { pivot: Pos2, runs: Vec<Vec<Pos2>>, bounds: Rect, span: [f32; 2], free: f32, plane: [[f64; 3]; 3] },
 }
 
 /// What the gizmo offers (Settings ▸ 3D ▸ 3D Gizmo, the toolbar's Gizmo switch): the axis arrows
@@ -156,7 +156,8 @@ impl Mode {
 
 /// A selected 3D layer's gizmo in one pane.
 pub(super) struct Gizmo {
-    /// The arrows drawn: all but in Rotate (in Scale they are the handles' axes).
+    /// The arrows drawn: all but in Rotate, where only a locked layer keeps them (in Scale they are
+    /// the handles' axes).
     pub(super) arrows: Vec<Arrow>,
     /// Whether a press on an arrow takes it (Move and All).
     pub(super) grab_arrows: bool,
@@ -184,7 +185,9 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
         PartKind::Scale { .. } => matches!(mode, Mode::Scale | Mode::All),
         PartKind::Ring { .. } => matches!(mode, Mode::Rotate | Mode::All),
     });
-    let arrows = if mode == Mode::Rotate { vec![] } else { arrows };
+    // Rotate shows rings in place of the arrows; a locked layer has no rings and keeps its arrows
+    // there too, taking no press as in every mode.
+    let arrows = if mode == Mode::Rotate && !l.switches.locked { vec![] } else { arrows };
     Gizmo { arrows, grab_arrows: matches!(mode, Mode::Move | Mode::All), parts }
 }
 
@@ -256,7 +259,8 @@ fn rotation_frames(ectx: &EvalCtx, l: &Layer) -> Option<[Mat4; 3]> {
 /// polyline, clipped at the camera's near plane. Its inner 35% (on screen, where it comes nearer
 /// the anchor point than that share of its farthest point) is left to the anchor point, as the
 /// arrows leave theirs. A ring seen edge-on, or so nearly that it is under 3 points across, is
-/// left out (not drawn, not grabbed). No rings when the anchor point is behind the camera.
+/// left out (not drawn, not grabbed), as is one whose plane the view cannot be traced back to. No
+/// rings when the anchor point is behind the camera.
 fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> Vec<Part> {
     let Some(frames) = rotation_frames(ectx, l) else { return vec![] };
     let r = RING / (map.zoom as f64).max(1e-6) * size;
@@ -301,17 +305,51 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> 
         if width.is_nan() || width < RING_EDGE_ON {
             continue;
         }
+        let Some(plane) = plane_from_comp(&pc, centre, u, v).map(|p| from_screen(p, map)) else { continue };
         let reach = far.distance(pivot);
         let nearest = segments(&runs).map(|s| segment_distance(pivot, s)).fold(reach, f32::min);
-        // The way the ring runs round the pivot as the angle grows, which is the way a growing
-        // Rotation turns the layer on screen: clockwise (y points down) is a positive sum.
-        let turn: f32 = segments(&runs).map(|[p, q]| (p.x - pivot.x) * (q.y - pivot.y) - (p.y - pivot.y) * (q.x - pivot.x)).sum();
-        let sign = if turn < 0.0 { -1.0 } else { 1.0 };
         let bounds = Rect::from_points(&runs.concat());
         let span = [nearest, reach];
-        out.push(Part { layer: l.id, axis, kind: PartKind::Ring { pivot, runs, bounds, span, free: ARROW_FREE * reach, sign } });
+        out.push(Part { layer: l.id, axis, kind: PartKind::Ring { pivot, runs, bounds, span, free: ARROW_FREE * reach, plane } });
     }
     out
+}
+
+/// The plane through `centre` spanned by the ring radii `u` and `v` (world), traced back from the
+/// projection `pc` (to comp pixels): `pc` takes the plane's point `centre + a·u + b·v` to
+/// `(x·w, y·w, w)`, comp pixel `(x, y)` with `w` positive in front of the camera, which is a 3 x 3
+/// matrix times `(a, b, 1)`. Its inverse, returned, takes `(x, y, 1)` back to `(a, b, 1) / w`.
+/// None when it has no inverse (the plane seen edge-on).
+fn plane_from_comp(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> Option<[[f64; 3]; 3]> {
+    let [r0, r1, _, r3] = pc.0;
+    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
+    let ([a, d, g], [b, e, h], [c, f, i]) = (column(u, 0.0), column(v, 0.0), column(centre, 1.0));
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    let inv = [[e * i - f * h, c * h - b * i, b * f - c * e], [f * g - d * i, a * i - c * g, c * d - a * f], [d * h - e * g, b * g - a * h, a * e - b * d]]
+        .map(|row| row.map(|x| x / det));
+    (det != 0.0 && inv.iter().flatten().all(|x| x.is_finite())).then_some(inv)
+}
+
+/// `plane` ([`plane_from_comp`], from comp pixels) taking screen points instead, through `map`
+/// (comp pixel = (screen point − origin) / zoom), as the ring's pivot and the drag's pointer are.
+fn from_screen(plane: [[f64; 3]; 3], map: &ViewerMap) -> [[f64; 3]; 3] {
+    let k = 1.0 / (map.zoom as f64).max(1e-6);
+    let (ox, oy) = (map.origin.x as f64, map.origin.y as f64);
+    plane.map(|[x, y, one]| [x * k, y * k, one - (x * ox + y * oy) * k])
+}
+
+/// The angle (degrees) round the ring's centre, in its own plane, from its first radius toward its
+/// second (the way a growing Rotation turns), of the point of the plane `plane` shows at `p`. Not
+/// a number where the point that shows there is not in front of the camera (beyond the plane's
+/// horizon in a perspective view).
+fn plane_angle(plane: &[[f64; 3]; 3], p: [f64; 2]) -> f64 {
+    let [a, b, w] = plane.map(|r| r[0] * p[0] + r[1] * p[1] + r[2]);
+    if w > 0.0 { b.atan2(a).to_degrees() } else { f64::NAN }
+}
+
+/// [`plane_angle`] of screen point `p`.
+fn plane_angle_at(plane: &[[f64; 3]; 3], p: Pos2) -> f64 {
+    plane_angle(plane, [p.x as f64, p.y as f64])
 }
 
 /// The segments of the polylines `runs`.
@@ -427,12 +465,6 @@ pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], a
     }
 }
 
-/// The angle of `p` round `pivot` on screen, in degrees as atan2 gives it (y points down, so it
-/// grows clockwise).
-fn angle_about(pivot: Pos2, p: Pos2) -> f64 {
-    ((p.y - pivot.y) as f64).atan2((p.x - pivot.x) as f64).to_degrees()
-}
-
 /// The layer an Alt-drag on `id`'s gizmo turns or scales: its copy (`edit.duplicate` selects it;
 /// the copy and the drag are one undo step), or the layer itself when the copy fails, as an
 /// Alt-drag on a layer does.
@@ -453,14 +485,14 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
     // (read off the layer as the press found it: its copy starts out the same)
     let layer = if alt { copy_of(app, ui, l.id)? } else { l.id };
     Some(match &part.kind {
-        PartKind::Ring { pivot, sign, free, .. } => Gesture::RotateAxis {
+        PartKind::Ring { pivot, plane, free, .. } => Gesture::RotateAxis {
             layer,
             axis: part.axis,
             pivot: *pivot,
-            last_angle: angle_about(*pivot, press),
+            last_angle: plane_angle_at(plane, press),
             turned: 0.0,
             start: ectx.f(l, tr, rotation, 0.0),
-            sign: *sign,
+            plane: *plane,
             free: *free,
         },
         PartKind::Scale { dir, .. } => {
@@ -470,17 +502,19 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
 }
 
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `pos` (screen): the
-/// turn round the anchor point since the last frame is added, as the Rotation tool counts it (on
-/// past a full turn), the gesture is stored back under `gid`, and the Rotation is set (Shift snaps
-/// it to 45° steps, as with the Rotation tool). In the ring's middle the pointer's angle round the
-/// anchor point means nothing (it swings half a turn as the pointer passes the anchor point): the
-/// turn waits there, following the angle, and goes on from where the pointer comes out.
+/// turn round the anchor point in the ring's plane since the last frame is added, as the Rotation
+/// tool counts it (on past a full turn), the gesture is stored back under `gid`, and the Rotation
+/// is set (Shift snaps it to 45° steps, as with the Rotation tool). In the ring's middle the
+/// pointer's angle round the anchor point means nothing (it swings half a turn as the pointer
+/// passes the anchor point): the turn waits there, following the angle, and goes on from where the
+/// pointer comes out. A step from or to where no point of the ring's plane in front of the camera
+/// shows adds nothing either ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, pivot, last_angle, turned, start, sign, free } = g else { return };
-    let angle = angle_about(pivot, pos);
+    let Gesture::RotateAxis { layer, axis, pivot, last_angle, turned, start, plane, free } = g else { return };
+    let angle = plane_angle_at(&plane, pos);
     let middle = pos.distance(pivot) < free;
-    let turned = if middle { turned } else { turned + sign * turn_delta(last_angle, angle) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last_angle: angle, turned, start, sign, free }));
+    let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last_angle: angle, turned, start, plane, free }));
     if middle {
         return;
     }
@@ -521,6 +555,33 @@ mod tests {
     use super::*;
     use egui::pos2;
 
+    /// A ring plane for parts whose drag these tests do not start.
+    const PLANE: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    /// Through a perspective view a comp pixel goes back to the point of a slanted ring plane that
+    /// shows there, whose angle round the centre is the ring's own; a pixel above the plane's
+    /// horizon shows no point of it in front of the camera and has no angle. Through a viewer
+    /// mapping a screen point goes back to the same angle as its comp pixel.
+    #[test]
+    fn a_pixel_goes_back_to_its_point_on_the_ring_plane_and_beyond_the_horizon_to_none() {
+        // x' = 800·x/z + 320, y' = 800·y/z + 180; a floor 100 below the eye, its ring 500 ahead.
+        let pc = Mat4([[800.0, 0.0, 320.0, 0.0], [0.0, 800.0, 180.0, 0.0], [0.0; 4], [0.0, 0.0, 1.0, 0.0]]);
+        let (centre, u, v) = (vec3(0.0, 100.0, 500.0), vec3(45.0, 0.0, 0.0), vec3(0.0, 0.0, 45.0));
+        let plane = plane_from_comp(&pc, centre, u, v).expect("a slanted plane");
+        let map = ViewerMap { origin: pos2(40.0, 30.0), zoom: 0.5, comp: [640.0, 360.0], area: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)) };
+        let on_screen = from_screen(plane, &map);
+        let show = |p: Vec3| [800.0 * p.x / p.z + 320.0, 800.0 * p.y / p.z + 180.0];
+        for deg in [15.0_f64, 45.0, 100.0, 200.0, 300.0] {
+            let (s, c) = deg.to_radians().sin_cos();
+            let px = show(centre + u * c + v * s);
+            for (got, what) in [(plane_angle(&plane, px), "comp pixel"), (plane_angle_at(&on_screen, map.to_screen(px)), "screen point")] {
+                assert!(((got - deg + 540.0).rem_euclid(360.0) - 180.0).abs() < 1e-3, "{deg}° round the ring, from its {what}: {got}");
+            }
+        }
+        assert!(plane_angle(&plane, [320.0, 170.0]).is_nan(), "above the horizon");
+        assert!(plane_from_comp(&pc, centre, u, centre * 0.5).is_none(), "seen edge-on: the plane through the eye");
+    }
+
     #[test]
     fn a_scale_handle_scales_by_its_travel_and_never_below_one_percent() {
         let s = [100.0, 50.0, 100.0];
@@ -540,7 +601,7 @@ mod tests {
         // A ring seen nearly edge-on: 90 points long, 8 across.
         let runs = vec![vec![pos2(55.0, 100.0), pos2(100.0, 104.0), pos2(145.0, 100.0), pos2(100.0, 96.0), pos2(55.0, 100.0)]];
         let bounds = Rect::from_points(&runs.concat());
-        let ring = Part { layer, axis: 0, kind: PartKind::Ring { pivot, runs, bounds, span: [3.9, 45.0], free: 15.75, sign: 1.0 } };
+        let ring = Part { layer, axis: 0, kind: PartKind::Ring { pivot, runs, bounds, span: [3.9, 45.0], free: 15.75, plane: PLANE } };
         let handle = Part { layer, axis: 2, kind: PartKind::Scale { at: pos2(140.0, 100.0), dir: vec2(1.0, 0.0) } };
         let parts = [ring, handle];
         assert!(matches!(part_at(&parts, pos2(141.0, 102.0)).map(|p| &p.kind), Some(PartKind::Scale { .. })), "the handle over the ring");
@@ -559,7 +620,7 @@ mod tests {
         let ring = |layer: u64, dx: f32| {
             let runs: Vec<Vec<Pos2>> = runs.iter().map(|r| r.iter().map(|p| *p + vec2(dx, 0.0)).collect()).collect();
             let kind =
-                PartKind::Ring { pivot: pivot + vec2(dx, 0.0), runs, bounds: bounds.translate(vec2(dx, 0.0)), span: [30.0, 45.0], free: 15.75, sign: 1.0 };
+                PartKind::Ring { pivot: pivot + vec2(dx, 0.0), runs, bounds: bounds.translate(vec2(dx, 0.0)), span: [30.0, 45.0], free: 15.75, plane: PLANE };
             Part { layer: LayerId(layer), axis: 1, kind }
         };
         let handle = |layer: u64| Part { layer: LayerId(layer), axis: 0, kind: PartKind::Scale { at: pos2(170.0, 100.0), dir: vec2(1.0, 0.0) } };

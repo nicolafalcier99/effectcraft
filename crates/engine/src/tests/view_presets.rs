@@ -332,3 +332,27 @@ fn a_moved_preset_reopens_as_it_was_left() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Saving a preset writes only the presets into the settings file: a setting changed in an open
+/// Settings dialog and not confirmed is not stored with them, so Cancel keeps it undone after a
+/// restart. With no settings file yet (a fresh settings folder) the other settings are written as
+/// the defaults a start without the file loads; with one, as the file has them.
+#[test]
+fn a_preset_save_writes_no_unconfirmed_setting() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use crate::prefs::{PREFS_FILE, Prefs};
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.load_settings();
+    assert!(store.read(PREFS_FILE).is_none(), "no settings file yet");
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    // The Settings dialog applies a change live; OK would save it, Cancel takes it back.
+    let committed = s.prefs.three_d.show_reference_axes;
+    s.prefs.three_d.show_reference_axes = !committed;
+    for (name, what) in [("Hero", "no settings file"), ("Plan", "a settings file")] {
+        s.execute("view.savePreset", json!({"name": name})).unwrap();
+        let file = Prefs::from_json(&store.read(PREFS_FILE).expect("the preset is saved"));
+        assert_eq!(file.three_d.view_presets, s.prefs.three_d.view_presets, "{what}: the presets are stored");
+        assert_eq!(file.three_d.show_reference_axes, committed, "{what}: the unconfirmed change is not");
+    }
+}

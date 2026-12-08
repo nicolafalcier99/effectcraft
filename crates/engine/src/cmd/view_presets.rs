@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::three_d::{active_view_cam, switch_view_at, view_target, views};
 use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, str_p};
+use crate::prefs::{PREFS_FILE, Prefs};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// A saved view: camera in units of `u` (the default camera's zoom for the comp width) around
@@ -55,9 +56,19 @@ fn id_p(p: &Value, cmd: &str) -> Result<u32> {
     p.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(cmd, "missing `id`"))
 }
 
+/// Store the presets. In the settings file only they change: the other settings stay as last
+/// saved, since an open Settings dialog may hold changes not confirmed yet (its Cancel takes them
+/// back). With no settings file yet, none was ever saved: the others are written as the defaults
+/// a start without the file loads.
 fn save_settings(s: &mut Session) {
-    s.prefs_changed();
-    s.save_prefs();
+    if let Some(c) = &s.config {
+        let mut saved = c.read(PREFS_FILE).map_or_else(Prefs::default, |t| Prefs::from_json(&t));
+        saved.three_d.view_presets = s.prefs.three_d.view_presets.clone();
+        if let Err(e) = c.write(PREFS_FILE, &saved.to_json()) {
+            log::warn!("saving view presets: {e}");
+        }
+    }
+    s.prefs_revision += 1;
 }
 
 fn find(s: &Session, id: u32) -> Option<usize> {
