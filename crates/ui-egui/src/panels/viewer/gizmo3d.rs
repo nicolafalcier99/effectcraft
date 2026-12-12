@@ -268,7 +268,7 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> 
     let centre = ectx.world_matrix(l).apply(Vec3::from(a));
     let Some([c, _]) = project_segment(&pc, centre, centre) else { return vec![] };
     let pivot = map.to_screen(c);
-    let parent = three_d::camera::parent_world(ectx, l);
+    let parent = ectx.parents_matrix(l);
     let unit = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
     let mut out = vec![];
     for (axis, frame) in frames.iter().enumerate() {

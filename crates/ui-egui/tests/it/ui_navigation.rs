@@ -791,6 +791,46 @@ fn an_axis_key_with_the_button_held_still_runs_its_shortcut() {
     h.step();
 }
 
+/// Keys that arrive in one frame run in the order they were pressed, though an axis key among them
+/// waits for the viewer: with the button held still, Y then V ends on the Selection tool and V then
+/// Y on Pan Behind. In the frame that starts a drag the axis key keeps that drag on its axis and
+/// the key after it still runs. Breaks if only the axis key waits.
+#[test]
+fn a_key_pressed_after_a_waiting_axis_key_runs_after_it() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    let key = |key: Key, pressed: bool| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let (y, v) = (Key::Y, Key::V);
+    for (move_by, keys, start, end) in [
+        (0.0, [y, v], Tool::Hand, Tool::Selection),
+        (0.0, [v, y], Tool::Hand, Tool::PanBehind),
+        (40.0, [y, v], Tool::Selection, Tool::Selection),
+        (40.0, [y, Key::H], Tool::Selection, Tool::Hand),
+    ] {
+        h.state_mut().ui.tool = Tool::Selection;
+        settle(&mut h);
+        let at = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let p0 = pos3(&mut h, solid, "position");
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        h.event(button(at, true));
+        h.step();
+        h.state_mut().ui.tool = start;
+        let to = at + egui::vec2(move_by, move_by);
+        h.input_mut().events.extend([egui::Event::PointerMoved(to), key(keys[0], true), key(keys[1], true)]);
+        h.step();
+        assert_eq!(h.state().ui.tool, end, "moved {move_by}: {keys:?}");
+        h.event(button(to, false));
+        h.step();
+        h.input_mut().events.extend(keys.map(|k| key(k, false)));
+        h.run_steps(3);
+        let p1 = pos3(&mut h, solid, "position");
+        assert!((p1[0] - p0[0]).abs() < 1e-6, "moved {move_by}, {keys:?}: no drag, or one kept on Y: {p0:?} -> {p1:?}");
+        assert_eq!((p1[1] - p0[1]).abs() > 1.0, move_by > 0.0, "moved {move_by}, {keys:?}: {p0:?} -> {p1:?}");
+    }
+}
+
 #[test]
 fn z_tap_still_picks_the_zoom_tool_and_f_frames_the_pane_under_the_pointer() {
     let (mut h, _) = harness(4, "aeBlender");

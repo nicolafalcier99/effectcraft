@@ -202,6 +202,33 @@ fn a_ring_seen_at_a_slant_turns_the_layer_as_far_as_the_pointer_goes_along_it() 
     }
 }
 
+/// A parent whose source has pixels twice as wide as the comp's hands that stretch on to no child:
+/// the child's ring is a circle from the front, and the layer turns as far as the pointer goes round
+/// it. Breaks if the ring takes the parent's own stretched world matrix.
+#[test]
+fn a_ring_turns_a_child_with_the_pointer_under_a_parent_with_wide_pixels() {
+    let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+    let s = &mut h.state_mut().session;
+    s.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+    let comp = s.state.active_comp.unwrap().0;
+    let wide =
+        s.execute("comp.new", json!({"name": "Wide", "width": 320, "height": 360, "duration": 2, "pixelAspect": 2.0})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("comp.open", json!({"comp": comp})).unwrap();
+    let parent = s.execute("layer.addItem", json!({"item": wide})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [solid], "parent": parent, "compensate": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let q = centre(&h, &format!("viewer.gizmo.{solid}.ring.z")) - a;
+    let (sin, cos) = 30f32.to_radians().sin_cos();
+    let to = egui::vec2(q.x * cos - q.y * sin, q.x * sin + q.y * cos);
+    drag_with(&mut h, a + q, a + to, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let z = rot(&mut h, solid, "rotation");
+    assert!((z - 30.0).abs() < 1.0, "the pointer went 30° round the ring, the layer {z}°");
+}
+
 /// A ring dragged straight through the anchor point does not flip the layer: there the pointer's
 /// angle round the anchor point swings half a turn, and the turn waits until the pointer is out
 /// of the ring's middle again.
