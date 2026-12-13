@@ -582,6 +582,8 @@ fn dock_config() -> DockConfig {
         .close_others_item(true)
         .float_on_empty_drop(true)
         .title_bar_docks(false)
+        // A group too narrow for its tabs lists the rest in a menu; no name is cut.
+        .whole_tab_titles(true)
         .wheel_selects_tabs(true)
         .tab_close_buttons(true)
         .native_windows(true)
