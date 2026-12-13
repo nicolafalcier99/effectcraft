@@ -319,6 +319,7 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, &k, Tokens::ui(11.5), t.text_dim);
             p.text(pos2(xv, y + 8.0), Align2::LEFT_CENTER, &val, Tokens::ui(11.5), t.text);
             app.auto.add(&format!("metadata.item.{k}"), Rect::from_min_size(pos2(xv, y), vec2(200.0, 16.0)), &val);
+            crate::panels::panel_kit::row_rule(&p, egui::Rangef::new(x0, rect.max.x - 12.0), y + 17.0, t.separator);
             y += 18.0;
         }
         y += 10.0;
@@ -338,6 +339,7 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     for (k, val) in rows_of(&proj) {
         p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, &k, Tokens::ui(11.5), t.text_dim);
         p.text(pos2(xv, y + 8.0), Align2::LEFT_CENTER, &val, Tokens::ui(11.5), t.text);
+        crate::panels::panel_kit::row_rule(&p, egui::Rangef::new(x0, rect.max.x - 12.0), y + 17.0, t.separator);
         y += 18.0;
     }
 }
