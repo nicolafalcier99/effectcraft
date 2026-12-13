@@ -68,3 +68,8 @@ pub fn seconds(s: f64) -> String {
     let m = (s / 60.0).floor();
     format!("{}:{:05.2}", m as i64, s - m * 60.0)
 }
+
+/// A line under a row, `bottom` being the row's lower edge, so the rows of a list read apart.
+pub fn row_rule(p: &egui::Painter, x: egui::Rangef, bottom: f32, color: egui::Color32) {
+    p.hline(x, bottom - 0.5, egui::Stroke::new(1.0, color));
+}
