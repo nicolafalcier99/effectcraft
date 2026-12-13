@@ -4263,10 +4263,14 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     // 3D layers show Rotation as "Z Rotation" next to X/Y Rotation.
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
-    let pname = if prop.has_expression() { format!("{base}  =") } else { base };
+    let value_x = prop_value_x(cw, name_x);
+    let (pname, cut) = widgets::fit_name(&lp, &base, if prop.has_expression() { "  =" } else { "" }, value_x - 6.0 - name_x);
     lp.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
-    let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(cw.switches - 2.0, r.max.y));
-    let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(value_x - 6.0, r.max.y));
+    let mut name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    if cut {
+        name_resp = name_resp.on_hover_text(&base);
+    }
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
         // Drop on the Essential Graphics panel to expose the property.
@@ -4300,6 +4304,12 @@ fn prop_context_menu(
     }
 }
 
+/// Where the value of a property whose name starts at `name_x` starts: under the Switches column, farther right for a
+/// deeply nested property, so that its name keeps some room.
+fn prop_value_x(cw: &Cols, name_x: f32) -> f32 {
+    (cw.switches + 4.0).max(name_x + 120.0)
+}
+
 /// The value editors and the property pick whip.
 fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, name_x: f32) {
     let vis = g.tl.vis;
@@ -4312,7 +4322,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let uid = &prop.uid;
 
     let value = ectx.value(layer, prop);
-    let vx = (cw.switches + 4.0).max(name_x + 120.0);
+    let vx = prop_value_x(cw, name_x);
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy));
     let dims = value_editor(app, ui, &ve, &value, &mut *actions);
     if !dims.is_empty() {

@@ -211,6 +211,17 @@ pub(crate) fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color3
     p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
 }
 
+/// A transform row's name in `label`, cut short where the value at `vx` (or the link before it) starts; pointing at a
+/// name cut short shows all of it.
+fn row_name(ui: &mut egui::Ui, p: &egui::Painter, pr: &Property, label: Rect, vx: f32, t: &Tokens) -> egui::Response {
+    // Scale's link sits right before its value.
+    let name_end = if pr.match_id == "scale" { label.max.x } else { vx - 2.0 };
+    let (name, cut) = widgets::fit_name(p, &pr.name, "", name_end - label.min.x);
+    p.text(label.left_center(), Align2::LEFT_CENTER, name, Tokens::ui(12.0), t.text);
+    let resp = ui.interact(label, egui::Id::unique(("props-label", pr.uid)), Sense::click());
+    if cut { resp.on_hover_text(&pr.name) } else { resp }
+}
+
 /// One transform row: keyframe navigator or stopwatch, name, value fields.
 #[allow(clippy::too_many_arguments)]
 fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, layer: &Layer, pr: &Property, ectx: &EvalCtx, r: Rect, actions: &mut Actions) {
@@ -266,10 +277,9 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             actions.push(("prop.toggleAnimation".into(), json!({"layer": lid, "prop": uid, "selected": true})));
         }
     }
-    p.text(pos2(r.min.x + 56.0, cy), Align2::LEFT_CENTER, &pr.name, Tokens::ui(12.0), t.text);
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
     let label = Rect::from_min_max(pos2(r.min.x + 56.0, r.min.y), pos2(vx - 20.0, r.max.y));
-    let resp = ui.interact(label, egui::Id::unique(("props-label", uid)), Sense::click());
+    let resp = row_name(ui, p, pr, label, vx, &t);
     crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &pr.name);
     app.auto.add(&format!("{base}.label"), label, &pr.name);
     // A double click, or the keyboard's activation (a primary single click is not one).
