@@ -434,7 +434,12 @@ impl EffectcraftApp {
         // A press in a panel's body, a tab picked, or key focus moving to a group focuses that panel.
         let moved = focused != self.live_dock.focused;
         self.live_dock.focused = focused;
-        if let Some(panel) = pressed.or(picked).or(focused.filter(|_| moved)) {
+        // While text is edited, the button of a group's overflow menu focuses none: the panel picked in the menu says
+        // whether the edit goes on ([`panels::viewer_text::panel_clicked`]).
+        let on_overflow = self.session.state.text_edit.is_some()
+            && picked.is_none()
+            && ctx.pointer_latest_pos().is_some_and(|pos| sources.iter().any(|s| matches!(s.kind, SourceKind::Overflow(_)) && s.rect.contains(pos)));
+        if let Some(panel) = pressed.or(picked).or(focused.filter(|_| moved)).filter(|_| !on_overflow) {
             self.focus_panel(&ctx, panel);
         }
         if let Some(error) = error {

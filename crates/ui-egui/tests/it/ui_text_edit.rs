@@ -287,8 +287,22 @@ fn opening_a_formatting_tab_keeps_the_text_selection() {
     h.state_mut().session.execute("text.setSelection", json!({"anchor": 0, "caret": 5})).unwrap();
     h.run_steps(3);
     assert!(h.state().auto.find("properties.text.style").is_none(), "Properties is behind Effects & Presets");
-    let tab = rect(&h, "panel.tab.Properties").center();
-    click(&mut h, tab, Modifiers::NONE);
+    // The window is too narrow for its tab: it is in the » menu after the others.
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    let more = rect(&h, "panel.overflow.EffectsPresets").center();
+    click(&mut h, more, Modifiers::NONE);
+    h.run_steps(2);
+    let entry = h
+        .query_all(egui_kittest::kittest::By::new().predicate(|_| true))
+        .find(|node| {
+            let node = node.accesskit_node();
+            node.role() == egui::accesskit::Role::MenuItem && node.label().is_some_and(|label| label.starts_with("Properties"))
+        })
+        .expect("Properties in the » menu")
+        .rect()
+        .center();
+    click(&mut h, entry, Modifiers::NONE);
+    h.run_steps(2);
     assert!(h.state().auto.find("properties.text.style").is_some(), "the tab opened Properties");
     assert_eq!(edited(&h), (lid, "Hello world".into(), 0, 5), "the edit and its selection are kept");
     h.state_mut().show_panel(PanelKind::Character);
