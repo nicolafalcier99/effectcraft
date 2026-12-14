@@ -12,6 +12,7 @@
 //! key frame interval, Make Template) open a form that runs the same command.
 
 use crate::i18n::{tr, tr_args};
+use effectcraft_engine::project::output_version::{VERSION_TOKEN, Version, version_of_template};
 use effectcraft_engine::project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OpusApplication,
     OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus, ResizeQuality,
@@ -423,17 +424,61 @@ const OUTPUT_TEMPLATES: [&str; 4] = [
     "[compName]/[compName].[fileExtension]",
 ];
 
-fn output_to_menu(it: &RenderQueueItem) -> Vec<(String, Value)> {
+/// The Output To menu: its entries with the `renderQueue.setOutput` parameters each one runs,
+/// and the entry shown as current (Version Number, while the file name has a version ending).
+fn output_to_menu(it: &RenderQueueItem) -> (Vec<(String, Value)>, Option<usize>) {
+    let version = version_of_template(&it.output.output);
     let mut v: Vec<(String, Value)> = OUTPUT_TEMPLATES
         .iter()
         .map(|t| {
             let t = if it.output.format.is_sequence() { t.replace(".[fileExtension]", "_[#####].[fileExtension]") } else { t.to_string() };
-            (t.clone(), json!({"path": t}))
+            (t.clone(), chosen_output(it, &t))
         })
         .collect();
     v.push(("-".into(), Value::Null));
+    let mut current = None;
+    // (An image sequence numbers its own files: it takes no version number.)
+    if !it.output.format.is_sequence() {
+        current = (version != Version::Off).then_some(v.len());
+        v.push((tr("Version Number").to_string(), json!({"versionNumber": version == Version::Off})));
+        v.push(("-".into(), Value::Null));
+    }
     v.push(("Choose File…".into(), json!({"choose": true})));
-    v
+    (v, current)
+}
+
+/// The `renderQueue.setOutput` parameters for a name template or a file chosen for `it`. The
+/// choice replaces the whole Output To text, so an item on the automatic version number sends
+/// `versionNumber: true` along and stays on it.
+fn chosen_output(it: &RenderQueueItem, path: &str) -> Value {
+    let mut params = json!({"item": it.id, "path": path});
+    if version_of_template(&it.output.output) == Version::Automatic && !it.output.format.is_sequence() {
+        params["versionNumber"] = json!(true);
+    }
+    params
+}
+
+/// The file name the Output To line shows. For an item on the automatic version number the
+/// engine reads the output folder to find the next number, so the text is kept for up to a
+/// second (while the project and the name template stay as they are) instead of asked on every
+/// frame. Panel state only: a render always asks the engine again.
+fn shown_output(app: &EffectcraftApp, ui: &egui::Ui, it: &RenderQueueItem) -> String {
+    let resolve = || app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into());
+    if !it.output.output.contains(VERSION_TOKEN) {
+        return resolve();
+    }
+    let id = egui::Id::unique(("rq-shown", it.id));
+    let now = ui.input(|i| i.time);
+    let key = (app.session.revision, it.output.output.clone());
+    if let Some((at, kept, shown)) = ui.ctx().data(|d| d.get_temp::<(f64, (u64, String), String)>(id))
+        && kept == key
+        && (now - at).abs() < 1.0
+    {
+        return shown;
+    }
+    let shown = resolve();
+    ui.ctx().data_mut(|d| d.insert_temp(id, (now, key, shown.clone())));
+    shown
 }
 
 /// Output To's save dialog, as After Effects' Output Movie To: it opens at the current output
@@ -670,25 +715,21 @@ fn output_to(
     let odd = Rect::from_min_size(pos2(ox + 62.0, r.min.y + 3.0), vec2(22.0, ROW_H - 6.0));
     let oid = egui::Id::unique(("rq-out", it.id));
     let out_resp = widgets::dropdown(ui, odd, "", &t, oid);
-    a11y::combo_box(
-        &out_resp,
-        tr("Output To:").trim_end_matches(':'),
-        &app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into()),
-        !rendering,
-    );
+    let shown = shown_output(app, ui, it);
+    a11y::combo_box(&out_resp, tr("Output To:").trim_end_matches(':'), &shown, !rendering);
     if out_resp.clicked() && !rendering {
         widgets::open_popup(ui, oid);
     }
     app.auto.add(&aid("outputTo"), odd, "Output To");
-    let omenu = output_to_menu(it);
+    let (omenu, current) = output_to_menu(it);
     let olabels: Vec<String> = omenu.iter().map(|(l, _)| l.clone()).collect();
-    if let Some(i) = widgets::popup_menu(ui, oid, odd.left_bottom(), &olabels, None) {
+    if let Some(i) = widgets::popup_menu(ui, oid, odd.left_bottom(), &olabels, current) {
         if widgets::by_keyboard(ui) {
             out_resp.request_focus();
         }
         if omenu[i].1.get("choose").is_some() {
             match pick_output(app, it) {
-                Some(Some(path)) => actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": path}))),
+                Some(Some(path)) => actions.push(("renderQueue.setOutput", chosen_output(it, &path))),
                 Some(None) => {}
                 None => *editing = Some((it.id, it.output.output.clone())),
             }
@@ -714,7 +755,6 @@ fn output_to(
             *editing = Some((it.id, buf));
         }
     } else {
-        let shown = app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into());
         let resp = ui.interact(path_rect, egui::Id::unique(("rq-path", it.id)), Sense::click());
         a11y::button(&resp, &tr_args("Output file: {}", &[&shown]), !rendering);
         let col = if resp.hovered() { t.accent_hover } else { t.hot_text };
@@ -725,7 +765,7 @@ fn output_to(
         if resp.clicked() && !rendering {
             let picked = if ui.input(|i| i.modifiers.alt) { None } else { pick_output(app, it) };
             match picked {
-                Some(Some(path)) => actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": path}))),
+                Some(Some(path)) => actions.push(("renderQueue.setOutput", chosen_output(it, &path))),
                 Some(None) => {}
                 None => *editing = Some((it.id, it.output.output.clone())),
             }
