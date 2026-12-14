@@ -744,6 +744,21 @@ fn a_new_item_may_not_write_the_file_of_an_item_in_the_run() {
     assert_eq!(file_names(&ex), ["join_same.mp4"]);
 }
 
+/// A stopped render that still finishes its frames takes no new items: they would end as User
+/// Stopped without rendering.
+#[test]
+fn render_does_not_join_a_run_that_is_stopping() {
+    let (mut s, ex, tx, a) = rendering_one(3, "join_stopping");
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    let b = add_out(&mut s, "join_stopping_b");
+    let pressed = s.execute("renderQueue.render", json!({"wait": false}));
+    assert_eq!(in_run(&rq_list(&mut s), b), None, "the new item is not in the stopping run: {pressed:?}");
+    drop(tx);
+    let l = wait_for(&mut s, "the end", |l| l["rendering"] == false);
+    assert_eq!((status_of(&l, a), status_of(&l, b)), ("User Stopped".to_string(), "Queued".to_string()), "the new item still waits for its render");
+    assert_eq!(file_names(&ex), ["join_stopping.mp4"]);
+}
+
 #[test]
 fn a_script_render_does_not_join() {
     let (mut s, _ex, tx, _a) = rendering_one(3, "join_script");

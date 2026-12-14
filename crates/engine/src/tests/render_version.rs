@@ -305,3 +305,20 @@ fn the_setting_versions_new_queue_items() {
     assert!(!template(&changed).contains(VERSION_TOKEN), "{changed}");
     assert_eq!(changed["versionAutomatic"], json!(false));
 }
+
+/// Composition ▸ Add Output Module on an item that uses Version Number: the second module's name
+/// still ends in the version number, so the item renders and both files get one version.
+#[test]
+fn an_added_output_module_keeps_the_version_number_at_the_end() {
+    let mut f = Fixture::new("version-second-module");
+    f.comp("Comp");
+    let item = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap();
+    f.s.execute("render.addOutputModule", json!({"item": item["item"]})).unwrap();
+    let second = f.s.project.render_queue[0].extra_outputs[0].output.clone();
+    assert!(second.contains(VERSION_TOKEN) && second != AUTOMATIC, "the second module has its own versioned name: {second}");
+    let done = render(&mut f).unwrap_or_else(|e| panic!("{second}: {e}"));
+    assert_eq!(f.exported().len(), 2, "{done}");
+    for path in f.exported() {
+        assert!(version(&json!(path)).is_some(), "each file ends in a version number: {path}");
+    }
+}

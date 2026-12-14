@@ -1266,6 +1266,47 @@ fn second_render_is_refused_and_edits_apply_during_a_render() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// docs/mcp.md "Requests during a render": a blocking `renderQueue.render` is refused while a
+/// render started with `wait: false` runs, also when something new is queued. It does not join
+/// that run, where its cancellation would stop the other caller's items.
+#[test]
+fn a_blocking_render_does_not_join_a_running_render() {
+    let dir = std::env::temp_dir().join(format!("effectcraft-mcp-no-join-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (in_r, mut in_w) = std::io::pipe().unwrap();
+    let (out_r, out_w) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let session = Session { exporter: Some(std::sync::Arc::new(SlowExporter)), ..Default::default() };
+        McpServer::new(Backend::headless(session)).serve(BufReader::new(in_r), out_w).unwrap();
+    });
+    let mut lines = BufReader::new(out_r).lines();
+    let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let mut send = |v: Value| writeln!(in_w, "{v}").unwrap();
+    let call =
+        |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}));
+    next();
+    send(call(2, "command_run", json!({"id": "comp.new", "params": {"width": 64, "height": 64, "duration": 1}})));
+    assert_eq!(next()["result"]["isError"], false);
+    send(call(3, "command_run", json!({"id": "renderQueue.add", "params": {"output": path("a.mp4")}})));
+    assert_eq!(next()["result"]["isError"], false);
+    send(call(4, "command_run", json!({"id": "renderQueue.render", "params": {"wait": false}})));
+    assert_eq!(next()["result"]["isError"], false);
+    send(call(5, "command_run", json!({"id": "renderQueue.add", "params": {"output": path("b.mp4")}})));
+    assert_eq!(next()["result"]["isError"], false);
+    send(call(6, "command_run", json!({"id": "renderQueue.render"})));
+    let refused = next();
+    assert_eq!((refused["id"].as_u64(), &refused["result"]["isError"]), (Some(6), &json!(true)), "{refused}");
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("already in progress"), "{refused}");
+    send(call(7, "command_run", json!({"id": "renderQueue.stop"})));
+    assert_eq!(next()["result"]["isError"], false);
+    drop(in_w);
+    server.join().unwrap();
+    assert!(!dir.join("b.mp4").exists(), "the second item was not rendered");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// docs/mcp.md "Progress and cancellation" over the stdio loop: a blocking `renderQueue.render`
 /// reports `notifications/progress` for its token, other requests are answered while it renders,
 /// and `notifications/cancelled` stops it, deletes the partial file and sends no response.

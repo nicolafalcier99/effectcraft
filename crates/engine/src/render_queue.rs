@@ -1043,6 +1043,11 @@ impl Session {
         if wait {
             return Err(format!("{BUSY}; pass wait: false to add the queued items to it"));
         }
+        // A stopped run still finishes the frames it holds: an item added now would end as
+        // stopped without rendering.
+        if job.shared.cancel.load(Ordering::Relaxed) {
+            return Err(format!("{BUSY}: it is stopping. Press Render again when it has stopped"));
+        }
         let shared = job.shared.clone();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let in_run = shared.run_outputs();

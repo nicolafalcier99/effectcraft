@@ -938,10 +938,15 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
         om = OutputModule::for_format(f);
     }
     if str_p(p, "output").is_none() && str_p(p, "path").is_none() {
-        // Same name with a module suffix so the files don't collide.
-        om.output = match om.output.rfind('.') {
-            Some(dot) => format!("{}_{n}{}", &om.output[..dot], &om.output[dot..]),
-            None => format!("{}_{n}", om.output),
+        // Same name with a module suffix so the files don't collide. With Version Number the
+        // suffix goes before the version ending: the name must still end in it.
+        om.output = if om.output.contains(effectcraft_project::output_version::VERSION_TOKEN) {
+            effectcraft_project::render_queue::numbered_template(&om.output, n as u32)
+        } else {
+            match om.output.rfind('.') {
+                Some(dot) => format!("{}_{n}{}", &om.output[..dot], &om.output[dot..]),
+                None => format!("{}_{n}", om.output),
+            }
         };
     }
     apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule")?;

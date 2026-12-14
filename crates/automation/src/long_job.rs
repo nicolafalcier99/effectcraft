@@ -80,6 +80,13 @@ impl McpServer {
     /// Run `call` to completion or cancellation, handling the other messages from `inbox`
     /// (`None` = stdin closed) meanwhile. Returns false when stdin closed.
     pub(crate) fn run_long(&mut self, call: LongCall, inbox: &Receiver<Option<String>>, out: &mut impl Write) -> std::io::Result<bool> {
+        // The call waits for its render. Sent on with `wait: false` below, it would join a render
+        // that already runs and then wait for, and on a cancel stop, the other caller's items.
+        if self.backend().session().is_some_and(|s| s.is_rendering()) {
+            let busy = Err(crate::Error::Other("a render is already in progress; pass wait: false to add the queued items to it".into()));
+            send(out, &json!({"jsonrpc": "2.0", "id": call.id, "result": result_for(&call, busy)}))?;
+            return Ok(true);
+        }
         let mut params = call.params.clone();
         params["wait"] = json!(false);
         let start = self.guarded("command_run", &json!({"id": "renderQueue.render", "params": params}));
