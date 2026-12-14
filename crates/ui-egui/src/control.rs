@@ -107,6 +107,11 @@ fn execute_engine(app: &mut EffectcraftApp, id: &str, params: Value) -> Result<O
     let mut p = params.clone();
     p.as_object_mut().ok_or("command params must be an object")?.insert("wait".into(), json!(false));
     let result = app.session.execute_checked(id, p).map_err(|e| e.to_string())?;
+    if result.get("joined").and_then(Value::as_bool) == Some(true) {
+        // The items joined a render that runs for another caller, whose reply waits for it
+        // (one reply per job): this one answers now.
+        return Ok(ok(result));
+    }
     let jobs: Vec<String> = app.session.jobs().into_iter().map(|j| j.id).filter(|j| !before.contains(j)).collect();
     let render = if cfg!(not(target_arch = "wasm32")) && id == "renderQueue.render" && !app.session.offloads() {
         app.session.render_job.as_ref().map(|job| {

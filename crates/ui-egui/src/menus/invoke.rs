@@ -285,7 +285,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // as its context menu's Duplicate does, instead of reporting that no layer is selected. The
     // copy takes the selection, so Duplicate again copies the copy.
     if id == "edit.duplicate" && no_params(&params) && app.ui.focused == PanelKind::RenderQueue {
-        if app.session.is_rendering() {
+        if app.session.worker_rendering() {
             return Err("the Render Queue is rendering".into());
         }
         let key = egui::Id::unique("rq-ui");

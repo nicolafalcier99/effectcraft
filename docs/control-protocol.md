@@ -72,6 +72,11 @@ the original request receives its result and accumulated output only after the c
 finishes or shows a modal dialog. Several renders in one script keep the same request pending.
 Headless scripts retain their synchronous behavior.
 
+`renderQueue.render` sent while a render runs (the window's or another request's) adds the
+queued items that are not in it yet to that render and replies at once with `"joined": true`;
+it does not wait for them (the first request's reply waits for the whole run). A script's
+`render()` never joins a running render: it is refused with "a render is already in progress".
+
 While a script waits for rendering, the window shows progress and a **Stop Render** button
 (`scriptRender.stop`). Other editing and script callbacks pause so they cannot enter the
 suspended script's undo group. `ui.inspect`, `ui.elements`, command/menu listings, resize,

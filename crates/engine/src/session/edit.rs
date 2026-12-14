@@ -98,6 +98,8 @@ impl Session {
 
     pub fn bump(&mut self) {
         self.revision += 1;
+        // The waiting items of a running render follow the queue (remove, untick, move, undo).
+        self.sync_run();
         // A Cryptomatte probe is keyed by the revision: an older one never answers again.
         self.drop_crypto_probe();
         // Back at the saved state (undo, redo, a history jump or a rolled-back batch).

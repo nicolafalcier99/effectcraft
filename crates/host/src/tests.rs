@@ -659,3 +659,115 @@ fn renaming_a_model_a_text_expression_reads_changes_the_key_and_the_text() {
     assert_ne!(effectcraft_engine::render::disk_cache::comp_content_key(&s.project, cid), key, "the comp's frames on disk hold the old name");
     assert!(shown(&mut s).contains("table.glb"), "the text shows the new name: {}", shown(&mut s));
 }
+
+/// Render control: a render paused in the middle of a file and resumed writes the same files as
+/// one that never paused (same bytes).
+#[test]
+fn a_paused_render_writes_the_same_file() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+
+    /// The real exporter; the first time an export reports frames done but not all of them, it
+    /// tells the test (which pauses the render through its command) and waits for its answer, then
+    /// goes on into the engine's progress closure, which holds there.
+    struct PauseMidFile {
+        inner: super::FileExporter,
+        mid: Mutex<Sender<()>>,
+        answer: Mutex<Receiver<()>>,
+    }
+    impl effectcraft_engine::Exporter for PauseMidFile {
+        fn formats(&self) -> Vec<effectcraft_engine::project::render_queue::OutputFormat> {
+            self.inner.formats()
+        }
+        fn export(&self, job: &effectcraft_engine::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<effectcraft_engine::ExportResult, String> {
+            let mut asked = false;
+            self.inner.export(job, &mut |done, total| {
+                if !asked && done > 0 && done < total {
+                    asked = true;
+                    let _ = self.mid.lock().unwrap().send(());
+                    let _ = self.answer.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
+                }
+                progress(done, total)
+            })
+        }
+    }
+
+    /// Render a PNG sequence and an H.264 movie of the demo's first 1.6 s (48 frames, more than
+    /// two batches) into `dir`; with `pause`, through [`PauseMidFile`]. The files written, by name.
+    fn render(dir: &std::path::Path, pause: bool) -> Vec<(String, Vec<u8>)> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let mut s = super::session();
+        s.prefs.auto_save.enabled = false;
+        let (mid_tx, mid_rx) = channel();
+        let (answer_tx, answer_rx) = channel();
+        if pause {
+            s.exporter = Some(Arc::new(PauseMidFile { inner: super::FileExporter::default(), mid: Mutex::new(mid_tx), answer: Mutex::new(answer_rx) }));
+        }
+        s.execute("file.openDemoProject", json!({})).unwrap();
+        for (format, name) in [("png", "seq_[###].png"), ("h264", "movie.mp4")] {
+            s.execute(
+                "renderQueue.add",
+                json!({"format": format, "output": dir.join(name).to_string_lossy(), "resolution": 0.0625, "timeSpan": "custom", "start": 0.0, "end": 1.6}),
+            )
+            .unwrap();
+        }
+        s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut pauses = 0;
+        while s.is_rendering() {
+            assert!(t0.elapsed().as_secs() < 300, "render timed out");
+            if pause && mid_rx.try_recv().is_ok() {
+                s.execute("renderQueue.pause", json!({})).unwrap();
+                answer_tx.send(()).unwrap();
+                while !s.render_progress().is_some_and(|p| p.held) {
+                    assert!(t0.elapsed().as_secs() < 300, "the pause never held");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let p = s.render_progress().unwrap();
+                assert!(p.done > 0 && p.done < p.total, "held in the middle of the file: {} of {}", p.done, p.total);
+                let written = std::fs::read_dir(dir).unwrap().count();
+                assert!(written > 0, "the file being written stays while paused");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(s.render_progress().unwrap().done, p.done, "nothing renders while paused");
+                s.execute("renderQueue.resume", json!({})).unwrap();
+                pauses += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.poll_render();
+        }
+        s.poll_render();
+        if pause {
+            assert_eq!(pauses, 2, "each file was paused once in its middle");
+        }
+        for it in s.execute("renderQueue.list", json!({})).unwrap()["items"].as_array().unwrap() {
+            assert_eq!(it["statusLabel"], "Done", "{it}");
+        }
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "png" || x == "mp4"))
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    let base = std::env::temp_dir().join(format!("ec-paused-render-{}", std::process::id()));
+    let plain = render(&base.join("plain"), false);
+    let again = render(&base.join("again"), false);
+    let paused = render(&base.join("paused"), true);
+    let _ = std::fs::remove_dir_all(&base);
+    let names = |f: &[(String, Vec<u8>)]| f.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&paused), names(&plain));
+    assert!(plain.iter().filter(|(n, _)| n.ends_with(".png")).count() >= 40);
+    for ((name, a), (_, b)) in plain.iter().zip(&paused) {
+        if name.ends_with(".mp4") && again.iter().any(|(n, other)| n == name && other != a) {
+            // Two plain renders differ (a time stamp in the file): the bytes cannot prove it.
+            eprintln!("{name}: two plain renders differ, so the movie is compared by size only");
+            assert_eq!(a.len(), b.len(), "{name}");
+            continue;
+        }
+        assert!(a == b, "{name} differs after a pause");
+    }
+}

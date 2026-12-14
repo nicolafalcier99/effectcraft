@@ -150,6 +150,11 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Settings ▸ Memory & CPU ▸ Render Threads: the most threads that render the job's frames
+    /// on the processor, read before each batch of frames (so a change applies from the next
+    /// one). `0` or `None`: every thread. Encoding, reading footage and the GPU use their own
+    /// threads and are not limited.
+    pub render_threads: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 /// The layer caches of a Render Queue run (see [`JobOptions::caches`]): one per compositor,
