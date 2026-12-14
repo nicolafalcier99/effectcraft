@@ -22,7 +22,7 @@ pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)], 
 pub(super) fn outline_at<'a>(
     paths: &'a [ov::PathInfo],
     map: &ViewerMap,
-    axes: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])],
+    axes: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)],
     mut handles: impl Iterator<Item = Pos2>,
     p: Pos2,
 ) -> Option<(&'a ov::PathInfo, [f64; 2])> {
