@@ -79,8 +79,21 @@ pending render finish and reply.
 
 A render job owns a snapshot of the project taken when it started. While it runs:
 
-- Every way of starting a second render is refused with `isError: true`: a blocking
-  `renderQueue.render`, one with `wait: false`, or one inside a batch.
+- A blocking `renderQueue.render` (the default `wait: true`, also inside a batch) is refused
+  with `isError: true`: it would wait for the other caller's items too.
+- `renderQueue.render` with `wait: false` adds the queued items that are not in the running
+  render yet to it (`"joined": true`, `items` = the ones added). Each joined item renders the
+  project as it is at that call, after the items already waiting. With nothing new queued it is
+  refused ("a render is already in progress: nothing new is queued"); a joined item that would
+  write the file of an item still in the run is refused too, and nothing joins.
+- `renderQueue.pause` and `renderQueue.resume` hold and continue the running render: frames
+  in progress finish first, the file stays open, nothing new starts until resume, and the result
+  is the same as from a render that never paused. `renderQueue.stop` works while paused.
+  `renderQueue.list` says `paused`, `progress.paused` (asked) and `progress.held` (the worker
+  stands still), and each item in the run has `inRun`: `"rendering"` or `"waiting"`.
+- The item that renders cannot be removed, unticked or changed; a waiting item cannot be
+  changed, but removing or unticking it takes it out of the run, and moving it changes its
+  turn. Items outside the run change as always.
 - Other commands, including edits, run normally and change the project. They do not affect the
   running job, which keeps rendering its snapshot; to render an edit, render again after the
   job ends. Queue items are matched by id when the job reports their status, so an item removed

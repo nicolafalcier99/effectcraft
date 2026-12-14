@@ -26,6 +26,7 @@ use crate::a11y;
 use crate::theme::Tokens;
 use crate::widgets::check_label as mark;
 use crate::{EffectcraftApp, widgets};
+use effectcraft_engine::render_queue::RunPlace;
 
 const TOP_H: f32 = 74.0;
 const HEAD_H: f32 = 22.0;
@@ -500,10 +501,11 @@ struct RqView<'a> {
     available: &'a [OutputFormat],
 }
 
-/// Comps dragged from the Project over the panel: an outline while hovering, queued on release.
-fn queue_drop(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, p: &egui::Painter, rendering: bool, actions: &mut Vec<Action>) {
+/// Comps dragged from the Project over the panel: an outline while hovering, queued on release
+/// (also while a render runs here; not while a worker renders: `locked`).
+fn queue_drop(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, p: &egui::Painter, locked: bool, actions: &mut Vec<Action>) {
     let t = app.tokens;
-    if !rendering
+    if !locked
         && let Some(crate::panels::DragPayload::Item(id)) = egui::DragAndDrop::payload::<crate::panels::DragPayload>(ui.ctx()).as_deref()
         && app.session.project.comp(effectcraft_engine::project::ItemId(*id)).is_some()
         && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos))
@@ -528,7 +530,8 @@ fn queue_drop(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, p: &egui::Painter
 /// finish; between reports they count on from the last one, as a clock does, so a slow frame
 /// doesn't read as a stalled render (#2593).
 fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobState, now: f64) -> (f64, Option<f64>) {
-    let report = (pr.current, pr.done, pr.item_elapsed.to_bits());
+    // (A pause that holds or ends is a report too: the clock stands still while the worker does.)
+    let report = (pr.current, pr.done, pr.item_elapsed.to_bits(), pr.held);
     let since = ctx.data_mut(|d| {
         let seen = d.get_temp_mut_or_insert_with(egui::Id::unique("rq-progress-seen"), || (report, now));
         if seen.0 != report {
@@ -536,17 +539,55 @@ fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobSta
         }
         seen.1
     });
-    let dt = if pr.finished { 0.0 } else { (now - since).max(0.0) };
+    let dt = if pr.finished || pr.held { 0.0 } else { (now - since).max(0.0) };
     (pr.item_elapsed + dt, pr.remaining.map(|r| (r - dt).max(0.0)))
 }
 
-/// The Current Render strip inside `top`: title, elapsed / remaining time, Render, Stop, Notify
-/// and the progress bar.
+/// Settings ▸ Memory & CPU ▸ Render Threads as a drop-down left at `at` (its vertical centre):
+/// All, or 1 up to one less than the threads there are. It limits the threads that render
+/// frames, not an exact share of the processor; a change applies from the next batch of frames.
+fn render_threads(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: egui::Pos2, actions: &mut Vec<Action>) {
+    let t = app.tokens;
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let set = app.session.prefs.memory.render_threads();
+    let label = tr("Render Threads:");
+    let galley = p.layout_no_wrap(label.to_string(), Tokens::ui(11.5), t.text_dim);
+    p.galley(pos2(at.x, at.y - galley.size().y / 2.0), galley.clone(), t.text_dim);
+    let dd = Rect::from_min_size(pos2(at.x + galley.size().x + 6.0, at.y - 10.0), vec2(64.0, 20.0));
+    let all = tr("All");
+    let value = if set == 0 || set >= cores { all.to_string() } else { set.to_string() };
+    let id = egui::Id::unique("rq-threads");
+    let resp = widgets::dropdown_tip(
+        ui,
+        dd,
+        &value,
+        Some(tr("Limits the threads that render frames. Encoding and reading footage use their own threads. Not an exact share of the processor.")),
+        &t,
+        id,
+    );
+    a11y::combo_box(&resp, label.trim_end_matches(':'), &value, true);
+    if resp.clicked() {
+        widgets::open_popup(ui, id);
+    }
+    let options: Vec<String> = std::iter::once(all.to_string()).chain((1..cores).map(|n| n.to_string())).collect();
+    let current = if value == all { 0 } else { set };
+    if let Some(i) = widgets::popup_menu(ui, id, dd.left_bottom(), &options, Some(current)) {
+        if widgets::by_keyboard(ui) {
+            resp.request_focus();
+        }
+        actions.push(("prefs.set", json!({"key": "memory.renderThreads", "value": i})));
+    }
+    app.auto.add("renderQueue.threads", dd, &value);
+}
+
+/// The Current Render strip inside `top`: title, elapsed / remaining time, Render, Stop, Pause or
+/// Resume (while rendering), Notify and the progress bar.
 fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, top: Rect, rq: &RqView, actions: &mut Vec<Action>) {
     let t = app.tokens;
     let RqView { queue, progress, rendering, available } = *rq;
     let x0 = top.min.x + 12.0;
     p.text(pos2(x0, top.min.y + 16.0), Align2::LEFT_CENTER, tr("Current Render"), Tokens::semibold(12.5), t.text);
+    render_threads(app, ui, p, pos2(x0 + 130.0, top.min.y + 16.0), actions);
     let cur_item = progress.as_ref().and_then(|p| p.current).and_then(|id| queue.iter().find(|i| i.id == id));
     let cur_name = cur_item.and_then(|i| app.session.project.item(i.comp)).map(|i| i.name.clone());
     if let Some(pr) = &progress {
@@ -566,7 +607,8 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
     let bw = 76.0;
     let render_b = Rect::from_min_size(pos2(top.max.x - 12.0 - bw, top.min.y + 34.0), vec2(bw, 26.0));
     let stop_b = Rect::from_min_size(pos2(render_b.min.x - 8.0 - bw, render_b.min.y), vec2(bw, 26.0));
-    let can_render = !rendering && queue.iter().any(RenderQueueItem::is_queued) && !available.is_empty();
+    // While a render runs, Render adds the queued items that are not in it to it.
+    let can_render = app.session.is_enabled("renderQueue.render") && queue.iter().any(RenderQueueItem::is_queued) && !available.is_empty();
     let render_label = tr("Render");
     let render_resp = widgets::text_button(ui, render_b, render_label, can_render, &t, egui::Id::unique("rq-render"));
     a11y::button(&render_resp, render_label, can_render);
@@ -576,7 +618,10 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
     app.auto.add("renderQueue.render", render_b, "Render");
     // Notify (sound + notification when the queue finishes).
     let notify = app.session.project.render_prefs.notify;
-    let nb = Rect::from_min_size(pos2(render_b.min.x - 8.0 - 2.0 * bw - 8.0, render_b.min.y + 4.0), vec2(18.0, 18.0));
+    // Pause sits left of Stop while a render runs; Notify and the bar make room for it then.
+    let pause_b = Rect::from_min_size(pos2(stop_b.min.x - 8.0 - bw, render_b.min.y), vec2(bw, 26.0));
+    let room = if rendering { bw + 8.0 } else { 0.0 };
+    let nb = Rect::from_min_size(pos2(render_b.min.x - 8.0 - 2.0 * bw - 8.0 - room, render_b.min.y + 4.0), vec2(18.0, 18.0));
     let notify_resp = widgets::checkbox(ui, nb, notify, &t, egui::Id::unique("rq-notify"));
     a11y::check_box(&notify_resp, tr("Notify"), notify, true);
     if notify_resp.changed() {
@@ -589,6 +634,15 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
             actions.push(("renderQueue.stop", json!({})));
         }
         app.auto.add("renderQueue.stop", stop_b, "Stop");
+        // One button whose word is the state: Pause while it renders, Resume while it is paused.
+        let (id, label) = if app.session.render_paused() { ("renderQueue.resume", tr("Resume")) } else { ("renderQueue.pause", tr("Pause")) };
+        let on = app.session.is_enabled(id);
+        let resp = widgets::text_button(ui, pause_b, label, false, &t, egui::Id::unique("rq-pause"));
+        a11y::button(&resp, label, on);
+        if resp.clicked() && on {
+            actions.push((id, json!({})));
+        }
+        app.auto.add(id, pause_b, label);
     }
     // Progress bar.
     let bar = Rect::from_min_max(pos2(x0, render_b.min.y + 4.0), pos2(nb.min.x - 16.0, render_b.max.y - 4.0));
@@ -600,6 +654,9 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         p.rect_filled(fill, 3.0, t.accent);
     }
     let bar_text = match (&progress, &cur_name) {
+        (Some(pr), Some(n)) if rendering && pr.held => tr_args("Paused “{}”   {} / {} frames", &[n, &pr.done, &pr.total]),
+        (Some(pr), None) if rendering && pr.held => tr("Paused").to_string(),
+        (Some(pr), _) if rendering && pr.paused => tr("Pausing: frames in progress finish first").to_string(),
         (Some(pr), Some(n)) if rendering => format!("Rendering “{n}”   {} / {} frames", pr.done, pr.total),
         _ => {
             let n = queue.iter().filter(|i| i.is_queued()).count();
@@ -869,10 +926,16 @@ fn list_keys(
     on_row
 }
 
-/// An item's Status cell: its state, or the percentage while it is the one rendering.
-fn status_text(it: &RenderQueueItem, progress: Option<&effectcraft_engine::render_queue::JobState>, rendering: bool) -> String {
-    match progress.filter(|p| rendering && p.current == Some(it.id)) {
-        Some(pr) => format!("Rendering {:.0}%", if pr.total > 0 { pr.done as f64 * 100.0 / pr.total as f64 } else { 0.0 }),
+/// An item's Status cell: its state, the percentage while it is the one rendering (or paused),
+/// or Waiting while it is in the running render and has not started (`place`).
+fn status_text(it: &RenderQueueItem, progress: Option<&effectcraft_engine::render_queue::JobState>, rendering: bool, place: Option<RunPlace>) -> String {
+    // (A pause between two items holds after the first one finished: it shows its own status.)
+    match progress.filter(|p| rendering && p.current == Some(it.id) && place != Some(RunPlace::Waiting) && !(p.held && place.is_none())) {
+        Some(pr) => {
+            let pct = format!("{:.0}", if pr.total > 0 { pr.done as f64 * 100.0 / pr.total as f64 } else { 0.0 });
+            tr_args(if pr.held { "Paused {}%" } else { "Rendering {}%" }, &[&pct])
+        }
+        None if place == Some(RunPlace::Waiting) => tr("Waiting").to_string(),
         None => it.status.label().to_string(),
     }
 }
@@ -899,8 +962,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let available = app.session.exporter.as_ref().map(|e| e.formats()).unwrap_or_default();
     let mut actions: Vec<Action> = Vec::new();
     let rq = RqView { queue: &queue, progress: progress.as_ref(), rendering, available: &available };
+    // A render in a worker is not followed item by item: its queue stays locked.
+    let worker = app.session.worker_rendering();
     app.auto.add("renderQueue.drop", rect, "Drop compositions to queue");
-    queue_drop(app, ui, rect, &p, rendering, &mut actions);
+    queue_drop(app, ui, rect, &p, worker, &mut actions);
     let mut forms: Vec<(RenderQueueItem, String)> = Vec::new();
     let state_id = egui::Id::unique("rq-ui");
     let (mut open, mut selected): (Vec<u64>, Option<u64>) = ui.data(|d| d.get_temp(state_id).unwrap_or_default());
@@ -995,10 +1060,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         app.auto.add(&aid("twirl"), tw, "Twirl");
+        // While a render runs, the items outside it change as always; a waiting item can be
+        // unticked (it leaves the run) but not changed; the one rendering can do neither. A
+        // worker's render keeps every item as it is.
+        let place = app.session.run_place(it.id);
+        let fixed = worker || place.is_some();
+        let tick_fixed = worker || place == Some(RunPlace::Rendering);
         let cb = Rect::from_center_size(pos2(cx_render + 20.0, row.center().y), vec2(18.0, 18.0));
-        let cb_resp = ui.add_enabled_ui(!rendering, |ui| widgets::checkbox(ui, cb, it.render, &t, egui::Id::unique(("rq-cb", it.id)))).inner;
-        a11y::check_box(&cb_resp, &format!("{}: {name}", tr("Render")), it.render, !rendering);
-        if cb_resp.changed() && !rendering {
+        let cb_resp = ui.add_enabled_ui(!tick_fixed, |ui| widgets::checkbox(ui, cb, it.render, &t, egui::Id::unique(("rq-cb", it.id)))).inner;
+        a11y::check_box(&cb_resp, &format!("{}: {name}", tr("Render")), it.render, !tick_fixed);
+        if cb_resp.changed() && !tick_fixed {
             actions.push(("renderQueue.setRender", json!({"item": it.id, "render": !it.render})));
         }
         app.auto.add(&aid("render"), cb, if it.render { "Render: on" } else { "Render: off" });
@@ -1006,7 +1077,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         lp.rect_filled(Rect::from_center_size(pos2(cx_label + 6.0, row.center().y), vec2(10.0, 10.0)), 2.0, label_col);
         lp.text(pos2(cx_num + 2.0, row.center().y), Align2::LEFT_CENTER, n.to_string(), Tokens::ui(12.0), t.text_dim);
         lp.text(pos2(cx_name + 2.0, row.center().y), Align2::LEFT_CENTER, &name, Tokens::ui(12.0), t.text);
-        let status = status_text(it, progress.as_ref(), rendering);
+        let status = status_text(it, progress.as_ref(), rendering, place);
         let st_rect = Rect::from_min_size(pos2(cx_status, row.min.y), vec2(w_status, ROW_H));
         lp.text(pos2(cx_status + 2.0, row.center().y), Align2::LEFT_CENTER, &status, Tokens::ui(12.0), status_color(&t, &it.status));
         if let RenderStatus::Failed(e) = &it.status {
@@ -1039,8 +1110,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let did = egui::Id::unique(("rq-dd", it.id, sub));
             let shown: String = if summary.chars().count() > 31 { summary.chars().take(30).chain(std::iter::once('…')).collect() } else { summary.clone() };
             let dd_resp = widgets::dropdown(ui, dd, &shown, &t, did);
-            a11y::combo_box(&dd_resp, label.trim_end_matches(':'), &summary, !rendering);
-            if dd_resp.clicked() && !rendering {
+            a11y::combo_box(&dd_resp, label.trim_end_matches(':'), &summary, !fixed);
+            if dd_resp.clicked() && !fixed {
                 widgets::open_popup(ui, did);
             }
             let labels: Vec<String> = menu.iter().map(|(l, _)| l.clone()).collect();
@@ -1071,10 +1142,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     );
                     lp.text(pos2(dd.max.x + 14.0, r.center().y), Align2::LEFT_CENTER, info, Tokens::ui(11.0), t.text_faint);
                 }
-                log_dropdown(app, ui, &ItemRow { lp: &lp, list, r, n, rendering }, it, &mut actions);
+                log_dropdown(app, ui, &ItemRow { lp: &lp, list, r, n, rendering: fixed }, it, &mut actions);
                 continue;
             }
-            output_to(app, ui, &ItemRow { lp: &lp, list, r, n, rendering }, it, dd.max.x, &mut editing, &mut actions);
+            output_to(app, ui, &ItemRow { lp: &lp, list, r, n, rendering: fixed }, it, dd.max.x, &mut editing, &mut actions);
         }
     }
     let content = y + scroll.offset - list.min.y;
@@ -1088,7 +1159,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     let on_row = list_keys(app, &ctx, &queue, (&mut open, &mut selected), editing.is_none(), &tops, list.height());
 
-    delete_selected(app, ui, editing.is_none() && !rendering, on_row, &mut selected, &mut actions);
+    delete_selected(app, ui, editing.is_none() && !worker, on_row, &mut selected, &mut actions);
 
     // ---------------------------------------------------------- footer
     footer(&p, rect, &rq, &t);

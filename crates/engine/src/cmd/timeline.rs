@@ -151,6 +151,7 @@ fn prerender(
         caches: None,
         renderer: None,
         gpu_frames: None,
+        render_threads: None,
         cache_budget: Some(cx.cache_budget),
     };
     let r = exporter.export(&job, progress)?;

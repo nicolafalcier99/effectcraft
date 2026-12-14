@@ -234,6 +234,43 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
+/// Run `f` with its parallel work on at most `n` threads (Settings ▸ Memory & CPU ▸ Render
+/// Threads): inside a pool of `n` threads, made once and kept while the limit stays the same.
+/// `0`, a limit at or above the threads there are, or a pool that cannot be made (a browser
+/// without threads) run `f` where it is called, with no limit.
+pub(crate) fn limited<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
+    if n == 0 || n >= rayon::current_num_threads() {
+        return f();
+    }
+    match limited_pool(n) {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// The pool of [`limited`] with `n` threads: the last one made, or a new one when the limit
+/// changed (a job still in the old one keeps it until it is done).
+fn limited_pool(n: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    static POOL: Mutex<Option<(usize, std::sync::Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+    let mut slot = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((have, pool)) = slot.as_ref()
+        && *have == n
+    {
+        return Some(pool.clone());
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("export-render-{i}")).build() {
+        Ok(pool) => {
+            let pool = std::sync::Arc::new(pool);
+            *slot = Some((n, pool.clone()));
+            Some(pool)
+        }
+        Err(e) => {
+            log::warn!("render threads: no pool of {n} threads ({e}); rendering without a limit");
+            None
+        }
+    }
+}
+
 /// Threads that encode one batch of frames while the next renders ([`Cx::frames_beside`]).
 /// Their own pool: the encoder's parallel steps (colour conversion) would otherwise queue behind
 /// the render's work in the global pool. `None` where threads can't be started (a browser
@@ -592,8 +629,21 @@ impl<'a> Cx<'a> {
 
     /// `render` then `encode` over the frames `ks` on the job's compositor, results in `ks`
     /// order. The first call of a job that still has to choose its compositor measures both on
-    /// its first frames ([`Cx::probe`]) and keeps the faster one's.
+    /// its first frames ([`Cx::probe`]) and keeps the faster one's. With a thread limit
+    /// ([`crate::JobOptions::render_threads`], read once per call, so a change applies from the
+    /// next batch) the frames render on that many threads.
     fn render_frames<I: Send, T: Send>(
+        &self,
+        ks: Vec<u64>,
+        render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
+        encode: impl Fn(u64, I) -> T + Sync + Send,
+    ) -> Vec<T> {
+        let threads = self.job.options.render_threads.map_or(0, |n| n.load(std::sync::atomic::Ordering::Relaxed));
+        limited(threads, || self.render_frames_unlimited(ks, render, encode))
+    }
+
+    /// [`Cx::render_frames`] on the threads of the pool it is called in.
+    fn render_frames_unlimited<I: Send, T: Send>(
         &self,
         ks: Vec<u64>,
         render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
@@ -1647,6 +1697,54 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         now.fetch_sub(1, Ordering::SeqCst);
         k
+    }
+
+    /// A CPU job whose frames render with `threads` as its thread limit.
+    fn with_thread_limit<R>(threads: &AtomicUsize, f: impl FnOnce(&Cx) -> R) -> R {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let p = Project::default();
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: "/t/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { render_threads: Some(threads), ..Default::default() },
+        };
+        f(&Cx::new(&job))
+    }
+
+    #[test]
+    fn a_thread_limit_bounds_the_frames_rendering_at_once_and_a_change_applies_to_the_next_batch() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let limit = AtomicUsize::new(2);
+        with_thread_limit(&limit, |cx| {
+            let (now, max) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let out = pool.install(|| cx.render_frames((0..16).collect(), |k, _| track(&now, &max, k), |_, k| k));
+            assert_eq!(out, (0..16).collect::<Vec<_>>());
+            assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames at once with a limit of 2");
+            // Changed while the job runs: the next batch follows it.
+            limit.store(0, Ordering::SeqCst);
+            let (now, more) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            pool.install(|| cx.render_frames((16..32).collect(), |k, _| track(&now, &more, k), |_, k| k));
+            assert!(more.load(Ordering::SeqCst) > max.load(Ordering::SeqCst), "no limit renders more frames at once: {more:?} vs {max:?}");
+        });
+    }
+
+    #[test]
+    fn a_thread_limit_of_one_does_not_deadlock() {
+        let limit = AtomicUsize::new(1);
+        with_thread_limit(&limit, |cx| {
+            // Nested parallel work inside each frame, as the renderer has, on one thread.
+            let out = cx.render_frames((0..6).collect(), |k, _| (0..4u64).into_par_iter().map(|i| i + k).sum::<u64>(), |_, v| v);
+            assert_eq!(out, (0..6).map(|k| 6 + 4 * k).collect::<Vec<_>>());
+        });
     }
 
     #[test]

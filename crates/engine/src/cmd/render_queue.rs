@@ -16,17 +16,23 @@ use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p};
+use crate::render_queue::RunPlace;
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn can_add(s: &Session) -> std::result::Result<(), String> {
-    not_rendering(s)?;
+    queue_open(s)?;
     if s.comp_for_queue(&Value::Null).is_ok() { Ok(()) } else { Err("select or open a composition".into()) }
 }
 fn not_rendering(s: &Session) -> std::result::Result<(), String> {
     if s.is_rendering() { Err("the render queue is rendering".into()) } else { Ok(()) }
 }
+/// The queue can be changed: also while a render runs here (a change to an item in the run is
+/// refused by the command itself, see `editable`), not while a worker renders.
+fn queue_open(s: &Session) -> std::result::Result<(), String> {
+    if s.worker_rendering() { Err("the render queue is rendering".into()) } else { Ok(()) }
+}
 fn has_items(s: &Session) -> std::result::Result<(), String> {
-    not_rendering(s)?;
+    queue_open(s)?;
     if s.project.render_queue.is_empty() { Err("the render queue is empty".into()) } else { Ok(()) }
 }
 fn has_queued(s: &Session) -> std::result::Result<(), String> {
@@ -36,8 +42,29 @@ fn has_queued(s: &Session) -> std::result::Result<(), String> {
     }
     if s.project.render_queue.iter().any(RenderQueueItem::is_queued) { Ok(()) } else { Err("nothing is queued".into()) }
 }
+/// Render: something is queued, and while a render runs here, something that is not in it yet
+/// (it joins the run). A worker's render keeps the queue locked.
+fn can_render(s: &Session) -> std::result::Result<(), String> {
+    if !s.is_rendering() {
+        return has_queued(s);
+    }
+    if s.render_job.as_ref().is_some_and(|j| j.remote.is_some()) {
+        return not_rendering(s);
+    }
+    if s.project.render_queue.iter().any(|i| i.is_queued() && s.run_place(i.id).is_none()) {
+        Ok(())
+    } else {
+        Err("a render is already in progress: nothing new is queued".into())
+    }
+}
 fn rendering(s: &Session) -> std::result::Result<(), String> {
     if s.is_rendering() { Ok(()) } else { Err("not rendering".into()) }
+}
+fn can_pause(s: &Session) -> std::result::Result<(), String> {
+    s.can_pause_render(true)
+}
+fn can_resume(s: &Session) -> std::result::Result<(), String> {
+    s.can_pause_render(false)
 }
 
 /// Index of the item named by `item` (id) or `index` (1-based).
@@ -53,6 +80,24 @@ fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
         return Ok(0);
     }
     Err(bad(cmd, "pass `item` (id) or `index` (1-based)"))
+}
+
+/// Item `i` may be changed: it is not in the running render. Inside the command, not its gate:
+/// a call that names `item` skips the gate.
+fn editable(s: &Session, i: usize, cmd: &str) -> Result<()> {
+    match s.run_place(s.project.render_queue[i].id) {
+        Some(RunPlace::Rendering) => Err(bad(cmd, format!("item #{} is rendering: stop the render first", i + 1))),
+        Some(RunPlace::Waiting) => Err(bad(cmd, format!("item #{} is waiting in the running render: untick Render to change it", i + 1))),
+        None => Ok(()),
+    }
+}
+
+/// Item `i` is not the one rendering now (a waiting item may leave the run: remove, untick).
+fn not_the_rendering_item(s: &Session, i: usize, cmd: &str) -> Result<()> {
+    match s.run_place(s.project.render_queue[i].id) {
+        Some(RunPlace::Rendering) => editable(s, i, cmd),
+        _ => Ok(()),
+    }
 }
 
 fn time_p(p: &Value, k: &str) -> Option<Tick> {
@@ -578,6 +623,10 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("width".into(), json!(w));
         o.insert("height".into(), json!(h));
         o.insert("frames".into(), json!(frames));
+        // Its place in the running render, if it is in it (never saved).
+        if let Some(place) = s.run_place(it.id) {
+            o.insert("inRun".into(), json!(place.id()));
+        }
     }
     v
 }
@@ -630,8 +679,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(l) = enum_p(p, "log", "renderQueue.add", RenderLog::parse, "errorsOnly|plusSettings|plusPerFrameInfo")? {
         it.log = l;
     }
+    let floor = s.queue_id_floor();
     let id = s.edit("Add to Render Queue", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1;
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)
@@ -644,6 +694,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.remove")?;
+    not_the_rendering_item(s, i, "renderQueue.remove")?;
     s.edit("Remove from Render Queue", None, |proj, _| {
         proj.render_queue.remove(i);
         Ok(())
@@ -653,6 +704,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_render(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.setRender")?;
+    not_the_rendering_item(s, i, "renderQueue.setRender")?;
     let on = b_p(p, "render").unwrap_or(!s.project.render_queue[i].render);
     s.edit("Render Queue: Render", None, |proj, _| {
         let it = &mut proj.render_queue[i];
@@ -665,6 +717,7 @@ fn set_render(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_render_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.setRenderSettings")?;
+    editable(s, i, "renderQueue.setRenderSettings")?;
     let mut rs = s.project.render_queue[i].settings.clone();
     if !apply_settings(&mut rs, &s.project.render_templates, p, "renderQueue.setRenderSettings")? {
         return Err(bad("renderQueue.setRenderSettings", "nothing to change"));
@@ -680,6 +733,7 @@ fn set_render_settings(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.setOutputModule")?;
+    editable(s, i, "renderQueue.setOutputModule")?;
     let m = module_p(s, i, p, "renderQueue.setOutputModule")?;
     let mut om = module_ref(&s.project.render_queue[i], m).clone();
     let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule")?;
@@ -720,6 +774,7 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.setOutput")?;
+    editable(s, i, "renderQueue.setOutput")?;
     let version = version_p(p, "renderQueue.setOutput")?;
     let path = str_p(p, "path").or(str_p(p, "output"));
     if path.is_none() && version.is_none() {
@@ -758,9 +813,10 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_index(s, p, "renderQueue.duplicate")?;
+    let floor = s.queue_id_floor();
     let id = s.edit("Duplicate Render Item", None, |proj, _| {
         let mut it = proj.render_queue[i].clone();
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1;
         it.render = true;
         it.status = RenderStatus::Queued;
         it.started = None;
@@ -785,7 +841,7 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         log::warn!("{e}");
     }
     let queued: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
-    let ids = s.start_render(wait).map_err(EngineError::Other)?;
+    let (ids, joined) = s.start_or_join_render(wait).map_err(EngineError::Other)?;
     // Source refusals fail before the exporter starts. Report them just like encoding
     // failures, so CLI/MCP callers do not mistake a partly refused queue for full success.
     let items: Vec<Value> = s
@@ -796,11 +852,28 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
-    Ok(json!({"rendering": s.is_rendering(), "items": items}))
+    let mut v = json!({"rendering": s.is_rendering(), "items": items});
+    if joined {
+        // The items were added to the render that was running: the call did not wait for them.
+        v["joined"] = json!(true);
+    }
+    Ok(v)
 }
 
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"stopped": s.stop_render()}))
+}
+
+/// Pause the running render. The command refuses by itself too: a call that names an item
+/// skips the gate.
+fn pause(s: &mut Session, _: &Value) -> Result<Value> {
+    s.pause_render(true).map_err(EngineError::Other)?;
+    Ok(json!({"paused": true}))
+}
+
+fn resume(s: &mut Session, _: &Value) -> Result<Value> {
+    s.pause_render(false).map_err(EngineError::Other)?;
+    Ok(json!({"paused": false}))
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -810,7 +883,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         s.poll_render();
     }
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+    Ok(json!({"items": items, "rendering": s.is_rendering(), "paused": s.render_paused(), "progress": s.render_progress()}))
 }
 
 fn formats(s: &mut Session, _: &Value) -> Result<Value> {
@@ -856,6 +929,7 @@ fn item_or_last(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 /// encoded once more).
 fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     let i = item_or_last(s, p, "render.addOutputModule")?;
+    editable(s, i, "render.addOutputModule")?;
     let it = &s.project.render_queue[i];
     let n = it.extra_outputs.len() + 2;
     let mut om = it.output.clone();
@@ -896,8 +970,9 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
         s.avoid_sources(&mut it);
     }
     it.post_render = PostRenderAction::ImportAndReplace;
+    let floor = s.queue_id_floor();
     let id = s.edit("Pre-render", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1;
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)
@@ -937,6 +1012,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
         caches: None,
         renderer: None,
         gpu_frames: s.prefs.memory.gpu_frames(),
+        render_threads: None,
         cache_budget: Some(s.export_cache_budget()),
     };
     let r = exporter.export(&job, &mut |_, _| true).map_err(EngineError::Other)?;
@@ -1059,6 +1135,7 @@ fn set_template_default(s: &mut Session, p: &Value) -> Result<Value> {
 fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.applyTemplate";
     let i = item_index(s, p, C)?;
+    editable(s, i, C)?;
     let m = module_p(s, i, p, C)?;
     let t = s.project.render_templates.clone();
     let rs = match str_p(p, "renderSettings") {
@@ -1094,6 +1171,7 @@ fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_log(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.setLog";
     let i = item_index(s, p, C)?;
+    editable(s, i, C)?;
     let log = enum_p(p, "log", C, RenderLog::parse, "errorsOnly|plusSettings|plusPerFrameInfo")?.ok_or_else(|| bad(C, "pass `log`"))?;
     s.edit("Render Queue: Log", None, |proj, _| {
         proj.render_queue[i].log = log;
@@ -1178,8 +1256,18 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("render.saveCurrentPreview", "Save Current Preview...", ["Composition"], None, "{comp?, path}", has_comp, save_current_preview),
         cmd!("renderQueue.move", "Move in Render Queue", [], None, "{item?|index?, to: n (1-based)}", has_items, move_item),
         cmd!("renderQueue.duplicate", "Duplicate Render Item", [], None, "{item?|index?}", has_items, duplicate),
-        cmd!("renderQueue.render", "Render", [], None, "{wait?: bool (default true; the UI renders in the background)}", has_queued, render),
+        cmd!(
+            "renderQueue.render",
+            "Render",
+            [],
+            None,
+            "{wait?: bool (default true; the UI renders in the background; false while a render runs adds the new queued items to it)}",
+            can_render,
+            render
+        ),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
+        cmd!("renderQueue.pause", "Pause Rendering", [], None, "{}", can_pause, pause),
+        cmd!("renderQueue.resume", "Resume Rendering", [], None, "{}", can_resume, resume),
         query!("renderQueue.list", "Render Queue Items", "{}", list),
         query!("renderQueue.templates", "Render Templates", "{}", templates),
         cmd!(

@@ -46,6 +46,10 @@ pub struct ExportJob<'a> {
     pub renderer: Option<&'a Mutex<Option<effectcraft_render::Backend>>>,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, `None` for Auto.
     pub gpu_frames: Option<usize>,
+    /// Settings ▸ Memory & CPU ▸ Render Threads, as it is now (the session updates it while
+    /// the job runs; the exporter reads it before each batch of frames). `0` or `None`: every
+    /// thread.
+    pub render_threads: Option<&'a std::sync::atomic::AtomicUsize>,
     /// What each of a one-off export's own two layer caches may hold
     /// ([`Session::export_cache_budget`], #3941); `None`: the exporter's default.
     pub cache_budget: Option<usize>,
@@ -152,6 +156,12 @@ pub struct JobState {
     pub items_done: usize,
     pub items_total: usize,
     pub finished: bool,
+    /// A pause is asked ([`Session::pause_render`]). The frames in progress finish first.
+    #[serde(default)]
+    pub paused: bool,
+    /// The worker stands still: no frame is being rendered or encoded.
+    #[serde(default)]
+    pub held: bool,
 }
 
 /// Per-item status changes from the job thread, applied to the project by `poll_render`.
@@ -176,10 +186,77 @@ pub enum ItemUpdate {
 #[derive(Default)]
 pub struct JobShared {
     pub cancel: AtomicBool,
+    /// A pause is asked: the worker starts no new batch of frames while it is set (it is
+    /// [`JobState::paused`], read without the lock).
+    pause: AtomicBool,
     pub state: Mutex<JobState>,
     pub updates: Mutex<Vec<ItemUpdate>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
     reply: Mutex<Option<RenderReply>>,
+    /// The items of this run that are not finished. Items join it while it runs
+    /// ([`Session::start_or_join_render`]).
+    pub(crate) waiting: Mutex<Waiting>,
+    /// Settings ▸ Memory & CPU ▸ Render Threads for this run's exports: set when the job
+    /// starts and again at every poll, so a change applies while it runs.
+    pub threads: std::sync::atomic::AtomicUsize,
+}
+
+/// One queue item of a run: the project as it was when Render was pressed for it, and what it
+/// writes (one output per output module and segment, see [`Session::segments`]).
+#[derive(Clone)]
+pub(crate) struct RunEntry {
+    project: Arc<Project>,
+    modules: Vec<(RenderQueueItem, String)>,
+}
+
+impl RunEntry {
+    fn id(&self) -> Option<u64> {
+        self.modules.first().map(|(item, _)| item.id)
+    }
+}
+
+/// The items of a running render that are not finished.
+#[derive(Default)]
+pub(crate) struct Waiting {
+    /// Not started yet, in the order they render.
+    queue: std::collections::VecDeque<RunEntry>,
+    /// The one that renders now.
+    current: Option<RunEntry>,
+    /// The worker found nothing left and is ending: nothing can join this run any more.
+    pub(crate) closed: bool,
+    /// The highest item id that was ever in this run ([`Session::queue_id_floor`]).
+    top: u64,
+}
+
+impl Waiting {
+    /// Add `items` after the waiting ones, each with `project`, the project as it was at its
+    /// Render press.
+    fn push(&mut self, project: &Arc<Project>, items: Vec<Vec<(RenderQueueItem, String)>>) {
+        for modules in items.into_iter().filter(|modules| !modules.is_empty()) {
+            let entry = RunEntry { project: project.clone(), modules };
+            self.top = self.top.max(entry.id().unwrap_or(0));
+            self.queue.push_back(entry);
+        }
+    }
+}
+
+/// Where a queue item is in the running render ([`Session::run_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunPlace {
+    /// It renders now.
+    Rendering,
+    /// It starts after the items before it.
+    Waiting,
+}
+
+impl RunPlace {
+    /// The `inRun` value of `renderQueue.list`.
+    pub fn id(self) -> &'static str {
+        match self {
+            RunPlace::Rendering => "rendering",
+            RunPlace::Waiting => "waiting",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -243,6 +320,57 @@ impl JobShared {
 
     pub fn snapshot(&self) -> JobState {
         lock(&self.state).clone()
+    }
+
+    /// Where `item` is in this run; `None`: not in it (never was, or finished).
+    fn place(&self, item: u64) -> Option<RunPlace> {
+        let q = lock(&self.waiting);
+        if q.current.as_ref().and_then(RunEntry::id) == Some(item) {
+            Some(RunPlace::Rendering)
+        } else if q.queue.iter().any(|e| e.id() == Some(item)) {
+            Some(RunPlace::Waiting)
+        } else {
+            None
+        }
+    }
+
+    /// The outputs of the items still in this run: the one rendering, then the waiting ones.
+    fn run_outputs(&self) -> Vec<Vec<(RenderQueueItem, String)>> {
+        let q = lock(&self.waiting);
+        q.current.iter().chain(q.queue.iter()).map(|e| e.modules.clone()).collect()
+    }
+
+    /// Make the waiting items follow the queue: an item that is gone (removed, or undone) or
+    /// unticked leaves the run, and the others render in the order of the list.
+    fn sync(&self, queue: &[RenderQueueItem]) {
+        let mut q = lock(&self.waiting);
+        let before = q.queue.len();
+        let place = |e: &RunEntry| e.id().and_then(|id| queue.iter().position(|i| i.id == id && i.render));
+        q.queue.retain(|e| place(e).is_some());
+        let mut entries: Vec<RunEntry> = q.queue.drain(..).collect();
+        entries.sort_by_key(|e| place(e).unwrap_or(usize::MAX));
+        q.queue.extend(entries);
+        let dropped = before - q.queue.len();
+        if dropped > 0 {
+            let mut state = lock(&self.state);
+            state.items_total = state.items_total.saturating_sub(dropped);
+        }
+    }
+
+    /// Close the run after its worker died: the ids of the items it leaves unfinished.
+    fn abandon(&self) -> Vec<u64> {
+        let mut q = lock(&self.waiting);
+        q.closed = true;
+        let current = q.current.take();
+        current.iter().chain(q.queue.iter()).filter_map(RunEntry::id).collect()
+    }
+
+    /// The job is over (`state` is this job's, locked): a pause that was asked ends with it.
+    fn end(&self, state: &mut JobState) {
+        state.finished = true;
+        state.paused = false;
+        state.held = false;
+        self.pause.store(false, Ordering::Relaxed);
     }
 }
 
@@ -382,6 +510,39 @@ fn unix_now() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// How often a paused worker looks whether it may go on, or must stop.
+#[cfg(not(target_arch = "wasm32"))]
+const PAUSE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Stand still while a pause is asked and the render is not stopped; the seconds this took.
+/// Called between batches of frames and between items, when no frame is being rendered or
+/// encoded. A flag and a short sleep, not a condition variable: the stop paths set `cancel`
+/// without waking anybody.
+fn hold_while_paused(shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) -> f64 {
+    let asked = || shared.pause.load(Ordering::Relaxed) && !shared.cancel.load(Ordering::Relaxed);
+    if !asked() {
+        return 0.0;
+    }
+    // (a browser cannot sleep on its thread; a render there is never paused)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = notify;
+        0.0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t = web_time::Instant::now();
+        lock(&shared.state).held = true;
+        notify(shared);
+        while asked() {
+            std::thread::sleep(PAUSE_POLL);
+        }
+        lock(&shared.state).held = false;
+        notify(shared);
+        t.elapsed().as_secs_f64()
+    }
+}
+
 /// Render `items` with the session's footage, expressions and GPU (a worker's render). A
 /// future: with deferred GPU readbacks (a browser job worker) each frame awaits the device
 /// between its passes.
@@ -407,21 +568,49 @@ pub(crate) async fn run_items(
     run_work(work, shared, notify).await;
 }
 
-async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
+async fn run_work(mut w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
     let t0 = web_time::Instant::now();
+    // Seconds the worker stood still (a pause): not part of the elapsed and render times.
+    let mut waited = 0.0;
     {
-        let mut s = lock(&shared.state);
-        s.items_total = w.items.len();
+        // The items wait in the job, where a later Render press adds more while this runs. (A
+        // render started here put them there already, before its worker started.)
+        let mut q = lock(&shared.waiting);
+        q.push(&w.project, std::mem::take(&mut w.items));
+        lock(&shared.state).items_total = q.queue.len();
     }
-    let caches = RunCaches::new(w.cache_budget);
+    // The run's layer caches belong to one picture of the project: an item that joined with a
+    // later one starts with fresh caches.
+    let mut caches = RunCaches::new(w.cache_budget);
+    let mut cached = w.project.clone();
     let _run_end = RunEnd(w.accel.as_deref());
-    for (k, modules) in w.items.iter().enumerate() {
-        let Some((item, _)) = modules.first() else { continue };
+    let mut k = 0;
+    loop {
+        // A pause asked during the last frames of an item holds here, before the next one starts.
+        if !lock(&shared.waiting).queue.is_empty() {
+            waited += hold_while_paused(shared, notify);
+        }
+        let entry = {
+            let mut q = lock(&shared.waiting);
+            let next = q.queue.pop_front();
+            q.closed = next.is_none();
+            q.current = next.clone();
+            next
+        };
+        let Some(entry) = entry else { break };
+        let Some((item, _)) = entry.modules.first() else { continue };
+        let project = &entry.project;
         if shared.cancel.load(Ordering::Relaxed) {
             lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
+            k += 1;
             continue;
         }
+        if !Arc::ptr_eq(project, &cached) {
+            caches = RunCaches::new(w.cache_budget);
+            cached = project.clone();
+        }
         let t1 = web_time::Instant::now();
+        let mut item_waited = 0.0;
         lock(&shared.updates).push(ItemUpdate::Started { id: item.id, unix: unix_now() });
         {
             let mut s = lock(&shared.state);
@@ -436,11 +625,11 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
-        for (mi, (mitem, path)) in modules.iter().enumerate() {
-            let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
-            let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
+        for (mi, (mitem, path)) in entry.modules.iter().enumerate() {
+            let name = project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
+            let index = project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
             let job = ExportJob {
-                project: &w.project,
+                project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
                 accel: w.accel.as_deref(),
@@ -452,6 +641,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 caches: Some(&caches),
                 renderer: Some(&renderer),
                 gpu_frames: w.gpu_frames,
+                render_threads: Some(&shared.threads),
                 cache_budget: Some(w.cache_budget),
             };
             let rr = w
@@ -461,11 +651,19 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                         let mut s = lock(&shared.state);
                         s.done = done;
                         s.total = total;
-                        s.elapsed = t0.elapsed().as_secs_f64();
-                        s.item_elapsed = t1.elapsed().as_secs_f64();
+                        s.elapsed = (t0.elapsed().as_secs_f64() - waited).max(0.0);
+                        s.item_elapsed = (t1.elapsed().as_secs_f64() - item_waited).max(0.0);
                         s.remaining = (done > 0).then(|| s.item_elapsed / done as f64 * total.saturating_sub(done) as f64);
                     }
                     notify(shared);
+                    // The exporter reports between batches of frames: nothing is being rendered
+                    // or encoded now, so a pause holds here and the next batch is the same batch
+                    // after it. After the last frames the file is finished instead.
+                    if done < total {
+                        let held = hold_while_paused(shared, notify);
+                        waited += held;
+                        item_waited += held;
+                    }
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
@@ -480,7 +678,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 }
             }
         }
-        let seconds = t1.elapsed().as_secs_f64();
+        let seconds = (t1.elapsed().as_secs_f64() - item_waited).max(0.0);
         let up = match r {
             Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), timing: res.timing },
             Err(e) if e == CANCELLED => ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, timing: None },
@@ -490,13 +688,15 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
         };
         lock(&shared.updates).push(up);
+        lock(&shared.waiting).current = None;
+        k += 1;
         notify(shared);
     }
     let mut s = lock(&shared.state);
-    s.items_done = w.items.len();
+    s.items_done = k;
     s.current = None;
-    s.elapsed = t0.elapsed().as_secs_f64();
-    s.finished = true;
+    s.elapsed = (t0.elapsed().as_secs_f64() - waited).max(0.0);
+    shared.end(&mut s);
 }
 
 impl Session {
@@ -683,6 +883,79 @@ impl Session {
         self.render_job.as_ref().map(|j| j.shared.snapshot())
     }
 
+    /// Where the queue item `item` is in the running render: `None` when it is not in it, when
+    /// no render runs here (a worker's render is not followed item by item) and once the job is
+    /// finished. Read from the job, never from the item's saved status: undo brings old statuses
+    /// back, and a finished job that was not polled yet holds nothing.
+    pub fn run_place(&self, item: u64) -> Option<RunPlace> {
+        let job = self.render_job.as_ref().filter(|j| j.remote.is_none() && !j.is_finished())?;
+        job.shared.place(item)
+    }
+
+    /// Whether a render runs in a worker ([`crate::offload`]): it is not followed item by item,
+    /// so its queue stays locked.
+    pub fn worker_rendering(&self) -> bool {
+        self.render_job.as_ref().is_some_and(|j| j.remote.is_some() && !j.is_finished())
+    }
+
+    /// Make the running render follow the queue (called on every project change: remove,
+    /// untick, move and undo all come here): see `JobShared::sync`.
+    pub(crate) fn sync_run(&self) {
+        if let Some(job) = self.render_job.as_ref().filter(|j| j.remote.is_none() && !j.is_finished()) {
+            job.shared.sync(&self.project.render_queue);
+        }
+    }
+
+    /// Whether a pause is asked of the running render ([`Session::pause_render`]).
+    pub fn render_paused(&self) -> bool {
+        self.render_job.as_ref().is_some_and(|j| {
+            let state = lock(&j.shared.state);
+            state.paused && !state.finished
+        })
+    }
+
+    /// No new queue item may have an id at or below this: the highest id in the render job that
+    /// is not polled yet (`0` when there is none). An item can leave the list while it renders
+    /// (undo of its add, deleting its composition); a new item with its id would show that
+    /// render's progress, be locked, and end with its status.
+    pub(crate) fn queue_id_floor(&self) -> u64 {
+        let Some(job) = &self.render_job else { return 0 };
+        let remote = job.remote.as_ref().and_then(|r| r.ids.iter().copied().max()).unwrap_or(0);
+        lock(&job.shared.waiting).top.max(remote)
+    }
+
+    /// Whether the running render can be paused (`pause`) or resumed now, and why not.
+    pub fn can_pause_render(&self, pause: bool) -> Result<(), String> {
+        let Some(job) = self.render_job.as_ref().filter(|j| !j.is_finished()) else { return Err("not rendering".into()) };
+        if job.remote.is_some() || cfg!(target_arch = "wasm32") {
+            return Err("a render in a worker cannot be paused".into());
+        }
+        match (pause, lock(&job.shared.state).paused) {
+            (true, true) => Err("the render is already paused".into()),
+            (false, false) => Err("the render is not paused".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Pause the running render, or resume it. A paused render starts no new batch of frames:
+    /// the frames in progress finish (then [`JobState::held`] is set), the file stays open, and
+    /// no waiting item starts. Resume goes on with the next frame. Stop works while paused.
+    pub fn pause_render(&mut self, pause: bool) -> Result<(), String> {
+        self.can_pause_render(pause)?;
+        let Some(job) = &self.render_job else { return Err("not rendering".into()) };
+        {
+            // Under the state's lock, as the worker's end is: a pause never outlives its job.
+            let mut state = lock(&job.shared.state);
+            if state.finished {
+                return Err("not rendering".into());
+            }
+            state.paused = pause;
+            job.shared.pause.store(pause, Ordering::Relaxed);
+        }
+        self.toast(if pause { "Render paused" } else { "Render resumed" });
+        Ok(())
+    }
+
     /// The (item, resolved output path) of each output of `it`: one per output module and, with
     /// Segment Sequences / Segment Movie Files, per segment. `formats`: the ones that can be
     /// written (`None`: all). Fails with the status the item gets instead.
@@ -735,25 +1008,93 @@ impl Session {
     /// Start rendering every queued item, refusing outputs that replace footage, proxies or
     /// the project file. Other existing outputs keep the exporter's usual replacement policy.
     /// `wait`: block until done, otherwise render in the background and poll regularly.
+    /// While a render runs here, the queued items that are not in it join it instead
+    /// ([`Session::start_or_join_render`]).
     pub fn start_render(&mut self, wait: bool) -> Result<Vec<u64>, String> {
-        let offload = self.offload.clone().filter(|_| !wait);
-        let wait = wait || (cfg!(target_arch = "wasm32") && offload.is_none());
-        if self.is_rendering() {
-            return Err("a render is already in progress".into());
+        self.start_or_join_render(wait).map(|(ids, _)| ids)
+    }
+
+    /// [`Session::start_render`], and whether the items joined a render that was running
+    /// already: they start after the items waiting in it, each with the project as it is now
+    /// (the rule of every Render press), and the call does not wait for them.
+    pub fn start_or_join_render(&mut self, wait: bool) -> Result<(Vec<u64>, bool), String> {
+        if self.is_rendering()
+            && let Some(ids) = self.join_render(wait)?
+        {
+            return Ok((ids, true));
         }
+        self.start_new_render(wait).map(|ids| (ids, false))
+    }
+
+    /// Add the queued items that are not in the running render to it. `Ok(None)`: no render
+    /// runs any more, so the caller starts one.
+    fn join_render(&mut self, wait: bool) -> Result<Option<Vec<u64>>, String> {
+        const BUSY: &str = "a render is already in progress";
         self.poll_render();
+        if self.render_ending() {
+            return Ok(None);
+        }
+        let Some(job) = self.render_job.as_ref().filter(|j| !j.is_finished()) else { return Ok(None) };
+        // A worker's render keeps the queue locked. A script waits for the render it starts:
+        // joined to the user's run it would hold the window until that run ends.
+        if job.remote.is_some() || self.running_for_script() {
+            return Err(BUSY.into());
+        }
+        if wait {
+            return Err(format!("{BUSY}; pass wait: false to add the queued items to it"));
+        }
+        let shared = job.shared.clone();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
-        let formats = exporter.formats();
-        let (mut items, mut problems) = self.queued_outputs(&formats);
-        // Why an item cannot start at all, for the reply when nothing else renders.
-        let cannot_start = problems.iter().find_map(|(_, status)| if let RenderStatus::Failed(reason) = status { Some(reason.clone()) } else { None });
+        let in_run = shared.run_outputs();
+        let has = |id: u64| in_run.iter().any(|modules| modules.first().is_some_and(|(item, _)| item.id == id));
+        let (mut items, mut problems) = self.queued_outputs(&exporter.formats());
+        items.retain(|modules| modules.first().is_some_and(|(item, _)| !has(item.id)));
+        problems.retain(|(id, _)| !has(*id));
         let refused = self.check_outputs(&items);
-        // Two outputs of this job on one file: the render would replace its own output, so it is
-        // refused before anything is written (the items refused above take no part).
-        if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
-            return Err(refusal);
+        // A new item may not write a file that an item still in the run writes.
+        let all: Vec<Vec<(RenderQueueItem, String)>> = in_run.iter().chain(items.iter()).cloned().collect();
+        if let Some(first) = self.duplicate_outputs(&all, &refused)?.first() {
+            return Err(format!("{}. Nothing was added to the running render", first.reason()));
         }
         items.retain(|modules| modules.first().is_none_or(|(it, _)| !refused.iter().any(|r| r.item == it.id)));
+        let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
+        if !ids.is_empty() {
+            let mut q = lock(&shared.waiting);
+            if q.closed {
+                // The worker ended its run while the items were checked: a new run renders them.
+                drop(q);
+                self.render_ending();
+                return Ok(None);
+            }
+            q.push(&self.project, items);
+            lock(&shared.state).items_total += ids.len();
+        }
+        self.mark_not_rendered(problems, &refused);
+        if ids.is_empty() {
+            return Err(match refused.as_slice() {
+                [] => format!("{BUSY}: nothing new is queued"),
+                [only] => only.reason.clone(),
+                [first, ..] => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+            });
+        }
+        Ok(Some(ids))
+    }
+
+    /// Whether the local render was closing (its worker found nothing left to render): then wait
+    /// for its end and take its results, so a new run can start.
+    fn render_ending(&mut self) -> bool {
+        let Some(job) = self.render_job.as_mut().filter(|j| j.remote.is_none()) else { return false };
+        if !lock(&job.shared.waiting).closed {
+            return false;
+        }
+        job.wait();
+        self.poll_render();
+        true
+    }
+
+    /// Give the queued items that cannot render their status (`problems`, and the `refused`
+    /// ones), and say which were refused.
+    fn mark_not_rendered(&mut self, mut problems: Vec<(u64, RenderStatus)>, refused: &[crate::output_guard::Refused]) {
         problems.extend(refused.iter().map(|r| (r.item, RenderStatus::Failed(r.reason.clone()))));
         if !problems.is_empty() {
             let p = Arc::make_mut(&mut self.project);
@@ -772,6 +1113,29 @@ impl Session {
             };
             self.events.push(Event::Toast { message, error: true });
         }
+    }
+
+    /// Start a render of every queued item (no render runs).
+    fn start_new_render(&mut self, wait: bool) -> Result<Vec<u64>, String> {
+        let offload = self.offload.clone().filter(|_| !wait);
+        let wait = wait || (cfg!(target_arch = "wasm32") && offload.is_none());
+        if self.is_rendering() {
+            return Err("a render is already in progress".into());
+        }
+        self.poll_render();
+        let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
+        let formats = exporter.formats();
+        let (mut items, problems) = self.queued_outputs(&formats);
+        // Why an item cannot start at all, for the reply when nothing else renders.
+        let cannot_start = problems.iter().find_map(|(_, status)| if let RenderStatus::Failed(reason) = status { Some(reason.clone()) } else { None });
+        let refused = self.check_outputs(&items);
+        // Two outputs of this job on one file: the render would replace its own output, so it is
+        // refused before anything is written (the items refused above take no part).
+        if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
+            return Err(refusal);
+        }
+        items.retain(|modules| modules.first().is_none_or(|(it, _)| !refused.iter().any(|r| r.item == it.id)));
+        self.mark_not_rendered(problems, &refused);
         if items.is_empty() {
             return Err(match refused.as_slice() {
                 [] => cannot_start.unwrap_or_else(|| "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into()),
@@ -796,7 +1160,7 @@ impl Session {
             self.poll_render();
             return Ok(ids);
         }
-        let work = Work {
+        let mut work = Work {
             project: self.project.clone(),
             footage: self.footage.clone(),
             expr: self.expr.clone(),
@@ -809,6 +1173,12 @@ impl Session {
             cache_budget: self.export_cache_budget(),
         };
         let shared = Arc::new(JobShared::default());
+        // The limit a render starts with (also one that blocks, which nobody polls).
+        shared.threads.store(self.prefs.memory.render_threads(), Ordering::Relaxed);
+        // The items are in the run before this returns: a Render press right after this one
+        // (before the worker thread has started) must not find them outside it and add them again.
+        lock(&shared.waiting).push(&work.project, std::mem::take(&mut work.items));
+        lock(&shared.state).items_total = ids.len();
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));
             self.render_job = Some(RenderJob { shared, thread: None, remote: None });
@@ -817,14 +1187,15 @@ impl Session {
             let thread = std::thread::Builder::new()
                 .name("render-queue".into())
                 .spawn(move || {
-                    let pending: Vec<u64> = work.items.iter().filter_map(|modules| modules.first().map(|(item, _)| item.id)).collect();
                     if let Err(error) = crate::guard::guarded("render worker", || {
                         effectcraft_render::passes::block_on(run_work(work, &sh, &mut |_| {}));
                         Ok(())
                     }) {
-                        let completed = lock(&sh.state).items_done;
+                        // The item that was rendering and the ones that waited (also those that
+                        // joined later) fail with the worker.
+                        let pending = sh.abandon();
                         let mut updates = lock(&sh.updates);
-                        for id in pending.into_iter().skip(completed) {
+                        for id in pending {
                             if !updates.iter().any(|u| matches!(u, ItemUpdate::Finished { id: done, .. } if *done == id)) {
                                 updates.push(ItemUpdate::Finished {
                                     id,
@@ -835,7 +1206,8 @@ impl Session {
                                 });
                             }
                         }
-                        lock(&sh.state).finished = true;
+                        drop(updates);
+                        sh.end(&mut lock(&sh.state));
                     }
                 })
                 .map_err(|e| e.to_string())?;
@@ -886,6 +1258,8 @@ impl Session {
     pub fn poll_render(&mut self) -> bool {
         self.drain_remote_render();
         let Some(job) = &self.render_job else { return false };
+        // Settings ▸ Memory & CPU ▸ Render Threads changed while it renders: the next batch follows.
+        job.shared.threads.store(self.prefs.memory.render_threads(), Ordering::Relaxed);
         // Observe completion before draining updates so a worker finishing between the two
         // reads cannot leave its final item statuses behind when this job is removed.
         let finished = job.is_finished();
