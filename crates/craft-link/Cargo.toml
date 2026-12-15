@@ -1,0 +1,14 @@
+[package]
+name = "craft-link"
+description = "Dynamic Link between FilmCraft and EffectCraft: the wire protocol, link files, the client and the server loop. The same source lives in both applications."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

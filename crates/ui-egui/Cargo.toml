@@ -50,6 +50,8 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Floating panels open in OS windows of their own on desktop; the web keeps them in the page.
 craft-ui = { workspace = true }
+# Craft Link: the worker that sees a linked FilmCraft project being saved (`app/frame.rs`).
+effectcraft-link = { workspace = true }
 craft-update = { workspace = true }
 # Waits for the display pass's error scopes (immediately ready on native wgpu).
 pollster = { workspace = true }

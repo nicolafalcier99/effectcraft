@@ -107,6 +107,10 @@ impl EffectcraftApp {
             gpu_failure_applied: None,
             footage_watcher: None,
             footage_watch_key: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            link_watcher: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            link_watch_revision: None,
             lut_watcher: None,
             lut_generation: effectcraft_engine::lut_reload::generation(),
             purges: 0,

@@ -81,6 +81,8 @@ pub struct DialogState {
     pub delete_template: Option<(String, String)>,
     /// The Save as Preset dialog: the pane and the typed name.
     pub save_preset: super::view_presets::SaveDraft,
+    /// Import FilmCraft Sequence: the project picked and its sequences.
+    pub craft_link: super::craft_link::ImportState,
 }
 
 pub fn open_new_comp(app: &mut EffectcraftApp) {
@@ -331,6 +333,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::GradientEditor => super::gradient_editor::show(app, ctx, &t),
         Dialog::DeleteTemplate => super::templates::show_delete(app, ctx, &t),
         Dialog::SavePreset => super::view_presets::save_dialog(app, ctx, &t),
+        Dialog::CraftLinkImport => super::craft_link::show(app, ctx, &t),
     }
 }
 

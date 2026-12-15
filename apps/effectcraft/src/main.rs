@@ -11,6 +11,9 @@
 //! see `effectcraft_ui_egui::control` for the methods. An app started for an agent opens without
 //! taking keyboard focus and skips crash recovery, the Home screen (unless `--home`) and the
 //! startup update check.
+//!
+//! `effectcraft --link-serve` is the Craft Link helper FilmCraft starts: no window, requests on
+//! standard input, answers on standard output (`link_serve`). Not meant to be started by hand.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -29,6 +32,7 @@ mod crash_report;
 mod diagnostic_state;
 mod launch_guard;
 mod launch_profile;
+mod link_serve;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod nightly_session;
@@ -321,6 +325,15 @@ fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
 /// Builds the session, loads settings, plugins, the requested project/media and the optional control server, then
 /// reports startup failure through `startup_failed`. Returns the event loop's result.
 fn main() -> eframe::Result {
+    // Craft Link helper (started by FilmCraft): no window, no launch profile, no log file, no crash
+    // reporter, no settings, no update check, no control port. Standard output carries only the
+    // link's answers, so this is before anything that could print or start.
+    if link_serve::wanted(std::env::args_os().skip(1)) {
+        if link_serve::run() != std::process::ExitCode::SUCCESS {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // This program's own crash-reporter helper re-runs it with no profile tokens, so its mode is
     // answered before the launch-profile bootstrap, which would refuse it as a bare Nightly start
     // (a dialog, a 3 s readiness timeout and no crash reporting on every launch).

@@ -456,7 +456,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // Effects projects, refused when parts of them cannot come over. The app asks about those
     // before it gets here (`panels::aep_losses`); a script or agent gets the refusal.
     let (project_paths, paths): (Vec<String>, Vec<String>) = paths.into_iter().partition(|x| super::import_project::is_project_path(x));
-    let (aep_paths, mut paths): (Vec<String>, Vec<String>) = paths.into_iter().partition(|x| super::is_aep_path(x));
+    let (aep_paths, paths): (Vec<String>, Vec<String>) = paths.into_iter().partition(|x| super::is_aep_path(x));
     let mut projects = vec![];
     for path in project_paths {
         match s.execute("file.importProject", json!({"path": path})) {
@@ -475,6 +475,12 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
             Err(e) => errors.push(format!("{path}: {e}")),
         }
     }
+    // A FilmCraft project is not footage: it goes to the Craft Link import (a dynamic link),
+    // which brings its sequences in as linked footage. What that command imported at once is
+    // part of this import's result; a background import leaves FilmCraft to a job of its own,
+    // which reports when it is done.
+    let (filmcraft_paths, mut paths): (Vec<String>, Vec<String>) = paths.into_iter().partition(|x| is_filmcraft_project_path(x));
+    link_filmcraft_projects(s, filmcraft_paths, b_p(p, "background").unwrap_or(false), &mut items, &mut errors);
     if let Some(retain) = retain {
         let mut rest = vec![];
         for path in paths {
@@ -621,12 +627,43 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
     Ok(out)
 }
 
+/// The command File ▸ Import hands a FilmCraft project to: File ▸ Craft Link ▸ Import FilmCraft
+/// Sequence…, with the file as `project` (see `cmd/craft_link.rs`).
+const CRAFT_LINK_IMPORT: &str = "link.importSequence";
+
+/// Whether `path` names a FilmCraft project (`.fcproj`): imported through Craft Link, not as
+/// footage.
+fn is_filmcraft_project_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fcproj"))
+}
+
+/// Hand each FilmCraft project of an import to the Craft Link import ([`CRAFT_LINK_IMPORT`]). The
+/// footage it made at once joins `items`; what went wrong joins `errors`, the file's name in
+/// front. With `background` nothing joins `items`: the command's own job adds the footage.
+fn link_filmcraft_projects(s: &mut Session, projects: Vec<String>, background: bool, items: &mut Vec<u64>, errors: &mut Vec<String>) {
+    for path in projects {
+        // (`project` is the command's name for the file; `path` is the key a file dialog fills.)
+        match s.execute(CRAFT_LINK_IMPORT, json!({"project": path, "path": path, "background": background})) {
+            Ok(r) => {
+                items.extend(r.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64));
+                // A sequence that could not be linked while others were: the command names its file.
+                errors.extend(r.get("errors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+            }
+            Err(EngineError::UnknownCommand(_)) => errors.push(format!("{path}: a FilmCraft project imports through Craft Link, which this build lacks")),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+    }
+}
+
 /// Whether a file format states how its alpha is stored (PNG, GIF, WebP and PSD are straight by
-/// definition, OpenEXR premultiplied); TGA, TIFF and movies with alpha don't.
+/// definition, OpenEXR premultiplied); TGA, TIFF and movies with alpha don't. A Craft Link file
+/// (`.craftlink`) does: every linked frame says how its alpha is stored.
 fn alpha_is_labeled(path: &str, codec: &str) -> bool {
     let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "png" | "gif" | "webp" | "psd" | "psb" | "pcraft" | "exr" | "svg" | "jpg" | "jpeg" | "ai" | "pdf" | "eps" | "vectorcraft")
-        || codec.eq_ignore_ascii_case("PSD")
+    matches!(
+        ext.as_str(),
+        "png" | "gif" | "webp" | "psd" | "psb" | "pcraft" | "exr" | "svg" | "jpg" | "jpeg" | "ai" | "pdf" | "eps" | "vectorcraft" | "craftlink"
+    ) || codec.eq_ignore_ascii_case("PSD")
         || codec == "PhotoCraft"
 }
 

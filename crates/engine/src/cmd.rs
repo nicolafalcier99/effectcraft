@@ -16,6 +16,7 @@ mod camera_cmds;
 mod comp;
 pub(crate) mod comp_more;
 pub mod content_fill;
+mod craft_link;
 mod create;
 mod edit;
 mod effect;
@@ -198,6 +199,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(anim::specs());
         v.extend(anim_tools::specs());
         v.extend(link::specs());
+        v.extend(craft_link::specs());
         v.extend(markers::specs());
         v.extend(mask::specs());
         v.extend(paths::specs());

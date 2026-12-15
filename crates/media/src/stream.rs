@@ -163,6 +163,25 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
+/// Whether `path` names a Craft Link file (`.craftlink`): a small file that names a FilmCraft
+/// sequence (a dynamic link). It is not a container: the sequence is the source.
+#[cfg(any(unix, windows))]
+fn is_link_file(path: &Path) -> bool {
+    crate::ext_of(path) == "craftlink"
+}
+
+/// The FilmCraft sequence a Craft Link file names, as a source: its size, frame rate, length
+/// and sound are the sequence's, and its frames are asked from FilmCraft as they are read.
+/// The link file is there when this runs, so a linked project that is missing is a reason to
+/// show (the pool keeps I/O errors quiet, as it does for a file that is gone).
+#[cfg(any(unix, windows))]
+fn open_link(path: &Path) -> Result<MediaSource> {
+    effectcraft_link::footage::open_shared(path).map(MediaSource::Craft).map_err(|e| match e {
+        craft_media_source::MediaError::Offline(why) => MediaError::Decode(why),
+        other => MediaError::from(other),
+    })
+}
+
 /// Open a movie/audio file for the media pool, reading only what its container needs; files the
 /// reader openers don't handle are read whole and opened from memory, exactly as before. `None`
 /// when the file can't be opened in place (the caller reads it whole, which reports the error).
@@ -171,6 +190,11 @@ fn name_of(path: &Path) -> String {
 pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
     let stamp = reader.stamp;
+    // A Craft Link file: the linked sequence, with the link file's own identity (a link file
+    // that is missing or unreadable is left to the caller, as any missing file is).
+    if is_link_file(path) {
+        return Some((open_link(path), stamp));
+    }
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
     if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
@@ -259,6 +283,11 @@ pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
     let ext = crate::ext_of(path);
     if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
         return None;
+    }
+    // A Craft Link file is probed as the FilmCraft sequence it names; an error (FilmCraft not
+    // found, the project or the sequence gone) is the import's error, in the link's own words.
+    if is_link_file(path) {
+        return Some(open_link(path));
     }
     let reader = Arc::new(FileReader::open(path).ok()?);
     let head = filmcraft_media::reader::read_range(&*reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN).ok()?;

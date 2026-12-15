@@ -603,6 +603,10 @@ File
     Adobe After Effects Project... | file.exportAep
     Lottie JSON... | file.exportLottie
     Essential Graphics Template... | essential.exportTemplate
+  Craft Link
+    Import FilmCraft Sequence... | link.importSequence
+    Edit Original in FilmCraft | link.editOriginal
+    Export Composition Link... | link.exportLinkFile
   ---
   Find | app.find
   ---

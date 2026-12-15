@@ -1596,6 +1596,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-link"
+version = "0.26.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-lottie"
 version = "0.1.0"
 dependencies = [
@@ -2419,6 +2427,7 @@ dependencies = [
  "craft-update",
  "effectcraft-engine",
  "effectcraft-host",
+ "effectcraft-link-host",
  "effectcraft-ui-egui",
  "eframe",
  "egui",
@@ -2479,10 +2488,12 @@ name = "effectcraft-cli"
 version = "0.26.0"
 dependencies = [
  "cpu-time",
+ "craft-link",
  "effectcraft-automation",
  "effectcraft-engine",
  "effectcraft-gpu",
  "effectcraft-host",
+ "effectcraft-link-host",
  "effectcraft-render",
  "effectcraft-sam2",
  "effectcraft-segment",
@@ -2527,6 +2538,7 @@ dependencies = [
  "chrono",
  "craft-doc",
  "craft-docpath",
+ "craft-link",
  "effectcraft-aep",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2712,6 +2724,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "effectcraft-link"
+version = "0.26.0"
+dependencies = [
+ "craft-audio",
+ "craft-color",
+ "craft-frame",
+ "craft-link",
+ "craft-media-source",
+ "craft-time",
+ "effectcraft-project",
+ "effectcraft-time",
+]
+
+[[package]]
+name = "effectcraft-link-host"
+version = "0.26.0"
+dependencies = [
+ "craft-link",
+ "effectcraft-engine",
+ "effectcraft-gpu",
+ "effectcraft-host",
+ "log",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "effectcraft-lottie"
 version = "0.26.0"
 dependencies = [
@@ -2749,6 +2788,7 @@ dependencies = [
  "craft-webp",
  "effectcraft-color",
  "effectcraft-effects",
+ "effectcraft-link",
  "effectcraft-model",
  "effectcraft-pdf",
  "effectcraft-project",
@@ -2999,6 +3039,7 @@ dependencies = [
  "effectcraft-gpu",
  "effectcraft-host",
  "effectcraft-keyframe",
+ "effectcraft-link",
  "effectcraft-media",
  "effectcraft-path",
  "effectcraft-project",

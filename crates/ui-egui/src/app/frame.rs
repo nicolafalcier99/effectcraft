@@ -726,6 +726,8 @@ impl EffectcraftApp {
             ctx.request_repaint_after(std::time::Duration::from_secs(10));
         }
         self.tick_footage_reload(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tick_craft_links(ctx);
         self.tick_lut_files(ctx);
     }
 
@@ -775,6 +777,70 @@ impl EffectcraftApp {
         if self.session.revision != before {
             self.footage_watch_key = Some((self.session.revision, self.session.prefs.import.auto_reload_footage.clone(), self.session.disk_cache.is_some()));
             watcher.update(&self.session);
+        }
+    }
+
+    /// Craft Link: a `.craftlink` footage item shows a project of the other application. A
+    /// worker stamps those projects about once a second (at once when the window comes back to
+    /// the front); when one was saved, its items reload like footage that changed on disk: no
+    /// undo step, and the project stays unmodified.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tick_craft_links(&mut self, ctx: &egui::Context) {
+        use effectcraft_link::watch;
+        use effectcraft_project::ItemKind;
+        // Which link files are watched follows the project, not the frame.
+        if self.link_watch_revision != Some(self.session.revision) {
+            self.link_watch_revision = Some(self.session.revision);
+            let mut links: Vec<String> = Vec::new();
+            for item in self.session.project.items.values() {
+                if let ItemKind::Footage(f) = &item.kind
+                    && watch::is_link_path(&f.path)
+                {
+                    links.push(f.path.clone());
+                }
+            }
+            if self.link_watcher.is_none() && !links.is_empty() {
+                let wake = ctx.clone();
+                self.link_watcher = watch::Watcher::start(move || wake.request_repaint());
+            }
+            if let Some(watcher) = &mut self.link_watcher {
+                watcher.set_watched(links);
+            }
+        }
+        let Some(watcher) = &mut self.link_watcher else { return };
+        watcher.set_focused(self.focused);
+        let saved = watcher.take();
+        if saved.is_empty() {
+            return;
+        }
+        // The media pool notes a linked frame as read from the LINK file (`media/src/pool.rs`
+        // `opened_in`), and a save of the project does not move that file's stamp: without this
+        // the disk cache answers with the picture from before the save.
+        match &self.session.disk_cache {
+            Some(dc) => dc.drop_files(saved.iter().map(String::as_str)),
+            None => self.session.pending_disk_drops.extend(saved.iter().cloned()),
+        }
+        // The engine reloads a footage file whose stamp is not the one it remembers
+        // (`footage_reload::apply_stamps`); a stamp no file has makes it reload these items.
+        for path in &saved {
+            self.session.footage_stamps.insert(path.clone(), (0, 0));
+        }
+        let reloaded = match self.session.execute("footage.reloadChanged", serde_json::json!({})) {
+            Ok(result) => result.get("files").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0,
+            Err(e) => {
+                self.ui.status = e.to_string();
+                false
+            }
+        };
+        if !reloaded {
+            // The item could not be read again (FilmCraft is still writing, or its helper did not
+            // answer): it keeps its size and length, but pictures of the old save still go.
+            for path in &saved {
+                self.session.footage.forget(path);
+            }
+            self.session.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.session.layer_cache.clear();
+            self.session.events.push(effectcraft_engine::Event::PurgeCaches);
         }
     }
 }

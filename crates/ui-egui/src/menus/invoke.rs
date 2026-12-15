@@ -325,6 +325,10 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if params.get("path").is_some() && crate::panels::aep_losses::guard(app, id, &params)? {
         return Ok(json!({"dialog": "aepLosses"}));
     }
+    // Import FilmCraft Sequence with a project and no choice of sequences lists them first.
+    if crate::panels::craft_link::guard(app, id, &params) {
+        return Ok(json!({"dialog": "craftLinkImport"}));
+    }
     // J / K and Select All Keyframes act on what the Timeline shows (its revealed properties).
     if matches!(id, "time.nextKey" | "time.previousKey" | "keys.selectAll")
         && ["visible", "layers", "layer", "prop"].iter().all(|k| params.get(*k).is_none())

@@ -1,0 +1,20 @@
+[package]
+name = "effectcraft-link"
+description = "Craft Link, the showing side: a FilmCraft sequence as footage in an EffectCraft composition, its frames asked live from a FilmCraft helper process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-link = { workspace = true }
+craft-audio = { workspace = true }
+craft-color = { workspace = true }
+craft-frame = { workspace = true }
+craft-media-source = { workspace = true }
+craft-time = { workspace = true }
+effectcraft-project = { workspace = true }
+effectcraft-time = { workspace = true }

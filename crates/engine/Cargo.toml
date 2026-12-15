@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft-doc = { workspace = true }
 craft-docpath = { workspace = true }
+craft-link = { workspace = true }
 effectcraft-time = { workspace = true }
 effectcraft-geom = { workspace = true }
 effectcraft-color = { workspace = true }

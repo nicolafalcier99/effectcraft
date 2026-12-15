@@ -627,8 +627,9 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     };
     let (key, ask) = match id {
         // Projects too, as After Effects' File… takes an .aep: they import as projects
-        // (`run_with_picked`, and `file.import` for EffectCraft projects).
-        "file.import" | "file.importMultiple" => ("paths", Ask::Import(&["aep", "aepx", "ecproj", "ecprojx"])),
+        // (`run_with_picked`, and `file.import` for EffectCraft projects). A FilmCraft project
+        // goes to the Craft Link import, which lists its sequences (`file.import`).
+        "file.import" | "file.importMultiple" => ("paths", Ask::Import(&["aep", "aepx", "ecproj", "ecprojx", "fcproj"])),
         "file.open" => ("path", Ask::OpenProject),
         "file.save" if app.session.path.is_none() => ("path", Ask::Save(project_as("", "ecproj"))),
         "file.saveAs" => ("path", Ask::Save(project_as("", "ecproj"))),
@@ -647,6 +648,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         "file.importLottie" => ("path", Ask::Open(&["json", "lottie"])),
         "file.importAep" => ("path", Ask::Open(&["aep", "aepx"])),
         "file.importProject" => ("path", Ask::Open(&["ecproj", "ecprojx"])),
+        "link.importSequence" => ("project", Ask::Open(&["fcproj"])),
         "file.importTimeline" => ("path", Ask::Open(&["xml", "fcpxml", "otio", "edl", "aaf", "omf"])),
         "render.saveCurrentPreview" => ("path", Ask::Save("Preview.mp4".into())),
         "file.runScript" if params.get("name").is_none() && params.get("recent").is_none() => ("path", Ask::Open(&["jsx", "js", "jsonl", "json", "txt"])),
@@ -682,8 +684,9 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3", "flac", "ogg", "opus", "svg", "pdf", "ai",
         "eps", "psd", "psb", "pcraft", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
     ];
-    // VectorCraft documents, read through the PDF they carry.
-    let media = [MEDIA, &["vectorcraft"]].concat();
+    // VectorCraft documents, read through the PDF they carry; Craft Link files (`.craftlink`: a
+    // FilmCraft sequence as footage), which File ▸ Import and Replace Footage take.
+    let media = [MEDIA, &["vectorcraft", "craftlink"]].concat();
     let footage = |more: &[&'static str]| effectcraft_project::VIDEO_EXTENSIONS.iter().chain(more).copied().collect::<Vec<_>>();
     let importable = |more: &[&'static str]| footage(&media).into_iter().chain(more.iter().copied()).collect::<Vec<_>>();
     // A host whose blocking dialogs are unsafe inside this frame shows the dialog without
@@ -838,6 +841,10 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
         && (id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
             || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked))
     {
+        return Ok(json!({"dialog": id}));
+    }
+    // A FilmCraft project picked for Craft Link lists its sequences first (`panels::craft_link`).
+    if crate::panels::craft_link::guard(app, id, &picked) {
         return Ok(json!({"dialog": id}));
     }
     // An After Effects import that loses something asks first (`panels::aep_losses`).

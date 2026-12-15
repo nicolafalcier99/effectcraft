@@ -112,6 +112,8 @@ const READS: &[(&str, &[&str])] = &[
     // unchecked.
     ("essential.templateInfo", &["path"]),
     ("file.importProject", &["path"]),
+    ("link.listTargets", &["project", "path"]),
+    ("link.importSequence", &["project", "path"]),
     ("footage.relink", &["path"]),
     ("layer.newModel", &["path"]),
     ("mediaBrowser.fileInfo", &["path"]),
@@ -141,6 +143,7 @@ const WRITES: &[(&str, &[&str])] = &[
     ("file.checkOutput", &["path"]),
     ("file.exportLottie", &["path"]),
     ("file.exportAep", &["path"]),
+    ("link.exportLinkFile", &["path"]),
     ("comp.saveFrameAs", &["path"]),
     ("comp.saveFrameAsPsd", &["path"]),
     ("comp.saveFrameAsExr", &["path"]),

@@ -23,6 +23,10 @@ effectcraft-time = { workspace = true }
 effectcraft-track = { workspace = true }
 effectcraft-segment = { workspace = true }
 effectcraft-sam2 = { workspace = true }
+effectcraft-link-host = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
 cpu-time = "1"
+
+[dev-dependencies]
+craft-link = { workspace = true }

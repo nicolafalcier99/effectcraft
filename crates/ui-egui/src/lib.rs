@@ -169,6 +169,8 @@ pub enum Dialog {
     DeleteTemplate,
     /// Save the view of a pane as a preset (`panels::view_presets`).
     SavePreset,
+    /// File ▸ Craft Link ▸ Import FilmCraft Sequence… (`panels::craft_link`).
+    CraftLinkImport,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).
@@ -460,6 +462,13 @@ pub struct EffectcraftApp {
     footage_watcher: Option<effectcraft_engine::footage_reload::Watcher>,
     /// The project revision and preference the watched set was last computed for.
     footage_watch_key: Option<(u64, String, bool)>,
+    /// Craft Link: the worker that stamps the projects `.craftlink` footage items point to
+    /// ([`Self::tick_craft_links`]), started with the first link item.
+    #[cfg(not(target_arch = "wasm32"))]
+    link_watcher: Option<effectcraft_link::watch::Watcher>,
+    /// The project revision the watched link files were last collected for.
+    #[cfg(not(target_arch = "wasm32"))]
+    link_watch_revision: Option<u64>,
     /// The worker that stamps the LUT files in use ([`Self::tick_lut_files`], #3493).
     lut_watcher: Option<effectcraft_engine::lut_reload::Watcher>,
     /// The LUT generation the frames kept were rendered at ([`effectcraft_engine::lut_reload::generation`]).

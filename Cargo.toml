@@ -65,6 +65,9 @@ effectcraft-automation = { path = "crates/automation" }
 effectcraft-script = { path = "crates/script" }
 effectcraft-plugin = { path = "crates/plugin" }
 effectcraft-helper-host = { path = "crates/helper-host" }
+craft-link = { path = "crates/craft-link" }
+effectcraft-link = { path = "crates/link" }
+effectcraft-link-host = { path = "crates/link-host" }
 
 # foundation
 thiserror = "2"

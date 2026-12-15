@@ -1,0 +1,21 @@
+[package]
+name = "effectcraft-link-host"
+description = "Craft Link, the serving side: EffectCraft as a helper with no window that renders a project's compositions for FilmCraft (frames, audio, new projects from footage)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-link = { workspace = true }
+effectcraft-engine = { workspace = true }
+effectcraft-host = { workspace = true }
+effectcraft-gpu = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
