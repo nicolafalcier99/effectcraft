@@ -30,6 +30,8 @@ mod build_flavor;
 mod control_server;
 mod crash_report;
 mod diagnostic_state;
+// Craft Link: compositions dragged out of the window as `.craftlink` files.
+mod drag_out;
 mod launch_guard;
 mod launch_profile;
 mod link_serve;
@@ -611,6 +613,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             {
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
+                app.hooks.clipboard_stamp = Some(Box::new(native_menu::clipboard_stamp));
             }
             if let Some(port) = control_port {
                 disable_app_nap();
@@ -756,6 +759,7 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.ui(ui, frame);
+        drag_out::serve(&mut self.app, ui.ctx());
         // A file dialog this frame's commands opened (or one that closed) syncs the menu again.
         #[cfg(target_os = "macos")]
         self.menu_sync.after(&mut self.app, |app| self.menu.update(app, ui.ctx()));
@@ -796,6 +800,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        effectcraft_ui_egui::craft_link_drag::release_after_drag(ctx, raw_input);
         #[cfg(target_os = "macos")]
         self.apple_events.feed(self.app.is_ready(), ctx, raw_input);
         self.app.raw_input_hook(ctx, raw_input);

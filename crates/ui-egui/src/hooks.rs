@@ -65,6 +65,10 @@ pub struct Hooks {
     pub pick_save_file: Option<Box<dyn Fn(&str, &str) -> Option<String>>>,
     /// The system clipboard's text (native menu Edit ▸ Paste into a text field).
     pub clipboard_text: Option<Box<dyn Fn() -> Option<String>>>,
+    /// A number that changes whenever the system clipboard changes (macOS: the pasteboard's
+    /// change count): Edit ▸ Paste stays enabled while it holds Craft Link files
+    /// (`panels::craft_link_in::paste_ready`), read again only when this changes.
+    pub clipboard_stamp: Option<Box<dyn Fn() -> i64>>,
     /// Application actions the OS performs (`app.hide`, `app.hideOthers`, `app.showAll` on
     /// macOS). Returns false when the host doesn't handle the id.
     pub app_action: Option<Box<dyn Fn(&str) -> bool>>,

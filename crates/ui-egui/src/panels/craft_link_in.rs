@@ -1,0 +1,402 @@
+//! Craft Link coming in from outside the window: FilmCraft sequences dropped or pasted.
+//!
+//! - A `.craftlink` file dropped or pasted imports as linked footage (the import every media file
+//!   takes); on a composition (its Timeline or its viewer) it also becomes a layer at the current
+//!   time. Drops of these already go through `file.import` in `prefs_live::dropped_files`.
+//! - A FilmCraft project (`.fcproj`) dropped or pasted opens Import FilmCraft Sequence
+//!   (`panels::craft_link`) on it, so the user picks the sequences; dropped or pasted on a
+//!   composition, the sequences picked also become layers of it at the current time
+//!   (`link.placeLinked`) once the import is done (the dialog closes by itself). One project at a
+//!   time: the dialog shows one.
+//!
+//! Paste (Cmd+V, Edit ▸ Paste) reads the system clipboard's FILES through
+//! [`crate::craft_link_clipboard`]. The rule: when the system clipboard holds at least one
+//! `.craftlink` or `.fcproj` file, Paste brings those in and the in-app clipboard (layers,
+//! keyframes, effects) is not pasted; otherwise Paste does what it always did. A copy in the app
+//! replaces the system clipboard with text (`menus::frontend`), so files found there were copied
+//! after anything copied in the app: the newest copy wins, as for SVG markup. Where it lands
+//! follows the focused panel: Timeline or Composition = the active composition too; any other
+//! panel = the Project panel only. Other files on the clipboard (a movie, a still) are left out
+//! and the status line says how many. A link file to one of THIS app's compositions (what Copy in
+//! the Project panel puts there) is left to the usual paste: it is not footage from FilmCraft.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::EffectcraftApp;
+use crate::craft_link_clipboard::{FileClipboard, clipboard_files};
+use crate::dock::PanelKind;
+
+const PLACE: &str = "link.placeLinked";
+
+/// Where linked sequences go besides the Project panel: a composition, at the current time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub comp: u64,
+    /// The point in the composition a drop on its viewer aimed at.
+    pub position: Option<[f64; 2]>,
+}
+
+/// Whether the link file at `path` points at an EffectCraft composition (`"app": "effectcraft"`):
+/// what Copy in this app's Project panel puts on the clipboard. Pasted back here it is not linked
+/// footage (the composition is in a project already); the usual paste runs. A file that cannot be
+/// read is not one: the import says what is wrong with it.
+fn links_effectcraft(path: &Path) -> bool {
+    use std::io::Read as _;
+    // A pipe or a device named `x.craftlink` could block the frame: regular, small files only.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&bytes).ok().is_some_and(|v| v.get("app").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case("effectcraft")))
+}
+
+/// Take the Craft Link files to EffectCraft compositions out of a drop; how many there were.
+pub fn take_own_links(paths: &mut Vec<String>) -> usize {
+    let before = paths.len();
+    paths.retain(|p| {
+        let p = Path::new(p);
+        !(crate::craft_link_clipboard::is_link_file(p) && links_effectcraft(p))
+    });
+    before - paths.len()
+}
+
+/// Whether `path` names a FilmCraft project (`.fcproj`, any case).
+pub fn is_filmcraft_project(path: &Path) -> bool {
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fcproj"))
+}
+
+/// The footage items a `link.importSequence` answer stands for: the ones it made, then the ones
+/// the project already linked (`existing`), each once.
+pub fn linked_items(result: &Value) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for key in ["items", "existing"] {
+        for id in result.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Open Import FilmCraft Sequence on `path`; `place` makes the sequences picked layers too.
+pub fn open_for(app: &mut EffectcraftApp, path: &str, place: Option<Place>) {
+    super::craft_link::open(app, path);
+    app.dialog_state.craft_link.place = place;
+}
+
+/// The dialog is closing (`panels::craft_link::finish`): when it was opened for a composition and
+/// its import came in whole, put what it linked into that composition.
+pub fn place_after_import(app: &mut EffectcraftApp, ctx: &egui::Context, d: &super::craft_link::ImportState) {
+    let Some(place) = &d.place else { return };
+    if d.linked.is_empty() {
+        return;
+    }
+    let mut params = json!({"comp": place.comp, "items": d.linked});
+    if let Some(p) = place.position {
+        params["position"] = json!(p);
+    }
+    match crate::menus::run_engine(app, ctx, PLACE, params) {
+        Ok(r) => {
+            let left: Vec<&str> = r.get("errors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            if !left.is_empty() {
+                app.ui.status = crate::i18n::tr_args("Some linked sequences were not placed: {}", &[&left.join("; ")]);
+            }
+        }
+        Err(e) => app.ui.status = crate::i18n::tr_args("The linked sequences were not placed: {}", &[&e]),
+    }
+}
+
+/// Take the FilmCraft projects out of a drop's files (`rest`, absolute paths) and open the dialog
+/// on the first; `place` is where its sequences go besides the Project panel. Returns what to say
+/// about the ones left out.
+pub fn take_filmcraft_drop(app: &mut EffectcraftApp, rest: &mut Vec<String>, place: Option<Place>) -> Vec<String> {
+    let (projects, others): (Vec<String>, Vec<String>) = std::mem::take(rest).into_iter().partition(|p| is_filmcraft_project(Path::new(p)));
+    *rest = others;
+    open_first(app, &projects, place)
+}
+
+/// Open the dialog on the first of `projects`, unless another dialog is up. What to say about the
+/// projects not opened.
+fn open_first(app: &mut EffectcraftApp, projects: &[String], place: Option<Place>) -> Vec<String> {
+    let Some(first) = projects.first() else { return Vec::new() };
+    let mut notes = Vec::new();
+    if app.dialog.is_some() {
+        notes.push(crate::i18n::tr_args("Skipped {} FilmCraft project(s) while a dialog is open; bring them in again after it", &[&projects.len()]));
+        return notes;
+    }
+    open_for(app, first, place);
+    if projects.len() > 1 {
+        notes.push(crate::i18n::tr_args("Only one FilmCraft project at a time; skipped {} more", &[&(projects.len() - 1)]));
+    }
+    notes
+}
+
+/// Where a drop lands besides the Project panel: the active composition when the files fell on
+/// its Timeline (`over_timeline`) or its viewer (`viewer_point`, the point in the composition),
+/// and the drop opens no project.
+pub fn drop_place(app: &EffectcraftApp, over_timeline: bool, viewer_point: Option<[f64; 2]>, has_project: bool) -> Option<Place> {
+    if has_project || !(over_timeline || viewer_point.is_some()) {
+        return None;
+    }
+    let comp = app.session.active_comp_id()?.0;
+    Some(Place { comp, position: if over_timeline { None } else { viewer_point } })
+}
+
+/// The drop place from the pointer, as `prefs_live::dropped_files` reads it: over the Timeline
+/// panel (or handed over by a floating Timeline window), else over the viewer.
+pub fn drop_place_at_pointer(app: &EffectcraftApp, ctx: &egui::Context, handed_by_a_floating_window: bool, has_project: bool) -> Option<Place> {
+    let rect_of = |id: &str| {
+        app.auto.elements.iter().find(|e| e.id == id).map(|e| egui::Rect::from_min_size(egui::pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3])))
+    };
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let over_timeline = handed_by_a_floating_window || pointer.is_some_and(|p| rect_of("panel.Timeline").is_some_and(|r| r.contains(p)));
+    let viewer_point = if over_timeline {
+        None
+    } else {
+        pointer.filter(|p| rect_of("viewer.area").is_some_and(|v| v.contains(*p))).and_then(|p| super::viewer::screen_to_comp(ctx, p))
+    };
+    drop_place(app, over_timeline, viewer_point, has_project)
+}
+
+/// Where a paste lands besides the Project panel: the active composition when its Timeline or
+/// viewer has the focus.
+pub fn paste_place(app: &EffectcraftApp) -> Option<Place> {
+    if !matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Composition) {
+        return None;
+    }
+    Some(Place { comp: app.session.active_comp_id()?.0, position: None })
+}
+
+/// Whether `clipboard` holds what [`paste`] brings in: a Craft Link file that is not a link to
+/// one of this app's compositions, or a FilmCraft project, with a full path.
+pub fn has_pasteable(clipboard: &mut dyn FileClipboard) -> bool {
+    let Ok((links, other)) = clipboard_files(clipboard) else { return false };
+    links.iter().any(|p| p.is_absolute() && !links_effectcraft(p)) || other.iter().any(|p| p.is_absolute() && is_filmcraft_project(p))
+}
+
+thread_local! {
+    /// The clipboard stamp last read and whether the clipboard held something to paste then.
+    static PASTE_READY: std::cell::Cell<Option<(i64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Edit ▸ Paste has Craft Link files or FilmCraft projects to bring in (so the item is
+/// enabled). This matters for the key: with only FILES on the clipboard the window sends no paste
+/// event for Cmd+V (egui-winit makes one from clipboard text only), so Cmd+V reaches the paste
+/// only as the native menu's key equivalent, which a disabled item lets through. The clipboard is
+/// read again only when the host's stamp ([`crate::hooks::Hooks::clipboard_stamp`]) changes;
+/// without a stamp, `false`.
+pub fn paste_ready(app: &EffectcraftApp) -> bool {
+    paste_ready_with(app, crate::craft_link_clipboard::app_clipboard)
+}
+
+/// [`paste_ready`] with the clipboard opened by `open` (when the stamp changed).
+pub fn paste_ready_with(app: &EffectcraftApp, open: impl FnOnce() -> Box<dyn FileClipboard>) -> bool {
+    if app.session.state.text_edit.is_some() {
+        return false;
+    }
+    let Some(stamp) = app.hooks.clipboard_stamp.as_ref().map(|f| f()) else { return false };
+    if let Some((seen, ready)) = PASTE_READY.with(std::cell::Cell::get)
+        && seen == stamp
+    {
+        return ready;
+    }
+    let ready = has_pasteable(&mut *open());
+    PASTE_READY.with(|c| c.set(Some((stamp, ready))));
+    ready
+}
+
+/// Edit ▸ Paste with Craft Link files or FilmCraft projects on `clipboard` (see the module's
+/// rule). `None` when it holds neither (or cannot be read): the usual paste runs.
+pub fn paste(app: &mut EffectcraftApp, ctx: &egui::Context, clipboard: &mut dyn FileClipboard) -> Option<Result<Value, String>> {
+    let (links, other) = clipboard_files(clipboard).ok()?;
+    let (projects, rest): (Vec<PathBuf>, Vec<PathBuf>) = other.into_iter().partition(|p| is_filmcraft_project(p));
+    // Only files with a full path can be imported.
+    let usable = |list: Vec<PathBuf>| -> Vec<String> { list.into_iter().filter(|p| p.is_absolute()).map(|p| p.to_string_lossy().into_owned()).collect() };
+    let links: Vec<PathBuf> = links.into_iter().filter(|p| !links_effectcraft(p)).collect();
+    let (links, projects) = (usable(links), usable(projects));
+    if links.is_empty() && projects.is_empty() {
+        return None;
+    }
+    let place = paste_place(app);
+    let mut notes = Vec::new();
+    if !rest.is_empty() {
+        notes.push(crate::i18n::tr_args("Pasted only the Craft Link files; skipped {} other file(s)", &[&rest.len()]));
+    }
+    let mut answer = Ok(Value::Null);
+    if !links.is_empty() {
+        let params = json!({"paths": links, "addToComp": place.is_some(), "background": true});
+        answer = crate::menus::invoke(app, ctx, "file.import", params);
+    }
+    notes.extend(open_first(app, &projects, place));
+    if !projects.is_empty() && app.dialog == Some(crate::Dialog::CraftLinkImport) && answer.as_ref().is_ok_and(Value::is_null) {
+        answer = Ok(json!({"dialog": "craftLinkImport"}));
+    }
+    if !notes.is_empty() {
+        app.ui.status = notes.join("; ");
+    }
+    Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::craft_link_clipboard::FakeClipboard;
+
+    fn app_with_comp() -> (EffectcraftApp, u64) {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36, "duration": 2})).unwrap();
+        let comp = s.active_comp_id().unwrap().0;
+        (EffectcraftApp::new(s), comp)
+    }
+
+    fn clip(paths: &[&str]) -> FakeClipboard {
+        FakeClipboard { paths: paths.iter().map(PathBuf::from).collect(), ..FakeClipboard::default() }
+    }
+
+    #[test]
+    fn a_dropped_filmcraft_project_opens_the_dialog_and_leaves_the_other_files_to_the_import() {
+        let (mut app, comp) = app_with_comp();
+        let mut rest = vec!["/m/Edit.FCPROJ".to_string(), "/m/clip.mov".to_string(), "/m/Seq.craftlink".to_string(), "/m/Other.fcproj".to_string()];
+        let place = drop_place(&app, true, None, false);
+        let notes = take_filmcraft_drop(&mut app, &mut rest, place);
+        assert_eq!(rest, ["/m/clip.mov", "/m/Seq.craftlink"], "media and link files still import as a drop");
+        assert_eq!(app.dialog, Some(crate::Dialog::CraftLinkImport));
+        assert_eq!(app.dialog_state.craft_link.path, "/m/Edit.FCPROJ");
+        assert_eq!(app.dialog_state.craft_link.place, Some(Place { comp, position: None }));
+        assert_eq!(notes.len(), 1, "the second project is said to be skipped");
+
+        // While a dialog is up, a dropped project waits: it is not swapped in under the user.
+        let mut again = vec!["/m/Third.fcproj".to_string()];
+        assert!(!take_filmcraft_drop(&mut app, &mut again, None).is_empty());
+        assert_eq!(app.dialog_state.craft_link.path, "/m/Edit.FCPROJ");
+    }
+
+    #[test]
+    fn a_drop_lands_in_a_composition_only_on_its_timeline_or_viewer_and_without_a_project() {
+        let (app, comp) = app_with_comp();
+        assert_eq!(drop_place(&app, false, None, false), None, "the Project panel or elsewhere");
+        assert_eq!(drop_place(&app, false, Some([10.0, 5.0]), false), Some(Place { comp, position: Some([10.0, 5.0]) }));
+        assert_eq!(drop_place(&app, true, None, true), None, "a project in the drop changes the composition");
+        let empty = EffectcraftApp::new(effectcraft_engine::Session::default());
+        assert_eq!(drop_place(&empty, true, None, false), None, "no composition open");
+    }
+
+    #[test]
+    fn paste_takes_link_files_from_the_clipboard_and_leaves_anything_else_to_the_usual_paste() {
+        let (mut app, comp) = app_with_comp();
+        let ctx = egui::Context::default();
+        assert!(paste(&mut app, &ctx, &mut FakeClipboard::default()).is_none(), "no files: the in-app clipboard pastes");
+        assert!(paste(&mut app, &ctx, &mut clip(&["/m/clip.mov"])).is_none(), "other files only: the usual paste");
+        assert!(paste(&mut app, &ctx, &mut clip(&["relative.fcproj"])).is_none(), "a file without a full path cannot be imported");
+        let mut failing = FakeClipboard { fail: Some("busy".into()), ..FakeClipboard::default() };
+        assert!(paste(&mut app, &ctx, &mut failing).is_none(), "a clipboard that cannot be read does not block Paste");
+        assert!(app.dialog.is_none());
+
+        app.ui.focused = PanelKind::Timeline;
+        let r = paste(&mut app, &ctx, &mut clip(&["/m/Edit.fcproj", "/m/still.png"])).expect("a FilmCraft project takes the paste");
+        assert_eq!(r, Ok(json!({"dialog": "craftLinkImport"})));
+        assert_eq!(app.dialog_state.craft_link.place, Some(Place { comp, position: None }), "pasted in the Timeline: layers too");
+        assert!(!app.ui.status.is_empty(), "the skipped still is said");
+    }
+
+    /// Cmd+V with only files on the clipboard comes as the menu's key equivalent, so Edit ▸ Paste
+    /// is enabled while the clipboard holds a FilmCraft link, in the Project panel too; the
+    /// clipboard is read again only when its stamp changes.
+    #[test]
+    fn paste_is_enabled_while_the_clipboard_holds_filmcraft_links() {
+        let (mut app, _) = app_with_comp();
+        let paste = effectcraft_engine::menus::MenuEntry {
+            label: "Paste".into(),
+            command: "edit.paste".into(),
+            params: Value::Null,
+            shortcut: None,
+            alt_shortcuts: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let fc = dir.path().join("Edit - Cut.craftlink");
+        std::fs::write(&fc, br#"{"craftLink":1,"app":"filmcraft","project":"Edit.fcproj","target":"1","name":"Cut"}"#).unwrap();
+        let fc = fc.to_string_lossy().into_owned();
+        let with = |paths: Vec<String>| move || -> Box<dyn FileClipboard> { Box::new(clip(&paths.iter().map(String::as_str).collect::<Vec<_>>())) };
+        // No stamp from the host: never read.
+        assert!(!paste_ready_with(&app, || panic!("read without a stamp")));
+        let stamp = std::rc::Rc::new(std::cell::Cell::new(1_i64));
+        let shared = stamp.clone();
+        app.hooks.clipboard_stamp = Some(Box::new(move || shared.get()));
+        assert!(paste_ready_with(&app, with(vec![fc.clone()])));
+        assert!(paste_ready_with(&app, || panic!("read again with the same stamp")));
+        stamp.set(2);
+        assert!(!paste_ready_with(&app, with(vec!["/a/clip.mov".into()])));
+        stamp.set(3);
+        assert!(paste_ready_with(&app, with(vec![dir.path().join("Edit.fcproj").to_string_lossy().into_owned()])));
+        // The menu entry follows it, in the Project panel too, where Paste is otherwise off.
+        app.ui.focused = PanelKind::Project;
+        assert!(crate::menus::entry_enabled(&app, &paste));
+        stamp.set(4);
+        PASTE_READY.with(|c| c.set(Some((4, false))));
+        assert!(!crate::menus::entry_enabled(&app, &paste));
+    }
+
+    #[test]
+    fn a_paste_in_the_project_panel_only_links() {
+        let (mut app, _) = app_with_comp();
+        app.ui.focused = PanelKind::Project;
+        assert_eq!(paste_place(&app), None);
+        let ctx = egui::Context::default();
+        assert!(paste(&mut app, &ctx, &mut clip(&["/m/Edit.fcproj"])).is_some());
+        assert_eq!(app.dialog_state.craft_link.place, None);
+        // Link files take the paste too (they import as footage), whatever the import then says.
+        app.dialog = None;
+        assert!(paste(&mut app, &ctx, &mut clip(&["/m/Craft Link/Edit - Main.craftlink"])).is_some());
+    }
+
+    #[test]
+    fn a_link_to_one_of_this_apps_compositions_is_left_to_the_usual_paste() {
+        let dir = std::env::temp_dir().join(format!("craft-link-in-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let own = dir.join("Graphics - Intro.craftlink");
+        std::fs::write(&own, r#"{"craftLink":1,"app":"effectcraft","project":"../Graphics.ecproj","target":"12","name":"Intro"}"#).unwrap();
+        let film = dir.join("Edit - Main.craftlink");
+        std::fs::write(&film, r#"{"craftLink":1,"app":"filmcraft","project":"../Edit.fcproj","target":"1","name":"Main"}"#).unwrap();
+        assert!(links_effectcraft(&own) && !links_effectcraft(&film));
+        assert!(!links_effectcraft(&dir.join("missing.craftlink")), "unreadable: the import says why");
+        let (mut app, _) = app_with_comp();
+        let ctx = egui::Context::default();
+        let mut c = FakeClipboard { paths: vec![own.clone()], ..FakeClipboard::default() };
+        assert!(paste(&mut app, &ctx, &mut c).is_none());
+        // Dropped, it is taken out of the drop; the FilmCraft link and other files stay.
+        let mut dropped = vec![own.to_string_lossy().into_owned(), film.to_string_lossy().into_owned(), "/a/clip.mov".to_string()];
+        assert_eq!(take_own_links(&mut dropped), 1);
+        assert_eq!(dropped.len(), 2);
+        assert!(!dropped.iter().any(|p| p.contains("Graphics - Intro")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_items_to_place_are_the_new_and_the_already_linked_once_each() {
+        assert_eq!(linked_items(&json!({"items": [4, 5], "existing": [2, 4]})), [4, 5, 2]);
+        assert!(linked_items(&json!({"errors": ["x"]})).is_empty());
+    }
+
+    #[test]
+    fn a_finished_import_for_a_composition_places_its_sequences_and_one_without_a_place_does_not() {
+        let (mut app, comp) = app_with_comp();
+        app.session.execute("comp.new", json!({"name": "Linked", "width": 64, "height": 36, "duration": 2})).unwrap();
+        let linked = app.session.active_comp_id().unwrap().0;
+        app.session.execute("comp.open", json!({"comp": comp})).unwrap();
+        let ctx = egui::Context::default();
+        let layers = |app: &EffectcraftApp| app.session.project.comp(effectcraft_engine::project::ItemId(comp)).map_or(0, |c| c.layers.len());
+        let mut d = super::super::craft_link::ImportState { linked: vec![linked], ..Default::default() };
+        place_after_import(&mut app, &ctx, &d);
+        assert_eq!(layers(&app), 0, "opened from the Project panel: footage only");
+        d.place = Some(Place { comp, position: None });
+        place_after_import(&mut app, &ctx, &d);
+        assert_eq!(layers(&app), 1);
+    }
+}

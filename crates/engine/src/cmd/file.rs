@@ -341,7 +341,8 @@ impl Prober {
     /// Probe a file or image sequence as footage; the error names the file.
     fn probe(&self, src: &Source) -> std::result::Result<Probed, String> {
         let path = src.path();
-        let name = src.name();
+        // A Craft Link file shows the linked sequence's name; every other file its file name.
+        let name = link_display_name(self.services.as_ref(), path).unwrap_or_else(|| src.name());
         let fail = |e: String| format!("{path}: {e}");
         // Data files (JSON, CSV, TSV) for data-driven animation: kept as text in the project.
         if let Source::File(_) = src
@@ -729,6 +730,22 @@ fn import_vector_comp(s: &mut Session, path: &str, bytes: &[u8], page: u32, reta
     let mut out = vec![folder.0];
     out.extend(items.iter().map(|i| i.0));
     Ok((comp.0, out))
+}
+
+/// The Project panel name of the Craft Link file (`.craftlink`) at `path`: the name of the linked
+/// sequence it holds (written from FilmCraft's own name for it when the link was made), not the
+/// file's name, which stays in the item's file path. `None` for any other file, and for a link
+/// file that cannot be read or names nothing (it is then named after the file, as any footage).
+pub(super) fn link_display_name(services: &dyn crate::Services, path: &str) -> Option<String> {
+    if !craft_link::linkfile::is_link_file(std::path::Path::new(path)) {
+        return None;
+    }
+    let bytes = services.read_file_bounded(path, craft_link::linkfile::MAX_LINK_FILE).ok()?;
+    let link = craft_link::LinkFile::parse(&bytes).ok()?;
+    // Anyone can hand over a link file: one line, no control characters, at most 200 characters.
+    let name: String = link.name.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Extensions imported as data footage.

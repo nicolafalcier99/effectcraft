@@ -1203,3 +1203,33 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Copy in the Project panel with compositions selected copies them as Craft Link files (and
+/// Edit ▸ Copy is enabled for it); with nothing to copy it stays as it was. An unsaved project
+/// says to save first. Test builds copy to a clipboard in memory, never the system's.
+#[test]
+fn project_panel_copy_copies_selected_comps_as_craft_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let ctx = egui::Context::default();
+    app.ui.focused = PanelKind::Project;
+    let entries = effectcraft_engine::menus::entries();
+    let copy = entries.iter().map(|(_, e)| e).find(|e| e.command == "edit.copy").expect("Copy is in the menu");
+    assert!(!entry_enabled(&app, copy), "nothing selected");
+    assert!(invoke(&mut app, &ctx, "edit.copy", json!({})).is_err());
+    let comp = app.session.execute("comp.new", json!({"name": "Main", "width": 16, "height": 9, "duration": 1, "open": false})).unwrap()["comp"].as_u64().unwrap();
+    app.session.state.project_selection = vec![effectcraft_engine::project::ItemId(comp)];
+    assert!(entry_enabled(&app, copy));
+    let unsaved = invoke(&mut app, &ctx, "edit.copy", json!({})).unwrap_err();
+    assert!(unsaved.contains("Save the project first"), "{unsaved}");
+    app.session.path = Some(dir.path().join("Shot.ecproj").to_string_lossy().to_string());
+    let r = invoke(&mut app, &ctx, "edit.copy", json!({})).unwrap();
+    let files = crate::craft_link_clipboard::paths_of(&r);
+    assert_eq!(files.len(), 1);
+    assert!(files[0].starts_with(dir.path()) && files[0].exists(), "{}", files[0].display());
+    let told = app.session.events.iter().any(|e| matches!(e, effectcraft_engine::Event::Toast { message, .. } if message.contains("Craft Link")));
+    assert!(told, "the copy is reported");
+    // Edit ▸ Copy as Craft Link is the same command, and writes the same file again.
+    let again = invoke(&mut app, &ctx, crate::craft_link_clipboard::COPY_COMMAND, json!({})).unwrap();
+    assert_eq!(crate::craft_link_clipboard::paths_of(&again), files);
+}

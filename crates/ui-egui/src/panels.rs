@@ -6,6 +6,7 @@ pub mod camera_tracker_ui;
 pub mod comp_settings;
 pub mod content_fill_panel;
 pub mod craft_link;
+pub mod craft_link_in;
 pub mod crypto_pick;
 pub mod delete_items;
 pub mod dialogs;

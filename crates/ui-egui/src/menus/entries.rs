@@ -107,6 +107,12 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
     if cfg!(target_os = "macos") && e.command.starts_with("edit.") && app.file_dialogs.count() > 0 {
         return false;
     }
+    // Craft Link files or a FilmCraft project on the system clipboard: Paste brings them in
+    // (`invoke` asks `craft_link_in::paste` first), in the Project panel too. Enabled, the native
+    // item takes Cmd+V, which the window turns into no paste event when the clipboard has no text.
+    if e.command == "edit.paste" && crate::panels::craft_link_in::paste_ready(app) {
+        return true;
+    }
     // The Project-panel enabled rules mirror the invoke redirects, so they stand down for the
     // same reason (see the redirect block): while a text edit is open the menu items must be
     // enabled by what their routed command can do, or the menu grays out commands that work.
@@ -118,6 +124,8 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
             }
             "edit.selectAll" => return !app.session.project.items.is_empty(),
             "edit.deselectAll" => return !app.session.state.project_selection.is_empty(),
+            // Selected compositions copy as Craft Link files (the redirect in `invoke`).
+            "edit.copy" if app.session.is_enabled(crate::craft_link_clipboard::COPY_COMMAND) => return true,
             "edit.cut" | "edit.copy" | "edit.paste" | "edit.copyWithPropertyLinks" | "edit.copyWithRelativePropertyLinks" | "edit.copyExpressionOnly" => {
                 return false;
             }

@@ -218,6 +218,18 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         }
         return r;
     }
+    // Paste with Craft Link files or a FilmCraft project on the system clipboard brings them in
+    // (linked footage; on a focused composition, layers too) instead of the in-app clipboard: an
+    // in-app copy replaces the system clipboard, so its files are the newer copy
+    // (`panels::craft_link_in`).
+    // (`app_clipboard`: the system's on desktop; in tests one in memory, empty.)
+    if id == "edit.paste"
+        && no_params(&params)
+        && app.session.state.text_edit.is_none()
+        && let Some(r) = crate::panels::craft_link_in::paste(app, ctx, &mut *crate::craft_link_clipboard::app_clipboard())
+    {
+        return r;
+    }
     // The Project-panel focus redirects apply only while no text edit is open: creating a text
     // layer leaves focus on Project while the insertion point lives in the comp, so during an
     // edit these commands address the text context — redirected, Deselect All would clear a
@@ -234,6 +246,11 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
                 return run_engine(app, ctx, "project.select", json!({"items":items}));
             }
             "edit.deselectAll" => return run_engine(app, ctx, "project.select", json!({"items":[]})),
+            // Copy with compositions selected copies them as Craft Link files (FilmCraft pastes
+            // them); the engine command takes the Project selection.
+            "edit.copy" if app.session.is_enabled(crate::craft_link_clipboard::COPY_COMMAND) => {
+                return run_engine(app, ctx, crate::craft_link_clipboard::COPY_COMMAND, json!({}));
+            }
             "edit.cut" | "edit.copy" | "edit.paste" | "edit.copyWithPropertyLinks" | "edit.copyWithRelativePropertyLinks" | "edit.copyExpressionOnly" => {
                 return Err("Project clipboard actions are not supported yet".into());
             }

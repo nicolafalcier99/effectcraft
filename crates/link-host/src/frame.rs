@@ -7,6 +7,8 @@
 //! automation backend uses for a session with no window ([`Session::render_rgba8_alpha`]): final
 //! quality, 8 bits a channel, rows from the top.
 
+use std::time::{Duration, Instant};
+
 use craft_link::framing::MAX_PAYLOAD;
 use craft_link::{Alpha, FrameData, LinkError};
 use effectcraft_engine::Session;
@@ -24,9 +26,36 @@ const MAX_SIDE: u32 = 16_384;
 /// pixels. With `transparent` the frame keeps its own alpha (straight: colour is not multiplied
 /// by it); without, it is drawn over the composition's background colour and is opaque.
 pub fn frame(loaded: &mut Loaded, target: &str, frame: i64, max_side: u32, transparent: bool) -> Result<FrameData, LinkError> {
+    frame_timed(loaded, target, frame, max_side, transparent).map(|(data, _)| data)
+}
+
+/// Set to `1` to have the helper write one line per frame on standard error with the time each
+/// stage took ([`Stages`]). Standard output stays the link's alone.
+pub const TRACE_ENV: &str = "CRAFT_LINK_TRACE";
+
+/// Whether [`TRACE_ENV`] is `1` (read once).
+pub fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(TRACE_ENV).is_some_and(|v| v == "1"))
+}
+
+/// The time one frame spent in each stage of the helper.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stages {
+    /// The engine's render of the composition: layers, effects, GPU compositing and its readback
+    /// to float pixels (the engine does not split these).
+    pub render: Duration,
+    /// Float pixels to 8-bit RGBA: straight alpha (divide by alpha) or over the background.
+    pub convert: Duration,
+    /// Whether the session has the GPU compositor attached.
+    pub gpu: bool,
+}
+
+/// [`frame`], with the time each stage took.
+pub fn frame_timed(loaded: &mut Loaded, target: &str, frame: i64, max_side: u32, transparent: bool) -> Result<(FrameData, Stages), LinkError> {
     let comp = targets::resolve(&loaded.session, target)?;
-    let (width, height, rgba) = render(&loaded.session, comp, frame, max_side, transparent)?;
-    Ok(FrameData { stamp: loaded.stamp, width, height, alpha: alpha_of(transparent), rgba })
+    let (width, height, rgba, stages) = render_timed(&loaded.session, comp, frame, max_side, transparent)?;
+    Ok((FrameData { stamp: loaded.stamp, width, height, alpha: alpha_of(transparent), rgba }, stages))
 }
 
 /// How the bytes of [`render`] relate to their alpha. With `transparent` the engine writes the
@@ -39,7 +68,14 @@ fn alpha_of(transparent: bool) -> Alpha {
 /// Render one frame of `comp` and make sure of what goes on the wire: `width * height * 4` bytes,
 /// the longest side within `max_side` and within [`MAX_SIDE`], and no more bytes than one answer
 /// may carry.
+#[cfg(test)]
 fn render(session: &Session, comp: ItemId, frame: i64, max_side: u32, transparent: bool) -> Result<(u32, u32, Vec<u8>), LinkError> {
+    render_timed(session, comp, frame, max_side, transparent).map(|(w, h, rgba, _)| (w, h, rgba))
+}
+
+/// [`render`] with the time of each stage. The two stages are what
+/// [`Session::render_rgba8_alpha`] does in one call, split so that each can be timed.
+fn render_timed(session: &Session, comp: ItemId, frame: i64, max_side: u32, transparent: bool) -> Result<(u32, u32, Vec<u8>, Stages), LinkError> {
     let c = session.project.comp(comp).ok_or_else(|| LinkError::Remote(format!("composition {} is not in the project", comp.0)))?;
     // Refused before the render, not after it: a frame this large takes minutes and gigabytes to
     // draw only to be thrown away.
@@ -48,14 +84,21 @@ fn render(session: &Session, comp: ItemId, frame: i64, max_side: u32, transparen
     check_payload(expected_width, expected_height)?;
 
     let time = targets::frame_time(c, frame);
-    let (width, height, rgba) = session.render_rgba8_alpha(comp, time, max_side, transparent).map_err(|e| LinkError::Remote(e.to_string()))?;
+    let started = Instant::now();
+    let opts = effectcraft_engine::render::RenderOpts { scale, backend: effectcraft_engine::render::Backend::Auto, ..Default::default() };
+    let img = session.render(comp, time, opts);
+    let rendered = Instant::now();
+    let rgba = if transparent { img.to_rgba8() } else { img.to_rgba8_over(c.background) };
+    let stages = Stages { render: rendered - started, convert: rendered.elapsed(), gpu: session.accel.is_some() };
+    let (width, height) = (img.width, img.height);
+    drop(img);
     check_size(width, height, rgba.len())?;
     // The engine draws the composition at a smaller scale, so the longest side is already within
     // `max_side`; this only acts if a renderer ever answers with a larger picture.
     let (width, height, rgba) = fit(width, height, rgba, max_side);
     check_size(width, height, rgba.len())?;
     check_payload(width, height)?;
-    Ok((width, height, rgba))
+    Ok((width, height, rgba, stages))
 }
 
 /// The bytes of a `width` x `height` RGBA frame, or `None` where the count does not fit.

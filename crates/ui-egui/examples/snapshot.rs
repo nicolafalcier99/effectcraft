@@ -9,7 +9,9 @@
 //!
 //! Each script step is a control-channel request (`{"method":"engine.execute","params":{...}}`,
 //! see `docs/control-protocol.md`), run in order with the app settling in between. The extra
-//! method `{"method":"snap","params":{"path":"x.png"}}` writes an intermediate snapshot.
+//! method `{"method":"snap","params":{"path":"x.png"}}` writes an intermediate snapshot;
+//! `{"method":"drop","params":{"paths":["a.craftlink"],"x":400,"y":300}}` drops files at a point,
+//! as a drag from Finder does.
 //! Replies are printed to stdout as JSON lines.
 
 use std::sync::mpsc;
@@ -86,6 +88,20 @@ fn snap(h: &mut Harness<'_, EffectcraftApp>, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A file a `drop` step drops: read from disk like a file dropped from Finder.
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -132,6 +148,19 @@ fn main() {
             }
             settle(&mut harness, 0.3);
             println!("{}", json!({"method": method, "reply": {"ok": true}}));
+            continue;
+        }
+        // Files dropped from another application at a point (the pointer moves there first):
+        // {"method":"drop","params":{"paths":["/a/Main.craftlink"],"x":400,"y":300}}
+        if method == "drop" {
+            let pos = egui::pos2(params["x"].as_f64().unwrap_or(0.0) as f32, params["y"].as_f64().unwrap_or(0.0) as f32);
+            harness.input_mut().events.push(egui::Event::PointerMoved(pos));
+            settle(&mut harness, 0.1);
+            let files = params["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            let dropped: Vec<egui::DroppedFileHandle> = files.map(|p| std::sync::Arc::new(Dropped(p.into())) as egui::DroppedFileHandle).collect();
+            println!("{}", json!({"method": method, "reply": {"ok": true, "files": dropped.len()}}));
+            harness.input_mut().dropped_files = dropped;
+            settle(&mut harness, 0.3);
             continue;
         }
         let (reply_tx, reply_rx) = mpsc::channel();

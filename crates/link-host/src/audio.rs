@@ -168,7 +168,7 @@ mod tests {
         // Half a second before the composition to half a second after it, at 1000 Hz.
         let m = mix_range(&p, &Dc, None, cid, -500, 3000, 1000).expect("the composition is there");
         assert_eq!(m.len(), 6000);
-        for (i, f) in m.chunks_exact(2).enumerate() {
+        for (i, f) in m.as_chunks::<2>().0.iter().enumerate() {
             let inside = (500..2500).contains(&i);
             let (l, r) = if inside { (0.25, -0.25) } else { (0.0, 0.0) };
             assert!((f[0] - l).abs() < 1e-4 && (f[1] - r).abs() < 1e-4, "frame {i}: {} {}", f[0], f[1]);

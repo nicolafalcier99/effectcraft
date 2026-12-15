@@ -116,6 +116,18 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
     // import meanwhile. The errors name their files.
     errors.extend(crate::menus::import_aep_projects(app, aep));
 
+    // A FilmCraft project opens Import FilmCraft Sequence; dropped on a composition, the sequences
+    // picked become layers too (`panels::craft_link_in`). Craft Link files stay in `rest`.
+    if rest.iter().any(|p| crate::panels::craft_link_in::is_filmcraft_project(std::path::Path::new(p))) {
+        let place = crate::panels::craft_link_in::drop_place_at_pointer(app, &ctx, handed_by_a_floating_window, has_project);
+        errors.extend(crate::panels::craft_link_in::take_filmcraft_drop(app, &mut rest, place));
+    }
+    // A Craft Link file to one of EffectCraft's own compositions (dragged out and back, or from
+    // Finder) is never imported as a link to itself.
+    if crate::panels::craft_link_in::take_own_links(&mut rest) > 0 {
+        errors.push(crate::i18n::tr("That composition is already in this project").to_string());
+    }
+
     if !rest.is_empty() {
         let viewer = app
             .auto

@@ -189,6 +189,13 @@ pub fn clipboard_text() -> Option<String> {
     NSPasteboard::generalPasteboard().stringForType(&ty).map(|s| s.to_string())
 }
 
+/// The general pasteboard's change count: changes whenever anything is copied (Craft Link's
+/// Edit ▸ Paste enabling reads the files again only then).
+pub fn clipboard_stamp() -> i64 {
+    use objc2_app_kit::NSPasteboard;
+    NSPasteboard::generalPasteboard().changeCount() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

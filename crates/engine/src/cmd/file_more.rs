@@ -1150,7 +1150,8 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         f.native_rate = None;
         f.sync_sequence_duration();
     }
-    let name = src.name();
+    // A Craft Link file is named after the sequence it links, as on import.
+    let name = super::file::link_display_name(s.services.as_ref(), &path).unwrap_or_else(|| src.name());
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
     // does when you locate one).
     let moved = match s.project.item(item).map(|it| &it.kind) {

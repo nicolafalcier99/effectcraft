@@ -52,6 +52,8 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 craft-ui = { workspace = true }
 # Craft Link: the worker that sees a linked FilmCraft project being saved (`app/frame.rs`).
 effectcraft-link = { workspace = true }
+# Craft Link: compositions copied as `.craftlink` files, pasted files read back (`craft_link_clipboard.rs`).
+arboard = { version = "=3.6.1", default-features = false }
 craft-update = { workspace = true }
 # Waits for the display pass's error scopes (immediately ready on native wgpu).
 pollster = { workspace = true }

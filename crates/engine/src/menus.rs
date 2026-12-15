@@ -668,6 +668,7 @@ Edit
   Copy with Property Links | edit.copyWithPropertyLinks
   Copy with Relative Property Links | edit.copyWithRelativePropertyLinks
   Copy Expression Only | edit.copyExpressionOnly
+  Copy as Craft Link | link.copyComposition
   Paste | edit.paste
   Paste Reversed Keyframes | edit.pasteReversedKeyframes
   Paste Text and Match Formatting | edit.pasteTextMatchFormatting

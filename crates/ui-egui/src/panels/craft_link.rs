@@ -78,6 +78,11 @@ pub struct ImportState {
     pub job: Option<String>,
     /// Whether `job` is the import (else it is the list).
     pub importing: bool,
+    /// Opened by a drop or paste on a composition: the sequences imported become layers of it
+    /// too (`panels::craft_link_in`).
+    pub place: Option<super::craft_link_in::Place>,
+    /// The items the last whole import stands for (made or already linked), for `place`.
+    pub linked: Vec<u64>,
 }
 
 /// The project a command names: `project`, as the Craft Link commands call it (`path` is read
@@ -225,6 +230,12 @@ fn imported(d: &mut ImportState, result: &Value) -> bool {
     }
     if errors.len() > MAX_ERRORS {
         d.errors.push(tr_args("{} more could not be imported.", &[&(errors.len() - MAX_ERRORS)]));
+    }
+    // What came in is placed when the dialog closes, also after a partial import.
+    for id in super::craft_link_in::linked_items(result) {
+        if !d.linked.contains(&id) {
+            d.linked.push(id);
+        }
     }
     d.errors.is_empty()
 }
@@ -414,6 +425,44 @@ fn buttons(ui: &mut egui::Ui, auto: &mut Registry, t: &Tokens, d: &ImportState, 
     });
 }
 
+/// The dialog's height for what it shows, so it ends under its buttons as the app's other dialogs
+/// do (a fixed height left half of it empty with one sequence): the frame, title, two lines of
+/// intro, the project row and the buttons, then the list (at most what its scroll area shows),
+/// Select All, the waiting lines and the errors. It is the least height: text a language wraps
+/// onto more lines grows the dialog past it.
+fn dialog_height(d: &ImportState) -> f32 {
+    /// A list row (a check box) and the grid's spacing; the column heads.
+    const ROW: f32 = 25.0;
+    const HEADS: f32 = 16.0;
+    /// The list's scroll area stops growing here (`sequence_rows`).
+    const LIST_MAX: f32 = 200.0;
+    /// A spinner line (`waiting`).
+    const WAIT: f32 = 22.0;
+    /// An error wraps at about this many characters, a line this high.
+    const ERROR_CHARS: usize = 85;
+    const ERROR_LINE: f32 = 17.0;
+    // (190 left the buttons cut and a scroll bar with one sequence: E-e-drop-fcproj-opens-dialog.png.)
+    let mut h = 206.0;
+    if !d.listed {
+        h += WAIT;
+    } else if !d.sequences.is_empty() {
+        h += (HEADS + ROW * d.sequences.len() as f32).min(LIST_MAX);
+        if d.sequences.len() > 1 && d.job.is_none() {
+            h += 30.0;
+        }
+    } else if d.errors.is_empty() {
+        h += 20.0;
+    }
+    if d.importing {
+        h += 6.0 + WAIT;
+    }
+    if !d.errors.is_empty() {
+        let lines: usize = d.errors.iter().map(|e| e.chars().count().div_ceil(ERROR_CHARS).max(1)).sum();
+        h += 8.0 + ERROR_LINE * lines as f32;
+    }
+    h
+}
+
 /// Everything inside the dialog's frame.
 fn body(ui: &mut egui::Ui, auto: &mut Registry, t: &Tokens, d: &mut ImportState, answer: &mut Answer) {
     let intro = tr("Each sequence you import becomes footage that follows the FilmCraft project: save there and the picture here updates.");
@@ -457,7 +506,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ctx.request_repaint();
     }
     let mut answer = Answer { close: done, ..Answer::default() };
-    super::dialogs::modal_vertical(ctx, "Import FilmCraft Sequence", vec2(600.0, 400.0), t, |ui| {
+    super::dialogs::modal_vertical(ctx, "Import FilmCraft Sequence", vec2(600.0, dialog_height(&d)), t, |ui| {
         body(ui, &mut app.auto, t, &mut d, &mut answer);
     });
     if !answer.import && !answer.close && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -485,6 +534,7 @@ fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, mut d: ImportState, ans
     }
     if close {
         cancel_job(app, &mut d);
+        super::craft_link_in::place_after_import(app, ctx, &d);
         app.dialog_state.craft_link = ImportState::default();
         // An import may have opened a dialog of its own: only this one is closed.
         if app.dialog == Some(Dialog::CraftLinkImport) {
@@ -566,5 +616,21 @@ mod tests {
         assert!(d.errors.iter().any(|e| e.contains("Outro")), "{:?}", d.errors);
         d.errors.clear();
         assert!(imported(&mut d, &json!({"items": [3, 4], "errors": []})), "nothing failed: the dialog closes");
+    }
+
+    /// The dialog is as tall as what it shows: one sequence makes a low dialog (the fixed 400 px
+    /// one was half empty), more sequences and errors a taller one, and a long list stops growing
+    /// where its scroll area does.
+    #[test]
+    fn the_dialog_is_as_tall_as_its_content() {
+        let seq = |n: usize| Sequence { id: n.to_string(), name: format!("S{n}"), checked: true, ..Sequence::default() };
+        let with = |n: usize| ImportState { path: "/p/film.fcproj".into(), listed: true, sequences: (0..n).map(seq).collect(), ..ImportState::default() };
+        let one = dialog_height(&with(1));
+        assert!(one < 300.0, "{one}");
+        assert!(dialog_height(&with(3)) > one);
+        let mut failed = with(1);
+        failed.errors = vec!["x".repeat(300)];
+        assert!(dialog_height(&failed) > one);
+        assert_eq!(dialog_height(&with(40)), dialog_height(&with(80)), "the list scrolls past its cap");
     }
 }

@@ -71,6 +71,31 @@ fn find_gpu() -> Option<Arc<dyn Accelerator>> {
     }
 }
 
+/// Milliseconds, for a trace line.
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// The trace line of one frame answered: from the cache (`stages` None) or drawn.
+fn trace_frame(frame: i64, f: &FrameData, transparent: bool, stages: Option<frame::Stages>, project_ms: f64, started: std::time::Instant) {
+    let s = stages.unwrap_or_default();
+    log_trace(&format!(
+        "craft-link-trace frame {frame} {}x{} transparent={transparent} gpu={}: project {project_ms:.2} ms, render {:.2} ms, convert {:.2} ms, cache {}, host total {:.2} ms",
+        f.width,
+        f.height,
+        s.gpu,
+        ms(s.render),
+        ms(s.convert),
+        if stages.is_some() { "miss" } else { "hit" },
+        ms(started.elapsed())
+    ));
+}
+
+/// One trace line on standard error ([`frame::TRACE_ENV`]); a failed write is ignored.
+fn log_trace(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 impl Default for EffectCraftHost {
     fn default() -> Self {
         Self::new()
@@ -92,8 +117,28 @@ impl LinkHost for EffectCraftHost {
     }
 
     fn frame(&mut self, project: &Path, target: &str, frame: i64, max_side: u32, transparent: bool) -> Result<FrameData, LinkError> {
-        let loaded = self.cache.get(absolute(project)?)?;
-        frame::frame(loaded, target, frame, max_side, transparent)
+        let started = std::time::Instant::now();
+        let project = absolute(project)?;
+        let loaded = self.cache.get(project)?;
+        let project_ms = ms(started.elapsed());
+        // No frame cache here (lead, 02:50): FilmCraft keeps the frames it got (512 MiB), and a
+        // comp holding linked FilmCraft footage changes with THAT project's saves, which this
+        // project's stamp does not see.
+        let answer = frame::frame_timed(loaded, target, frame, max_side, transparent);
+        match answer {
+            Ok((f, stages)) => {
+                if frame::tracing() {
+                    trace_frame(frame, &f, transparent, Some(stages), project_ms, started);
+                }
+                Ok(f)
+            }
+            Err(e) => {
+                if frame::tracing() {
+                    log_trace(&format!("craft-link-trace frame {frame}: error after {:.2} ms: {e}", ms(started.elapsed())));
+                }
+                Err(e)
+            }
+        }
     }
 
     fn audio(&mut self, project: &Path, target: &str, start: i64, frames: u32, sample_rate: u32) -> Result<AudioData, LinkError> {

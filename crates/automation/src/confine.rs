@@ -81,6 +81,8 @@ const REFUSED: &[&str] = &[
     // files into the watched folder: neither is a path the agent gives, so neither is checked.
     "file.watchFolder",
     "file.watchFolder.poll",
+    // Craft Link: opens the linked project in FilmCraft, another application.
+    "link.editOriginal",
 ];
 
 /// Most numbered folders `check_render_folder` inspects for one output; more are refused.
@@ -164,6 +166,14 @@ const WRITES: &[(&str, &[&str])] = &[
 /// Commands that write where they are not told: the project's file, the Render Queue's outputs.
 const IMPLICIT_WRITES: &[&str] = &["file.save", "file.incrementAndSave", "renderQueue.render", "render.preRender"];
 
+/// Craft Link commands that write `.craftlink` files: into the folder [`LINK_FOLDER`] beside the
+/// project that holds the link (beside the linked FilmCraft project while this one has no file),
+/// or, for `link.exportLinkFile`, to its `path`, which must stay inside this project's folder.
+const WRITES_LINK_FILES: &[&str] = &["link.copyComposition", "link.exportLinkFile", "link.importSequence"];
+
+/// The folder Craft Link files are written to, beside a project file (the engine's `FOLDER`).
+const LINK_FOLDER: &str = "Craft Link";
+
 /// Commands that queue a render, whose output defaults to the project's folder when not given.
 const QUEUES_AN_OUTPUT: &[&str] = &["renderQueue.add", "render.preRender", "file.createProxy"];
 
@@ -174,6 +184,11 @@ pub enum Lookup {
     ProjectFile,
     /// Every output of the queued Render Queue items (`renderQueue.list`).
     RenderOutputs,
+    /// Where a Craft Link command writes its `.craftlink` files (`project.summary` → `path`):
+    /// the folder `Craft Link` beside the project file, or beside `linked` (the FilmCraft project
+    /// `link.importSequence` links) when this project has no file; `given` (the `path` of
+    /// `link.exportLinkFile`) must be inside the project's folder.
+    LinkFiles { linked: Option<String>, given: Option<String> },
     /// Whether the open project has a file (`project.summary` → `path`): a render queued without
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
@@ -391,6 +406,12 @@ impl Confinement {
         if QUEUES_AN_OUTPUT.contains(&id) && !gave_a_file {
             lookups.push(Lookup::QueueDefault);
         }
+        if WRITES_LINK_FILES.contains(&id) {
+            let text = |key: &str| params.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let linked = if id == "link.importSequence" { text("project").or_else(|| text("path")) } else { None };
+            let given = if id == "link.exportLinkFile" { text("path") } else { None };
+            lookups.push(Lookup::LinkFiles { linked, given });
+        }
         if IMPLICIT_WRITES.contains(&id) && !(given && id == "file.save") {
             lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
         }
@@ -412,6 +433,26 @@ impl Confinement {
                     "the project has no file yet, so the default output would go to the home folder: give `output` inside an automation write root, or save the project inside one first".into(),
                 )),
             },
+            Lookup::LinkFiles { linked, given } => {
+                let holder = found.get("path").and_then(Value::as_str).or(linked.as_deref()).ok_or_else(|| {
+                    Error::BadArgs("the project has no file yet: save it inside an automation write root first (Craft Link files go beside it)".into())
+                })?;
+                let dir = Path::new(holder).parent().filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| {
+                    Error::BadArgs(format!("`{holder}`: give the project an absolute path inside an automation write root"))
+                })?;
+                match given {
+                    None => self.check(&dir.join(LINK_FOLDER).to_string_lossy(), Access::Write).map(drop),
+                    Some(path) => {
+                        let real = self.check(path, Access::Write)?;
+                        let home = resolve(dir).ok_or_else(|| Error::BadArgs(format!("`{}` can't be resolved", dir.display())))?;
+                        if real.starts_with(&home) {
+                            Ok(())
+                        } else {
+                            Err(Error::BadArgs(format!("cannot write `{path}`: a Craft Link file goes inside the project's folder `{}`", dir.display())))
+                        }
+                    }
+                }
+            }
             Lookup::RenderOutputs => {
                 let items = found.get("items").or(Some(found)).and_then(Value::as_array).cloned().unwrap_or_default();
                 for it in items.iter().filter(|it| it.get("render").and_then(Value::as_bool) != Some(false)) {
@@ -881,6 +922,51 @@ mod tests {
         assert!(c.check_command("templates.create", &create(p(&write, "new.ecproj"))).is_ok());
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": "[compName]_proxy"})).is_ok(), "a template name");
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": p(&outside, "proxy.mov")})).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Craft Link: opening FilmCraft is refused; the commands that write `.craftlink` files write
+    /// only into the folder `Craft Link` beside the project (inside a write root), and an exported
+    /// link file's `path` stays inside the project's folder.
+    #[test]
+    fn craft_link_writes_stay_in_the_projects_folder() {
+        let base = std::env::temp_dir().join(format!("ec-confine-craft-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+        for d in [&read, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let p = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+        let e = c.check_command("link.editOriginal", &serde_json::json!({})).unwrap_err().to_string();
+        assert!(e.contains("not available while file access is confined"), "{e}");
+        let saved = |d: &std::path::Path| serde_json::json!({"path": p(d, "Shot.ecproj")});
+        let unsaved = serde_json::json!({"path": null});
+        let lookup = |id: &str, params: serde_json::Value| {
+            let mut l = c.check_command(id, &params).unwrap();
+            assert_eq!(l.len(), 1, "{id}: {l:?}");
+            l.remove(0)
+        };
+        // Copy as Craft Link: beside the saved project, only inside a write root.
+        let copy = lookup("link.copyComposition", serde_json::json!({}));
+        assert!(c.check_lookup(&copy, &saved(&write)).is_ok());
+        assert!(c.check_lookup(&copy, &saved(&read)).is_err(), "a read root is not written to");
+        assert!(c.check_lookup(&copy, &saved(&outside)).is_err());
+        assert!(c.check_lookup(&copy, &unsaved).is_err(), "an unsaved project has no folder");
+        // Import FilmCraft Sequence: the FilmCraft project is read; the link files go beside this
+        // project, or beside the FilmCraft one while this one has no file.
+        assert!(c.check_command("link.importSequence", &serde_json::json!({"project": p(&outside, "Edit.fcproj")})).is_err());
+        let import = |d: &std::path::Path| lookup("link.importSequence", serde_json::json!({"project": p(d, "Edit.fcproj")}));
+        assert!(c.check_lookup(&import(&read), &saved(&write)).is_ok());
+        assert!(c.check_lookup(&import(&read), &unsaved).is_err(), "beside a FilmCraft project in a read root");
+        assert!(c.check_lookup(&import(&write), &unsaved).is_ok());
+        // Export Composition Link: its own `path` stays inside the project's folder.
+        let export = |path: String| lookup("link.exportLinkFile", serde_json::json!({"path": path}));
+        assert!(c.check_command("link.exportLinkFile", &serde_json::json!({"path": p(&outside, "A.craftlink")})).is_err());
+        assert!(c.check_lookup(&export(p(&write.join("Craft Link"), "A.craftlink")), &saved(&write)).is_ok());
+        std::fs::create_dir_all(write.join("other")).unwrap();
+        assert!(c.check_lookup(&export(p(&write, "A.craftlink")), &saved(&write.join("other"))).is_err(), "outside the project's folder");
+        assert!(c.check_lookup(&lookup("link.exportLinkFile", serde_json::json!({})), &saved(&write)).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 

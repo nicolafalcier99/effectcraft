@@ -234,7 +234,7 @@ fn check_first_frames(client: &LinkClient, project: &Path, target: &TargetInfo, 
     assert_eq!(first.stamp, stamp);
     assert!(is_red(pixel(&first, WIDTH / 2, HEIGHT / 2)), "the solid: {:?}", pixel(&first, WIDTH / 2, HEIGHT / 2));
     assert!(is_blue(pixel(&first, 2, 2)), "the background: {:?}", pixel(&first, 2, 2));
-    assert!(first.rgba.chunks_exact(4).all(|p| p[3] == 255), "a frame over the background is opaque");
+    assert!(first.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "a frame over the background is opaque");
 
     // With transparency the background is not drawn.
     let clear = client.frame(project, &target.id, 0, 0, true).unwrap();

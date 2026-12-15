@@ -544,7 +544,13 @@ fn details_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
             lines.push(format!("Δ {}, {:.2} fps", fmt_dur(d.seconds(), fps), fps));
         }
         if let ItemKind::Footage(f) = &it.kind {
-            lines.push(f.codec.clone());
+            // Craft Link footage is named after its sequence: the link file's name joins its kind.
+            let path = std::path::Path::new(&f.path);
+            let link_file = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("craftlink"));
+            match path.file_name().filter(|_| link_file) {
+                Some(file) => lines.push(format!("{} · {}", f.codec, file.to_string_lossy())),
+                None => lines.push(f.codec.clone()),
+            }
         }
         for (i, l) in lines.iter().enumerate() {
             let r = widgets::text_fit(p, pos2(tx, thumb.min.y + 22.0 + 13.0 * i as f32), Align2::LEFT_CENTER, l, Tokens::ui(11.0), max_w, t.text_dim);
@@ -1504,6 +1510,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     });
     marquee_select(app, &ctx, &lp, list, &empty, &rows);
+    // Craft Link: a comp drag that leaves the window becomes a system drag of `.craftlink` files.
+    crate::craft_link_drag::watch(app, &ctx);
     for (id, params) in actions {
         if let Err(e) = crate::menus::invoke(app, &ctx, &id, params) {
             app.ui.status = e;

@@ -56,11 +56,24 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // Events already queued belong to earlier invocations (`engine.execute` defers them).
     let queued = app.session.events.len();
     let before = home_mark(app);
+    // Only the user's Copy (menu, keys: no parameters) fills the system clipboard.
+    let to_clipboard = id == crate::craft_link_clipboard::COPY_COMMAND && super::invoke::no_params(&params);
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
     } else if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() {
         ctx.copy_text(clipboard_text(&app.session));
+    }
+    // Copy as Craft Link: the engine wrote the link files; their FILES go on the system clipboard
+    // (FilmCraft and Finder paste them). A clipboard that refused them fails the command.
+    if to_clipboard && let Ok(answer) = &r {
+        match crate::craft_link_clipboard::put_answer(crate::craft_link_clipboard::app_clipboard().as_mut(), answer) {
+            Ok(toast) => app.session.toast(toast),
+            Err(e) => {
+                app.ui.status = e.clone();
+                r = Err(e);
+            }
+        }
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);

@@ -104,14 +104,14 @@ fn byte_len(width: u32, height: u32) -> usize {
 /// Whether every pixel has the colour of the first one.
 fn one_colour(rgba: &[u8]) -> bool {
     match rgba.get(..4) {
-        Some(first) => rgba.chunks_exact(4).all(|p| p == first),
+        Some(first) => rgba.as_chunks::<4>().0.iter().all(|p| p.as_slice() == first),
         None => true,
     }
 }
 
 /// How many pixels differ between two frames of the same size.
 fn pixels_differing(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x != y).count()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(x, y)| x != y).count()
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn a_frame_is_rgba_of_the_composition_size_and_shows_the_layers() {
     assert!(!one_colour(&f.rgba), "the box is on the background");
     assert_eq!(f.stamp, stamp, "rendered from the file that was opened");
     // Drawn over the background: every pixel opaque.
-    assert!(f.rgba.chunks_exact(4).all(|p| p[3] == 255), "an opaque frame has alpha 255 everywhere");
+    assert!(f.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "an opaque frame has alpha 255 everywhere");
     assert_ne!(f.alpha, Alpha::Straight, "an opaque frame is not announced as straight alpha");
     // The same frame asked twice is the same picture.
     let again = full_frame(&mut host, &fx.path, &t.id, 0);
@@ -235,8 +235,8 @@ fn a_transparent_frame_keeps_the_empty_part_clear() {
     assert_eq!((clear.width, clear.height), (t.width, t.height));
     assert_eq!(clear.rgba.len(), byte_len(clear.width, clear.height));
     assert_ne!(clear.alpha, Alpha::Opaque);
-    assert!(clear.rgba.chunks_exact(4).any(|p| p[3] == 0), "nothing is drawn beside the box");
-    assert!(clear.rgba.chunks_exact(4).any(|p| p[3] == 255), "the box itself is solid");
+    assert!(clear.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0), "nothing is drawn beside the box");
+    assert!(clear.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255), "the box itself is solid");
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn check_silence((response, payload): &Answer, stamp: Stamp, sample_rate: u32, f
             assert_eq!((*rate, *n), (sample_rate, frames));
             assert_eq!(*s, stamp);
             assert_eq!(payload.len(), *n as usize * usize::from(*channels) * 4);
-            let silent = payload.chunks_exact(4).all(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0.0);
+            let silent = payload.as_chunks::<4>().0.iter().all(|b| f32::from_le_bytes(*b) == 0.0);
             assert!(silent, "a composition without sound is silence");
         }
         other => panic!("audio was answered with {other:?}"),

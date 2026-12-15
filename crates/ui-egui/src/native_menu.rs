@@ -390,6 +390,8 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     s.state.selected_vertices.len().hash(&mut h);
     s.state.clipboard.len().hash(&mut h);
     s.state.key_clipboard.len().hash(&mut h);
+    // Edit ▸ Paste follows Craft Link files on the system clipboard (read only when it changes).
+    crate::panels::craft_link_in::paste_ready(app).hash(&mut h);
     (s.history.undo.len(), s.history.redo.len()).hash(&mut h);
     s.journal.len().hash(&mut h);
     s.journal.last().map(|j| &j.0).hash(&mut h);

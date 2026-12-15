@@ -10,6 +10,8 @@
 //! - `link.importSequence`: one link file per chosen sequence, imported as footage (one undo step).
 //! - `link.editOriginal`: open the linked project in FilmCraft.
 //! - `link.exportLinkFile`: a link file for one of this project's compositions, for FilmCraft.
+//! - `link.copyComposition`: link files for the chosen compositions; the frontend puts the files
+//!   on the system clipboard (Edit ▸ Copy as Craft Link, Copy in the Project panel).
 //! - `link.status`: whether FilmCraft answers as a helper.
 
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ const LIST: &str = "link.listTargets";
 const IMPORT: &str = "link.importSequence";
 const EDIT: &str = "link.editOriginal";
 const EXPORT: &str = "link.exportLinkFile";
+const COPY: &str = "link.copyComposition";
 
 /// The folder link files are written to, beside a project file.
 const FOLDER: &str = "Craft Link";
@@ -486,6 +489,79 @@ fn export_link_file(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// The compositions `link.copyComposition` copies: `comps` (or `items`), by id or name, else the
+/// compositions selected in the Project panel; each once, in the order given.
+fn copy_comps(s: &Session, p: &Value) -> Result<Vec<ItemId>> {
+    let one = p.get("comp").filter(|v| !v.is_null()).map(|v| Value::Array(vec![v.clone()]));
+    let given = p.get("comps").filter(|v| !v.is_null()).or_else(|| p.get("items").filter(|v| !v.is_null())).or(one.as_ref());
+    let picked: Vec<ItemId> = match given {
+        Some(Value::Array(list)) => {
+            let mut out = Vec::with_capacity(list.len());
+            for v in list {
+                if !(v.is_u64() || v.is_string()) {
+                    return Err(bad(COPY, format!("comps: a composition id or name, not {v}")));
+                }
+                out.push(comp_id(s, &json!({ "comp": v }))?);
+            }
+            out
+        }
+        Some(_) => return Err(bad(COPY, "comps: a list of composition ids")),
+        None => s.state.project_selection.iter().copied().filter(|id| s.project.comp(*id).is_some()).collect(),
+    };
+    let mut once: Vec<ItemId> = Vec::with_capacity(picked.len());
+    for id in picked {
+        if !once.contains(&id) {
+            once.push(id);
+        }
+    }
+    if once.is_empty() {
+        return Err(bad(COPY, "select one or more compositions in the Project panel first"));
+    }
+    if once.len() > MAX_TARGETS {
+        return Err(bad(COPY, format!("{} compositions are too many to copy at once (at most {MAX_TARGETS})", once.len())));
+    }
+    Ok(once)
+}
+
+/// Edit ▸ Copy as Craft Link (and Copy in the Project panel): one link file per composition in
+/// the folder `Craft Link` beside the project file, the same file again when the same composition
+/// is copied again. The engine has no clipboard: the frontend puts `files` on the system's.
+/// FilmCraft opens the saved project file, so an unsaved project is refused.
+fn copy_composition(s: &mut Session, p: &Value) -> Result<Value> {
+    // A plain sentence for the status line, not a parameter error: nothing was wrong with the call.
+    let own = s.path.clone().ok_or_else(|| EngineError::Other("Save the project first: FilmCraft opens the saved file".into()))?;
+    let comps = copy_comps(s, p)?;
+    let project = absolute(s, &own);
+    let folder = link_folder(s, &project);
+    let mut taken: Vec<PathBuf> = Vec::with_capacity(comps.len());
+    let mut files: Vec<String> = Vec::with_capacity(comps.len());
+    let mut names: Vec<String> = Vec::with_capacity(comps.len());
+    for cid in &comps {
+        let name = s.project.item(*cid).map(|i| i.name.clone()).unwrap_or_default();
+        let (path, link) = place(s, &folder, App::Effectcraft, &project, &cid.0.to_string(), &name, &taken)?;
+        write_link(s, &link, &path, COPY)?;
+        files.push(text(&path, COPY)?.to_string());
+        names.push(name);
+        taken.push(path);
+    }
+    Ok(json!({
+        "files": files,
+        "comps": comps.iter().map(|c| c.0).collect::<Vec<_>>(),
+        "names": names,
+        "folder": folder.to_string_lossy(),
+        "project": project.to_string_lossy(),
+        "unsavedChanges": s.is_dirty(),
+    }))
+}
+
+fn has_comp_selected(s: &Session) -> std::result::Result<(), String> {
+    if s.state.project_selection.iter().any(|id| s.project.comp(*id).is_some()) {
+        Ok(())
+    } else {
+        Err("select one or more compositions in the Project panel first".into())
+    }
+}
+
 /// Whether FilmCraft is there and answers as a helper: `found` (a binary to start), then `ready`
 /// with its `protocol` and `version` when it answered. Starts the helper when it is not running.
 fn status(_: &mut Session, _: &Value) -> Result<Value> {
@@ -577,6 +653,15 @@ pub fn specs() -> Vec<CommandSpec> {
             can_export,
             export_link_file
         ),
+        cmd!(
+            "link.copyComposition",
+            "Copy as Craft Link",
+            ["Edit"],
+            None,
+            "{comps?: [composition id or name; default the compositions selected in the Project panel], items? (the same; names them with nothing selected)} — writes one .craftlink file per composition into the folder `Craft Link` beside the saved project file (the same file when copied again) for the frontend to put on the system clipboard; the project must be saved; returns {files, comps, names, folder, project, unsavedChanges}",
+            has_comp_selected,
+            copy_composition
+        ),
         query!(
             "link.status",
             "Craft Link Status",
@@ -613,6 +698,66 @@ mod tests {
         assert!(ids(json!({"targets": ["Missing"]})).is_err());
         assert!(ids(json!({"targets": []})).is_err());
         assert_eq!(ids(json!({"target": 12})).unwrap(), ["12"]);
+    }
+
+    /// A saved session in a fresh folder with compositions named `names`; their ids.
+    fn saved(names: &[&str]) -> (tempfile::TempDir, Session, Vec<u64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new();
+        let ids = names
+            .iter()
+            .map(|n| s.execute("comp.new", json!({"name": n, "width": 16, "height": 9, "duration": 1, "open": false})).unwrap()["comp"].as_u64().unwrap())
+            .collect();
+        s.path = Some(dir.path().join("Shot.ecproj").to_string_lossy().to_string());
+        (dir, s, ids)
+    }
+
+    fn files(r: &Value) -> Vec<PathBuf> {
+        r["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn copying_writes_one_link_file_per_composition_beside_the_project() {
+        let (dir, mut s, ids) = saved(&["Main", "Intro"]);
+        s.state.project_selection = ids.iter().map(|i| ItemId(*i)).collect();
+        let r = s.execute(COPY, json!({})).unwrap();
+        let written = files(&r);
+        assert_eq!(written.len(), 2);
+        for (path, id) in written.iter().zip(&ids) {
+            assert!(path.starts_with(dir.path().join(FOLDER)), "{}", path.display());
+            let link = LinkFile::parse(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(link.app, App::Effectcraft);
+            assert_eq!(link.target, id.to_string());
+            assert_eq!(link.project_path(path), dir.path().join("Shot.ecproj"));
+        }
+        assert_ne!(written[0], written[1]);
+    }
+
+    #[test]
+    fn the_same_composition_copied_twice_is_the_same_file() {
+        let (dir, mut s, ids) = saved(&["Main", "Main"]);
+        // `items` names them without a Project selection (the dispatcher's explicit target).
+        let first = files(&s.execute(COPY, json!({"items": [ids[0]]})).unwrap());
+        let again = files(&copy_composition(&mut s, &json!({"comps": [ids[0], ids[0]]})).unwrap());
+        assert_eq!(first, again);
+        // Another composition of the same name gets a file of its own.
+        let other = files(&copy_composition(&mut s, &json!({"comps": [ids[1]]})).unwrap());
+        assert_ne!(other, first);
+        assert_eq!(std::fs::read_dir(dir.path().join(FOLDER)).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn copying_needs_a_saved_project_and_a_composition() {
+        let mut s = Session::new();
+        let id = s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 9, "duration": 1})).unwrap()["comp"].as_u64().unwrap();
+        let e = copy_composition(&mut s, &json!({"comps": [id]})).unwrap_err();
+        assert!(e.to_string().contains("Save the project first"), "{e}");
+        let (_dir, mut s, _) = saved(&["Main"]);
+        // (A new composition is selected in the Project panel.)
+        s.state.project_selection = Default::default();
+        assert!(s.execute(COPY, json!({})).is_err(), "nothing selected");
+        assert!(copy_composition(&mut s, &json!({"comps": [999]})).is_err());
+        assert!(copy_composition(&mut s, &json!({"comps": [true]})).is_err());
     }
 
     #[test]

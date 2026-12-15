@@ -298,9 +298,7 @@ mod tests {
     /// The requests as a client writes them, with ids 1, 2, 3...
     fn requests(ops: Vec<Op>) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::new();
-        let mut id: u64 = 0;
-        for op in ops {
-            id += 1;
+        for (id, op) in (1_u64..).zip(ops) {
             framing::write_request(&mut bytes, &Request { id, op }).unwrap();
         }
         bytes
