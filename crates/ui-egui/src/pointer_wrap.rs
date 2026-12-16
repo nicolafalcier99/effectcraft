@@ -235,6 +235,34 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
     }
 }
 
+/// How long macOS holds back the mouse's own events after a program moves the cursor, by default.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const DEFAULT_EVENT_SUPPRESSION_SECS: f64 = 0.25;
+
+/// Move the cursor with the OS's hold-back of mouse events switched off, then switch it back on,
+/// also when the move fails. On macOS the hold-back paused a wrapped drag for 100-800 ms after
+/// every wrap (no pointer event at all), so a hand that stopped and let go there lost the drag.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn warp_without_event_suppression<R>(mut set_suppression: impl FnMut(f64), warp: impl FnOnce() -> R) -> R {
+    set_suppression(0.0);
+    let moved = warp();
+    set_suppression(DEFAULT_EVENT_SUPPRESSION_SECS);
+    moved
+}
+
+/// Sets how long macOS holds back the mouse's own events after a program moves the cursor.
+#[cfg(target_os = "macos")]
+fn set_event_suppression(seconds: f64) {
+    // Deprecated with no replacement for cursor moves: the event-source variant covers posted
+    // events only.
+    #[allow(deprecated)]
+    let _ = objc2_core_graphics::CGSetLocalEventsSuppressionInterval(seconds);
+}
+
+/// Other systems deliver the pointer's events right after a cursor move.
+#[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn set_event_suppression(_seconds: f64) {}
+
 /// Native monitor coordinates are physical pixels; egui input uses UI points.
 /// Use the monitor containing the original press, including negative desktop origins.
 #[cfg(not(target_arch = "wasm32"))]
@@ -272,7 +300,7 @@ pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
         let mut target = origin;
         target.x = (to.x * ppp).round() as i32;
         target.y = (to.y * ppp).round() as i32;
-        match window.set_cursor_position(target) {
+        match warp_without_event_suppression(set_event_suppression, || window.set_cursor_position(target)) {
             // Remember the actual device pixel to avoid fractional-DPI drift on every wrap.
             Ok(()) => Some(pos2(target.x as f32 / ppp, target.y as f32 / ppp)),
             Err(e) => {

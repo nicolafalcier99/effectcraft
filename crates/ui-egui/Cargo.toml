@@ -41,6 +41,11 @@ image = { workspace = true }
 half = { workspace = true }
 bytemuck = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# A drag that wraps at the screen's edge switches off macOS's hold-back of mouse events around the
+# cursor move (pointer_wrap.rs). MIT OR Apache-2.0 OR Zlib; already in the tree through arboard.
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGError", "CGRemoteOperation"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Floating panels open in OS windows of their own on desktop; the web keeps them in the page.
 craft-ui = { workspace = true }

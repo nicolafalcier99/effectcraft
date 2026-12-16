@@ -375,6 +375,27 @@ fn release_does_not_restore_a_pointer_outdated_by_a_new_press_or_departure() {
     }
 }
 
+/// macOS paused a wrapped drag after every cursor move because it held back the mouse's events:
+/// the hold-back is off while the cursor moves and back on afterwards, also when the move fails,
+/// so other cursor moves keep the system's usual behaviour.
+#[test]
+fn the_cursor_moves_with_the_event_hold_back_off_and_switches_it_back_on() {
+    for result in [Ok(()), Err(())] {
+        let suppression = std::cell::Cell::new(None::<f64>);
+        let mut during = None;
+        let moved = warp_without_event_suppression(
+            |s| suppression.set(Some(s)),
+            || {
+                during = suppression.get();
+                result
+            },
+        );
+        assert_eq!(moved, result);
+        assert_eq!(during, Some(0.0), "events are not held back while the cursor moves");
+        assert!(suppression.get().is_some_and(|s| s > 0.0), "the hold-back is back on after the move: {:?}", suppression.get());
+    }
+}
+
 /// The real app, one frame at a time, with the hooks the desktop frame loop runs around egui.
 struct AppRig {
     app: crate::EffectcraftApp,
