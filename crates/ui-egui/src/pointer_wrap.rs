@@ -1,5 +1,5 @@
 //! Continuous scrubbing across native monitor edges: number fields and the Composition viewer's
-//! move, scale, rotate, anchor, pan and camera drags.
+//! move, light, scale, rotate, anchor, pan and camera drags.
 
 use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Response, Vec2};
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -63,7 +63,7 @@ pub(crate) fn track(response: &Response) {
     track_with(response, PointerButton::Primary, true);
 }
 
-/// Opt in a Composition viewer drag whose result follows the pointer's travel (move, scale,
+/// Opt in a Composition viewer drag whose result follows the pointer's travel (move, light, scale,
 /// rotate, anchor, pan, camera), not one that ends where the pointer is (a drawn shape, a marquee).
 /// The gesture keeps its own Undo merge key. The web app keeps stopping at the edge.
 #[cfg(not(target_arch = "wasm32"))]

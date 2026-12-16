@@ -515,6 +515,21 @@ fn camera_tool_orbit_carries_on_across_the_screen_edge() {
     assert!(target.is_some_and(|t| t.x < 16.0), "the orbit wraps at the screen edge");
 }
 
+/// A light dragged by its handle moves a layer too, so it carries on like a layer move.
+#[test]
+fn a_light_drag_carries_on_across_the_screen_edge() {
+    use serde_json::json;
+    let mut session = effectcraft_host::session();
+    session.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+    let light = session.execute("layer.newLight", json!({"kind": "Spot", "position": [320, 180, 0], "poi": [420, 240, 0]})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [light]})).unwrap();
+    let mut rig = AppRig::new(session);
+    rig.step(vec![]);
+    let press = rig.at([320.0, 180.0]);
+    let target = rig.drag_past_the_edge(press, PointerButton::Primary, |r| prop(r, light, "transform/position"), true, false);
+    assert!(target.is_some_and(|t| t.x < 16.0), "the light drag wraps at the screen edge");
+}
+
 #[test]
 fn viewer_drags_that_end_where_the_pointer_is_keep_stopping_at_the_screen_edge() {
     use crate::state::Tool;
