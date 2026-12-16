@@ -192,6 +192,14 @@ pub fn waits_on_dialog(result: &Value) -> bool {
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    // Imports from the window leave out files the project holds already and show where they are (Nick, 2026-12-16).
+    let mut params = params;
+    if matches!(id, "file.import" | "file.importMultiple" | "mediaBrowser.import")
+        && params.get("skipImported").is_none()
+        && let Some(object) = params.as_object_mut()
+    {
+        object.insert("skipImported".into(), Value::Bool(true));
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
