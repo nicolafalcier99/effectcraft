@@ -1711,6 +1711,13 @@ fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gestu
     true
 }
 
+/// Opt in a drag whose result follows the pointer's travel, so it carries on across the screen edge.
+fn track_a_wrapping_gesture(resp: &egui::Response, gesture: Option<&Gesture>) {
+    if gesture.is_some_and(Gesture::follows_a_wrapped_pointer) {
+        crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Primary);
+    }
+}
+
 /// Offset every moved layer's whole Position animation by the comp-space drag step.
 fn offset_move_layers(app: &mut EffectcraftApp, layers: &[MoveLayer], step: [f64; 2], merge: &str) {
     for (lid, _, ax, ay) in layers {
@@ -1739,9 +1746,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     if drop_stale_move(app, ui, gid, gesture.as_ref()) {
         return;
     }
-    if gesture.as_ref().is_some_and(Gesture::follows_a_wrapped_pointer) {
-        crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Primary);
-    }
+    track_a_wrapping_gesture(resp, gesture.as_ref());
     if let (Some(g), Some(pos)) = (gesture.clone(), resp.interact_pointer_pos()) {
         let map = edge_pan(app, &ctx, &g, map, pos);
         let cpt = map.to_comp(pos);
