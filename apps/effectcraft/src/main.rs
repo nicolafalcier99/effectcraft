@@ -541,8 +541,15 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             let recovery = if control_port.is_none() { session.begin_recovery() } else { None };
             let project = files.iter().find(|f| is_project_file(f)).cloned();
             if let Some(p) = project {
-                if let Err(e) = session.execute("file.open", json!({"path": p})) {
-                    log::warn!("{p}: {e}");
+                match session.execute("file.open", json!({"path": p})) {
+                    Err(e) => log::warn!("{p}: {e}"),
+                    // Edit Original in FilmCraft names the linked composition: show it, not the
+                    // one the project was saved with in front.
+                    Ok(_) => {
+                        if let Some(Err(e)) = effectcraft_link_host::targets::open_requested_target(&mut session) {
+                            log::warn!("Craft Link: {e}");
+                        }
+                    }
                 }
             } else if demo {
                 let _ = session.execute("file.openDemoProject", json!({}));

@@ -17,6 +17,11 @@ pub const LINK_EXTENSION: &str = "craftlink";
 pub const SERVE_FLAG: &str = "--link-serve";
 /// The subcommand that makes a command line tool run as a helper: `effectcraft-cli link-serve`.
 pub const SERVE_SUBCOMMAND: &str = "link-serve";
+/// The environment variable Edit Original sets when it starts the other application with a
+/// project: the composition or sequence to show once that project is open (a link file's
+/// `target`). An environment variable, not an option, so a build without Craft Link still opens
+/// the project.
+pub const OPEN_TARGET_ENV: &str = "CRAFT_LINK_OPEN_TARGET";
 
 /// Which application a project belongs to (the one that serves it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

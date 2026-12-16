@@ -31,6 +31,22 @@ pub fn resolve(session: &Session, target: &str) -> Result<CompId, LinkError> {
     resolve_in(&session.project, target)
 }
 
+/// Show the composition `target` names in the session's project, as Edit Original in the other
+/// application asked ([`craft_link::proto::OPEN_TARGET_ENV`]): it opens in the Composition panel
+/// and the Timeline, in front of the one the project was saved with.
+pub fn open_target(session: &mut Session, target: &str) -> Result<CompId, LinkError> {
+    let comp = resolve(session, target)?;
+    session.execute("comp.open", serde_json::json!({"comp": comp.0})).map_err(|e| LinkError::Remote(e.to_string()))?;
+    Ok(comp)
+}
+
+/// [`open_target`] for the composition this application was started to show
+/// ([`craft_link::proto::OPEN_TARGET_ENV`]); `None` when it was started without one.
+pub fn open_requested_target(session: &mut Session) -> Option<Result<CompId, LinkError>> {
+    let target = std::env::var(craft_link::proto::OPEN_TARGET_ENV).ok().filter(|t| !t.is_empty())?;
+    Some(open_target(session, &target))
+}
+
 /// Every composition of `project`, in id order (folders, footage and solids are not targets).
 pub fn targets_in(project: &Project) -> Vec<TargetInfo> {
     project
@@ -138,7 +154,7 @@ mod tests {
     use effectcraft_engine::project::{Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid, build};
     use effectcraft_engine::time::{FrameRate, Tick};
 
-    use super::{frame_count, frame_time, rate, resolve_in, targets_in};
+    use super::{frame_count, frame_time, open_target, rate, resolve_in, targets_in};
 
     fn comp(seconds: f64) -> Comp {
         Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(seconds))
@@ -242,5 +258,21 @@ mod tests {
                 assert!(frame_time(&c, 1) > frame_time(&c, 0));
             }
         }
+    }
+
+    #[test]
+    fn edit_original_shows_the_linked_composition_not_the_one_saved_in_front() {
+        let mut p = Project::default();
+        let linked = add_comp(&mut p, "Title", comp(2.0));
+        let other = add_comp(&mut p, "Main", comp(4.0));
+        let mut s = effectcraft_engine::Session { project: p.into(), ..Default::default() };
+        s.execute("comp.open", serde_json::json!({"comp": other.0})).unwrap();
+        assert_eq!(s.state.active_comp, Some(other));
+
+        assert_eq!(open_target(&mut s, &linked.0.to_string()), Ok(linked));
+        assert_eq!(s.state.active_comp, Some(linked));
+        // A target the project does not hold leaves the panels as they were.
+        assert!(open_target(&mut s, "999999").is_err());
+        assert_eq!(s.state.active_comp, Some(linked));
     }
 }
