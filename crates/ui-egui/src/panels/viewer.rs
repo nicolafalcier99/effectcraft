@@ -1482,12 +1482,13 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 if let Some((lid, _, ax, ay, axis)) = axis_at(&axis_hits, press) {
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
                     p0.map(|p0| {
-                        // The arrow of one selected layer moves every selected layer along that axis
-                        // (After Effects): the others take the weights of the same axis at their own
-                        // anchor points, as a held X, Y or Z key gives them.
+                        // The arrow of one selected layer moves every selected 3D layer along that
+                        // axis (After Effects): the others take the weights of the same axis at their
+                        // own anchor points, as a held X, Y or Z key gives them. A 2D layer has no 3D
+                        // axis and stays.
                         let object = app.session.prefs.three_d.axis_space == "object";
                         let mut layers = vec![(lid, p0, ax, ay)];
-                        for o in selected_others(app, comp, lid) {
+                        for o in selected_others(app, comp, lid).into_iter().filter(|o| o.is_3d()) {
                             if let Some(tr) = o.transform() {
                                 let (wx, wy) = tools::axis_weights(ectx, o, axis, map.zoom, object);
                                 layers.push((o.id, ectx.v3(o, tr, "position", [0.0; 3]), wx, wy));
@@ -1626,9 +1627,9 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
-/// The axis weights of a layer drag held to one axis: the axis, and per layer its id, start
-/// position and weights.
-type AxisWeights = (usize, Vec<MoveLayer>);
+/// The axis weights of a layer drag held to one axis: the axis, whether the axes are the layers'
+/// own (Axes: Object), and per layer its id, start position and weights.
+type AxisWeights = (usize, bool, Vec<MoveLayer>);
 
 /// The axis keys of a layer drag: X, Y and Z.
 const AXIS_KEYS: [egui::Key; 3] = [egui::Key::X, egui::Key::Y, egui::Key::Z];
@@ -1674,9 +1675,10 @@ fn held_axis(app: &EffectcraftApp, ctx: &egui::Context, comp: &Comp) -> Option<u
 /// total stays on the axis whatever the weights).
 fn axis_weights(ui: &egui::Ui, ectx: &EvalCtx, layers: &[MoveLayer], axis: usize, zoom: f32, object: bool) -> Vec<MoveLayer> {
     let id = egui::Id::unique("viewer-axis-weights");
-    let same = |w: &AxisWeights| w.0 == axis && w.1.len() == layers.len() && w.1.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
+    // the Axes switch can change while the key is held: the weights follow it
+    let same = |w: &AxisWeights| w.0 == axis && w.1 == object && w.2.len() == layers.len() && w.2.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
     if let Some(w) = ui.data(|d| d.get_temp::<AxisWeights>(id)).filter(same) {
-        return w.1;
+        return w.2;
     }
     let out: Vec<MoveLayer> = layers
         .iter()
@@ -1688,7 +1690,7 @@ fn axis_weights(ui: &egui::Ui, ectx: &EvalCtx, layers: &[MoveLayer], axis: usize
             None => (*lid, *p0, *ax, *ay),
         })
         .collect();
-    ui.data_mut(|d| d.insert_temp(id, (axis, out.clone())));
+    ui.data_mut(|d| d.insert_temp(id, (axis, object, out.clone())));
     out
 }
 

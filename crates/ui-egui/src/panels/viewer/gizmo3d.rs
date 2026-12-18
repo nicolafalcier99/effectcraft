@@ -227,10 +227,15 @@ fn scale_handle(layer: LayerId, g: &Arrow) -> Option<Part> {
 }
 
 /// Scale handle `p` pushed out along its axis until neither it nor its grab zone touches any of
-/// `arrows` (only needed when the arrows are not the handle's own axes).
+/// `arrows` (only needed when the arrows are not the handle's own axes). Every arrow starts on the
+/// anchor point and the handle only moves away from it, so it is clear at the longest arrow's
+/// reach at the latest, however long a Scale makes that arrow.
 fn clear_of_arrows(mut p: Part, arrows: &[Arrow]) -> Part {
     if let PartKind::Scale { at, dir } = &mut p.kind {
-        for _ in 0..40 {
+        let reach = arrows.iter().map(|g| (g.tip - g.tail).length()).fold(0.0f32, f32::max) + ARROW_GRAB + SCALE_GRAB;
+        // (bounded: a non-finite or absurd length must not hang the viewer)
+        let steps = if reach.is_finite() { (reach / 2.0).ceil().clamp(1.0, 4096.0) as usize + 1 } else { 1 };
+        for _ in 0..steps {
             let hit = arrows.iter().any(|g| segment_distance(*at, arrow_grab(g)) < ARROW_GRAB + SCALE_GRAB);
             if !hit {
                 break;
@@ -557,6 +562,25 @@ mod tests {
 
     /// A ring plane for parts whose drag these tests do not start.
     const PLANE: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    /// With world arrows a scale handle on the layer's own axis can start inside a long arrow's grab
+    /// zone (a 300% axis makes a 180 point arrow): it moves out past that arrow's tip. One already
+    /// clear stays where it is.
+    #[test]
+    fn a_scale_handle_moves_out_past_a_long_world_arrow() {
+        let anchor = pos2(100.0, 100.0);
+        let arrow = Arrow { axis: 1, name: "y", color: Color32::GREEN, tail: anchor, tip: anchor + vec2(0.0, 180.0), drag: ([0.0; 3], [0.0; 3]) };
+        let handle = |at: Pos2, dir: Vec2| Part { layer: LayerId(1), axis: 0, kind: PartKind::Scale { at, dir } };
+        let at = |p: &Part| match p.kind {
+            PartKind::Scale { at, .. } => Some(at),
+            PartKind::Ring { .. } => None,
+        };
+        let on_arrow = clear_of_arrows(handle(anchor + vec2(0.0, 72.0), vec2(0.0, 1.0)), std::slice::from_ref(&arrow));
+        let moved = at(&on_arrow);
+        assert!(moved.is_some_and(|m| segment_distance(m, arrow_grab(&arrow)) >= ARROW_GRAB + SCALE_GRAB), "still in the arrow's grab zone at {moved:?}");
+        let clear = anchor + vec2(72.0, 0.0);
+        assert_eq!(at(&clear_of_arrows(handle(clear, vec2(1.0, 0.0)), std::slice::from_ref(&arrow))), Some(clear), "a clear handle stays");
+    }
 
     /// Through a perspective view a comp pixel goes back to the point of a slanted ring plane that
     /// shows there, whose angle round the centre is the ring's own; a pixel above the plane's
