@@ -414,6 +414,35 @@ fn a_gizmo_arrow_moves_every_selected_3d_layer_together() {
     assert_eq!((transform(&mut h, a, "position"), transform(&mut h, b, "position")), (a0, b0), "one undo step puts both back");
 }
 
+/// A selected 2D layer stays where it is when a 3D layer's arrow is dragged: an arrow moves the
+/// selected 3D layers only, and a 2D layer has no such axis.
+#[test]
+fn a_gizmo_arrow_leaves_a_selected_2d_layer() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut solid = |x: f64, y: f64, three_d: bool| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 80, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": three_d})).unwrap();
+        let position = if three_d { json!([x, y, 0.0]) } else { json!([x, y]) };
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": position})).unwrap();
+        id
+    };
+    let (solid3d, solid2d) = (solid(120.0, 90.0, true), solid(420.0, 250.0, false));
+    s.execute("layer.select", json!({"layers": [solid3d, solid2d]})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    let (a0, b0) = (transform(&mut h, solid3d, "position"), transform(&mut h, solid2d, "position"));
+
+    let x = centre(&h, &format!("viewer.gizmo.{solid3d}.x"));
+    drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+    let a1 = transform(&mut h, solid3d, "position");
+    assert!(a1[0] - a0[0] > 10.0, "the grabbed 3D layer moves along x: {a0:?} -> {a1:?}");
+    assert_eq!(transform(&mut h, solid2d, "position"), b0, "the selected 2D layer stays");
+}
+
 /// #1627 review: an arrow drawn over a box handle is what the pointer grabs (it scaled the
 /// layer). At 100% a 120 px wide layer has its right-edge handle under the X arrow's tip.
 #[test]
