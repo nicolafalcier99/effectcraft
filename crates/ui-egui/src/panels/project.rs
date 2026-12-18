@@ -474,17 +474,11 @@ fn bring_into_view(app: &mut EffectcraftApp, items: &[ItemId]) -> bool {
 
 /// After an import with `skipImported` (`result`, the import's): the files the project held already were not imported
 /// again (Nick, 2026-12-16). The Project panel opens the folders holding them, selects them and scrolls to them, Back
-/// putting its folders, selection and scroll back, and the status line names them.
-pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value) {
+/// putting its folders, selection and scroll back to `back` ([`back_point`], taken before the import ran: the import
+/// selects the files it adds), and the status line names them.
+pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value, back: crate::state::ProjectBack) {
     let Some(held) = result.get("alreadyImported").and_then(Value::as_array).filter(|held| !held.is_empty()) else { return };
     let items: Vec<ItemId> = held.iter().filter_map(|h| h.get("item").and_then(Value::as_u64)).map(ItemId).collect();
-    let back = crate::state::ProjectBack {
-        open_folders: app.ui.project_open_folders.clone(),
-        selection: app.session.state.project_selection.iter().map(|i| i.0).collect(),
-        scroll: app.ui.project_scroll,
-        search: app.ui.project_search.clone(),
-        status: app.ui.project_status,
-    };
     if !bring_into_view(app, &items) {
         return;
     }
@@ -497,9 +491,28 @@ pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value) {
     };
 }
 
+/// The Project panel's folders, selection, scroll, search and filter as they are now: where Back returns after
+/// [`show_held`].
+pub(crate) fn back_point(app: &EffectcraftApp) -> crate::state::ProjectBack {
+    crate::state::ProjectBack {
+        open_folders: app.ui.project_open_folders.clone(),
+        selection: app.session.state.project_selection.iter().map(|i| i.0).collect(),
+        scroll: app.ui.project_scroll,
+        search: app.ui.project_search.clone(),
+        status: app.ui.project_status,
+        epoch: app.session.script_ui.project_epoch,
+    }
+}
+
 /// Back, at the start of the search row `sr`, while an import of files the project held already has shown them
 /// ([`show_held`]); returns the room left for the search field.
 fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, sr: Rect) -> Rect {
+    // another project's folders and selection are nothing to go back to
+    if app.ui.project_back.as_ref().is_some_and(|back| back.epoch != app.session.script_ui.project_epoch) {
+        app.ui.project_back = None;
+        // nor is the scroll to the files it showed: this runs before the list's scroll in the same pass
+        app.ui.project_scroll_to_selection = false;
+    }
     if app.ui.project_back.is_none() {
         return sr;
     }
@@ -518,7 +531,7 @@ fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, sr: Rect) -> Rect {
 
 /// Back: the Project panel's folders, selection, scroll, search and filter as they were before [`show_held`] changed them.
 fn go_back(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    let Some(back) = app.ui.project_back.take() else { return };
+    let Some(back) = app.ui.project_back.take().filter(|back| back.epoch == app.session.script_ui.project_epoch) else { return };
     app.ui.project_open_folders = back.open_folders;
     app.session.state.project_selection = back.selection.into_iter().map(ItemId).filter(|i| app.session.project.item(*i).is_some()).collect();
     app.ui.project_scroll = back.scroll;

@@ -226,6 +226,32 @@ fn bad_version_numbers_and_sequences_are_refused() {
     assert_eq!(f.s.project.render_queue, sequence, "the sequence item is as it was");
 }
 
+/// A sequence item that holds the token (added with it, as in the bad-place test) takes it out
+/// with `versionNumber: false`, as a change to a sequence format does, and then renders.
+#[test]
+fn version_number_off_takes_the_token_out_of_a_sequence() {
+    let mut f = Fixture::new("version-sequence-off");
+    f.comp("Comp");
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC, "format": "png"})).unwrap()["item"].clone();
+    assert!(f.s.project.render_queue[0].output.output.contains(VERSION_TOKEN));
+    let item = f.s.execute("renderQueue.setOutput", json!({"item": id, "versionNumber": false})).unwrap();
+    let output = &f.s.project.render_queue[0].output.output;
+    assert!(!output.contains(VERSION_TOKEN), "{item}");
+    assert!(output.contains('#'), "the sequence still numbers its frames: {output}");
+    render(&mut f).unwrap();
+}
+
+/// A failed render takes its movie away but can leave its render log: the next render takes
+/// another version, so the earlier log is not written over.
+#[test]
+fn a_render_log_left_behind_keeps_its_version() {
+    let mut f = Fixture::new("version-log");
+    f.comp("Comp");
+    f.write("Comp_r1_RenderLog.txt", EARLIER);
+    let item = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap();
+    assert_eq!(path_of(&item["outputPath"]), f.path("Comp_r2.mp4"), "{item}");
+}
+
 /// The automatic number is kept in the Output To text the project already stores: it comes back
 /// when the project is opened again, and the saved item has no key an item without it lacks.
 #[test]
@@ -321,4 +347,130 @@ fn an_added_output_module_keeps_the_version_number_at_the_end() {
     for path in f.exported() {
         assert!(version(&json!(path)).is_some(), "each file ends in a version number: {path}");
     }
+}
+
+/// With Use Storage Overflow and a storage hook, a full output volume sends the file to an
+/// overflow folder. A version that is there is taken too, so a render the hook moves does not
+/// land on an earlier one that was moved.
+#[test]
+fn a_version_in_a_storage_overflow_folder_is_taken() {
+    let mut f = Fixture::new("version-overflow");
+    f.comp("Comp");
+    super::render_overwrite::with_overflow(&mut f);
+    f.write("overflow/Comp_r1.mp4", EARLIER);
+    let item = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC, "storageOverflow": true})).unwrap();
+    assert_eq!(path_of(&item["outputPath"]), f.path("Comp_r2.mp4"), "{item}");
+    let done = render(&mut f).unwrap();
+    assert_eq!(path_of(&done["items"][0]["last_output"]), f.path("Comp_r2.mp4"), "{done}");
+    assert_eq!(f.read("overflow/Comp_r1.mp4"), EARLIER);
+}
+
+/// An exporter that hands its files on instead of writing them (the web app, whose renders
+/// become downloads): the paths it was given, in order.
+#[derive(Default)]
+struct Downloads(std::sync::Mutex<Vec<String>>);
+
+impl crate::Exporter for Downloads {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn writes_files(&self) -> bool {
+        false
+    }
+    fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        self.0.lock().unwrap().push(job.path.to_string());
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// [`Downloads`] as the fixture's exporter.
+fn downloads(f: &mut Fixture) -> std::sync::Arc<Downloads> {
+    let downloads = std::sync::Arc::new(Downloads::default());
+    f.s.exporter = Some(downloads.clone());
+    downloads
+}
+
+/// Renders that are not files ([`Downloads`]): there is no folder to count versions in, so each
+/// render of an item takes a number above the one it took last time, and two renders do not get
+/// one name.
+#[test]
+fn renders_that_are_not_files_still_take_new_versions() {
+    let mut f = Fixture::new("version-downloads");
+    f.comp("Comp");
+    let downloads = downloads(&mut f);
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
+    let first = render(&mut f).unwrap()["items"][0]["last_output"].clone();
+    f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    let second = render(&mut f).unwrap()["items"][0]["last_output"].clone();
+    assert!(version(&first).is_some() && version(&second) > version(&first), "{first} then {second}");
+    assert_eq!(*downloads.0.lock().unwrap(), [first.as_str().unwrap(), second.as_str().unwrap()]);
+}
+
+/// Renders that are not files ([`Downloads`]) of an item with two output modules: the second
+/// module's name is not the item's last output, and it still takes a new number on each render,
+/// so no download is handed the name of an earlier one.
+#[test]
+fn every_output_module_of_renders_that_are_not_files_takes_a_new_version() {
+    let mut f = Fixture::new("version-downloads-modules");
+    f.comp("Comp");
+    let downloads = downloads(&mut f);
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
+    f.s.execute("render.addOutputModule", json!({"item": id})).unwrap();
+    render(&mut f).unwrap();
+    f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    render(&mut f).unwrap();
+    let handed = downloads.0.lock().unwrap().clone();
+    assert_eq!(handed.len(), 4, "two renders of two modules: {handed:?}");
+    let mut unique = handed.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), handed.len(), "a later render reused a name: {handed:?}");
+}
+
+/// [`Downloads`] whose second export fails, once: a later output module that fails after the
+/// first one's file was handed on.
+#[derive(Default)]
+struct SecondFails {
+    handed: std::sync::Mutex<Vec<String>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::Exporter for SecondFails {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn writes_files(&self) -> bool {
+        false
+    }
+    fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            return Err("the second output module failed".into());
+        }
+        self.handed.lock().unwrap().push(job.path.to_string());
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// Renders that are not files ([`Downloads`]) of an item whose second output module fails: the
+/// first module's file was already handed on, so the retry does not hand on another file under its
+/// name.
+#[test]
+fn a_render_that_fails_after_handing_on_a_file_keeps_that_name_taken() {
+    let mut f = Fixture::new("version-downloads-failed-module");
+    f.comp("Comp");
+    let exporter = std::sync::Arc::new(SecondFails::default());
+    f.s.exporter = Some(exporter.clone());
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
+    f.s.execute("render.addOutputModule", json!({"item": id})).unwrap();
+    let _ = render(&mut f);
+    assert!(matches!(f.s.project.render_queue[0].status, RenderStatus::Failed(_)), "{:?}", f.s.project.render_queue[0].status);
+    assert_eq!(exporter.handed.lock().unwrap().len(), 1, "the first module's file was handed on before the second failed");
+    f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    render(&mut f).unwrap();
+    let handed = exporter.handed.lock().unwrap().clone();
+    assert_eq!(handed.len(), 3, "a failed render, then one of two modules: {handed:?}");
+    let mut unique = handed.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), handed.len(), "the retry reused the name of a file the failed render handed on: {handed:?}");
 }
