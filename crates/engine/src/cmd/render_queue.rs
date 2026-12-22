@@ -1069,6 +1069,8 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "remaining": p.remaining,
             "itemsDone": p.items_done,
             "itemsTotal": p.items_total,
+            "paused": p.paused,
+            "held": p.held,
         }));
     }
     let last =

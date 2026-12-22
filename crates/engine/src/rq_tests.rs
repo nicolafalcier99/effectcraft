@@ -512,6 +512,8 @@ fn pause_holds_the_render_after_the_frames_in_progress() {
     // Asked, not yet held: the frame in progress (it waits for its token) finishes first.
     let l = rq_list(&mut s);
     assert_eq!((&l["paused"], &l["progress"]["paused"], &l["progress"]["held"]), (&json!(true), &json!(true), &json!(false)), "{l}");
+    let p = s.execute("renderQueue.progress", json!({})).unwrap();
+    assert_eq!((&p["rendering"], &p["paused"], &p["held"]), (&json!(true), &json!(true), &json!(false)), "{p}");
     feed(&tx, 1);
     let l = wait_for(&mut s, "the worker to stand still", |l| l["progress"]["held"] == true);
     assert_eq!(ex.started(), 4);
@@ -524,6 +526,8 @@ fn pause_holds_the_render_after_the_frames_in_progress() {
     let l = rq_list(&mut s);
     assert_eq!(ex.started(), 4, "no new frame starts while paused");
     assert_eq!(l["progress"]["held"], true);
+    let p = s.execute("renderQueue.progress", json!({})).unwrap();
+    assert_eq!((&p["paused"], &p["held"], &p["framesDone"]), (&json!(true), &json!(true), &json!(4)), "{p}");
     let r = s.execute("renderQueue.resume", json!({})).unwrap();
     assert_eq!(r["paused"], false);
     let l = wait_for(&mut s, "the end", |l| l["rendering"] == false);

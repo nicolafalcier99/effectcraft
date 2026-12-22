@@ -277,6 +277,7 @@ Bridge calls, `wait: false`, batch tools and single-frame tools retain synchrono
 behaviour and do not report MCP progress or cancellation. `renderQueue.render {"wait": false}`
 returns the ids being rendered at once. Poll `renderQueue.progress {}` for the current
 output module's frame counts, percentage, frames per second and estimated seconds remaining
-without fetching the full queue. Once the job finishes, the same command returns the latest item's
+without fetching the full queue. `paused` says that a pause was asked and `held` that the worker stands
+still. Once the job finishes, the same command returns the latest item's
 status and time in `lastItem`. Use `renderQueue.stop` to stop it. Use a direct blocking command call
 for an MCP-cancellable render.
