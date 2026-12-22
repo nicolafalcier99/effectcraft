@@ -365,6 +365,59 @@ fn skip_imported_refreshes_the_held_file_picked_again() {
     assert_eq!(s.history.undo.len(), undo, "no undo step");
 }
 
+/// A held file rendered anew says its new length when picked again, with no undo step; one whose
+/// stamp is the one last seen is left alone, the previews of all compositions kept.
+#[test]
+fn skip_imported_reads_a_changed_held_file_again_and_leaves_an_unchanged_one() {
+    use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
+    use effectcraft_time::Tick;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// A movie as long as it says now.
+    struct Movie(AtomicU32);
+    impl crate::Importer for Movie {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            let duration = Tick::from_seconds_f64(f64::from(self.0.load(Ordering::Relaxed)));
+            Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 64, height: 32, has_video: true, duration, ..Default::default() })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.mp4");
+    std::fs::write(&file, b"").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let movie = std::sync::Arc::new(Movie(AtomicU32::new(10)));
+    let mut s = Session { importer: Some(movie.clone()), ..Default::default() };
+    let held = ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    let length = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => f.duration,
+        _ => panic!("footage"),
+    };
+    let again = |s: &mut Session| {
+        s.drain_events();
+        s.execute("file.import", json!({"paths": [&path], "skipImported": true})).unwrap();
+        s.drain_events().contains(&crate::Event::PurgeCaches)
+    };
+    let undo = s.history.undo.len();
+    movie.0.store(20, Ordering::Relaxed);
+    assert!(again(&mut s), "never stamped: it may have changed");
+    assert_eq!(length(&s), Tick::from_seconds_f64(20.0));
+    assert_eq!(s.history.undo.len(), undo, "no undo step");
+    assert!(!again(&mut s), "unchanged since it was read");
+}
+
+/// A file name with an accent is one file in either spelling.
+#[cfg(target_os = "macos")]
+#[test]
+fn skip_imported_knows_a_held_file_in_the_other_spelling_of_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let composed = dir.path().join("caf\u{e9}.png");
+    let decomposed = dir.path().join("cafe\u{301}.png");
+    std::fs::write(&composed, b"").unwrap();
+    let mut s = stills();
+    s.execute("file.import", json!({"paths": [composed.to_str().unwrap()]})).unwrap();
+    let r = s.execute("file.import", json!({"paths": [decomposed.to_str().unwrap()], "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
 /// Import Recent Footage takes `skipImported` as `file.import` does.
 #[test]
 fn import_recent_footage_can_leave_out_a_held_file() {

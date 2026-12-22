@@ -425,7 +425,7 @@ struct PendingImport {
 /// a picked file of the same name is not held under the very path picked.
 struct HeldFootage<'a> {
     by_path: HashMap<&'a str, Vec<(ItemId, &'a Footage)>>,
-    /// The held paths by file name, in lower case.
+    /// The held paths by [`name_group`].
     by_name: HashMap<String, Vec<&'a str>>,
     /// The file each held path looked up so far names.
     on_disk: HashMap<&'a str, Option<PathBuf>>,
@@ -443,7 +443,7 @@ impl<'a> HeldFootage<'a> {
             }
             let items = held.by_path.entry(f.path.as_str()).or_default();
             if items.is_empty() {
-                held.by_name.entry(crate::sequence::file_name(&f.path).to_lowercase()).or_default().push(f.path.as_str());
+                held.by_name.entry(name_group(&f.path)).or_default().push(f.path.as_str());
             }
             items.push((item.id, f));
         }
@@ -452,23 +452,29 @@ impl<'a> HeldFootage<'a> {
 
     /// The footage item that reads `src` already: the same whole file at the page `page` (0-based),
     /// or the same image sequence with the same frames, the paths compared as given and then, for
-    /// files of one name, as the files they name on disk. A stored path that is not followed
+    /// files of one [`name_group`], as the files they name on disk. A stored path that is not followed
     /// ([`crate::doc_path`]) is only compared as given.
     fn find(&mut self, src: &Source, page: u32) -> Option<ItemId> {
         let path = src.path();
-        if let Some(id) = first_match(self.by_path.get(path).map_or(&[][..], Vec::as_slice), src, page) {
+        if let Some(id) = first_match(self.by_path.get(path).map_or(&[][..], Vec::as_slice), src, page, |held, picked| held == picked) {
             return Some(id);
         }
         let mut file: Option<Option<PathBuf>> = None;
-        for &other in self.by_name.get(&crate::sequence::file_name(path).to_lowercase())? {
+        for &other in self.by_name.get(&name_group(path))? {
             if other == path {
                 continue;
             }
-            let Some(id) = first_match(self.by_path.get(other).map_or(&[][..], Vec::as_slice), src, page) else { continue };
+            let items = self.by_path.get(other).map_or(&[][..], Vec::as_slice);
+            // without the disk first: could any of these items be it?
+            if first_match(items, src, page, |held, picked| held.len() == picked.len()).is_none() {
+                continue;
+            }
             let file = file.get_or_insert_with(|| std::fs::canonicalize(path).ok()).as_ref()?;
             let stored = self.stored;
             let resolved = self.on_disk.entry(other).or_insert_with(|| stored.follow(other).ok().and_then(|p| std::fs::canonicalize(p).ok()));
-            if resolved.as_ref() == Some(file) {
+            if resolved.as_ref() == Some(file)
+                && let Some(id) = first_match(items, src, page, |held, picked| same_frames(stored, held, picked))
+            {
                 return Some(id);
             }
         }
@@ -476,8 +482,29 @@ impl<'a> HeldFootage<'a> {
     }
 }
 
-/// The first of `items` (they read one path) that shows what importing `src` at page `page` would.
-fn first_match(items: &[(ItemId, &Footage)], src: &Source, page: u32) -> Option<ItemId> {
+/// Which held paths a picked path is compared with on disk: those of the same file name in any
+/// case, and all names that are not plain ASCII together, because one such name has more than one
+/// spelling (a letter with its accent as one character or as two).
+fn name_group(path: &str) -> String {
+    let name = crate::sequence::file_name(path);
+    if name.is_ascii() { name.to_ascii_lowercase() } else { String::new() }
+}
+
+/// Whether the frames of a held sequence and of a picked one are the same files, given that their
+/// first files are: the same count and names, names that are not plain ASCII compared on disk.
+fn same_frames(stored: &StoredPaths, held: &[String], picked: &[String]) -> bool {
+    held.len() == picked.len()
+        && held.iter().zip(picked).all(|(h, p)| {
+            let (a, b) = (crate::sequence::file_name(h), crate::sequence::file_name(p));
+            a == b
+                || (!(a.is_ascii() && b.is_ascii())
+                    && stored.follow(h).ok().and_then(|h| std::fs::canonicalize(h).ok()).is_some_and(|h| std::fs::canonicalize(p).ok() == Some(h)))
+        })
+}
+
+/// The first of `items` (they read one path) that shows what importing `src` at page `page` would,
+/// the frames of a sequence compared by `frames`.
+fn first_match(items: &[(ItemId, &Footage)], src: &Source, page: u32, frames: impl Fn(&[String], &[String]) -> bool) -> Option<ItemId> {
     // The page counts only for a file that has pages: it says nothing about a still picked with a PDF.
     let paged = std::path::Path::new(src.path())
         .extension()
@@ -489,21 +516,23 @@ fn first_match(items: &[(ItemId, &Footage)], src: &Source, page: u32) -> Option<
         // Order plays a gap in the numbers as no gap): two ranges can start at one file
         f.page == wanted
             && match src {
-                Source::Sequence { files, alphabetical } => f.kind == FootageKind::Sequence && f.sequence == *files && f.alphabetical == *alphabetical,
+                Source::Sequence { files, alphabetical } => f.kind == FootageKind::Sequence && f.alphabetical == *alphabetical && frames(&f.sequence, files),
                 Source::File(_) => f.kind != FootageKind::Sequence,
             }
     };
     items.iter().find(|(_, f)| same(f)).map(|(id, _)| *id)
 }
 
-/// Picking a held file again is the user choosing it: its stored path is followed from now on, its
-/// pixels are read again (it may have been rendered anew) and, if it was missing, it is looked for
-/// again. None of this is an undo step.
+/// Picking a held file again is the user choosing it: its stored path is followed from now on and,
+/// if it was missing, it is looked for again. A file that changed since it was last seen (or was
+/// never stamped) may have been rendered anew: its items are read again (size, length, data text;
+/// the interpretation and the picked frames of a sequence stay) and so are its pixels. None of
+/// this is an undo step.
 fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool) -> Result<()> {
-    if held.is_empty() {
-        return Ok(());
-    }
     let mut missing = vec![];
+    let mut links: Vec<String> = vec![];
+    let mut sequences = vec![];
+    let mut stamps = vec![];
     for &(_, id) in held {
         let Some(ItemKind::Footage(f)) = s.project.item(id).map(|it| &it.kind) else { continue };
         let f = f.clone();
@@ -511,13 +540,53 @@ fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool) -> 
             missing.push(id);
         }
         s.stored_paths.allow(&f);
+        let now: Vec<_> = std::iter::once(&f.path).chain(&f.sequence).map(|p| (p.clone(), s.services.stamp(p))).collect();
+        if !f.missing && now.iter().all(|(p, now)| now.is_some() && s.footage_stamps.get(p) == now.as_ref()) {
+            continue;
+        }
         s.forget_decoded(&f);
+        stamps.extend(now);
+        links.push(f.path);
+        if f.kind == FootageKind::Sequence {
+            sequences.push((id, f.sequence));
+        }
     }
-    s.events.push(crate::Event::PurgeCaches);
+    if !links.is_empty() {
+        s.events.push(crate::Event::PurgeCaches);
+        let dirty = s.is_dirty();
+        crate::footage_reload::reload_links(s, &links)?;
+        keep_frames(s, sequences, dirty);
+        // read now: left alone until the file changes again
+        s.footage_stamps.extend(stamps.into_iter().filter_map(|(p, stamp)| Some((p, stamp?))));
+    }
     if !missing.is_empty() {
         crate::footage_check::start(s, Some(missing), !background)?;
     }
     Ok(())
+}
+
+/// A reload finds a sequence's whole run again; a held sequence keeps the frames it had, which are
+/// the ones picked (a range of the run, or Force Alphabetical Order). `dirty`: whether the project
+/// was modified before the reload.
+fn keep_frames(s: &mut Session, sequences: Vec<(ItemId, Vec<String>)>, dirty: bool) {
+    let grown: Vec<_> = sequences
+        .into_iter()
+        .filter(|(id, files)| matches!(s.project.item(*id).map(|it| &it.kind), Some(ItemKind::Footage(f)) if f.sequence != *files))
+        .collect();
+    if grown.is_empty() {
+        return;
+    }
+    let project = std::sync::Arc::make_mut(&mut s.project);
+    for (id, files) in grown {
+        if let Some(ItemKind::Footage(f)) = project.item_mut(id).map(|it| &mut it.kind) {
+            f.sequence = files;
+            f.sync_sequence_duration();
+        }
+    }
+    s.bump();
+    if !dirty {
+        s.mark_saved();
+    }
 }
 
 /// Everything probing a file needs, apart from the session (it can run on a background thread).

@@ -371,3 +371,35 @@ fn migration_tiny_sequence_rate_survives_interpret_save_and_reopen() {
     assert_eq!(footage(&reopened, &item).1.frame_rate, rate);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_held_sequence_picked_again_takes_the_new_size_and_keeps_its_frames() {
+    let dir = folder(&RUN);
+    let mut s = session();
+    let pick = json!({"paths": [at(&dir, "shot_0001.png"), at(&dir, "shot_0002.png")], "sequence": true, "skipImported": true});
+    let item = s.execute("file.import", pick.clone()).unwrap()["items"][0].clone();
+    let before = footage(&s, &item).1;
+    std::fs::write(at(&dir, "shot_0001.png"), b"123").unwrap();
+    s.execute("file.import", pick).unwrap();
+    let after = footage(&s, &item).1;
+    assert!(after.width > before.width, "read again");
+    assert_eq!((after.sequence, after.duration), (before.sequence, before.duration), "the range picked, not the whole run");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_sequence_reached_through_a_linked_folder_is_not_imported_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    for n in ["a_1.png", "a_2.png", "a_3.png"] {
+        std::fs::write(real.join(n), b"").unwrap();
+    }
+    std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+    let mut s = session();
+    let pick = |folder: &str| json!({"paths": [dir.path().join(folder).join("a_1.png").to_str().unwrap()], "sequence": true, "skipImported": true});
+    s.execute("file.import", pick("real")).unwrap();
+    let r = s.execute("file.import", pick("link")).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}

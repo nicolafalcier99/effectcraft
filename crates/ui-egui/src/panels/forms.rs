@@ -1106,7 +1106,9 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec)));
+                    // the unit the label names may be typed after the number
+                    let units = crate::num_math::label_units(&fl.label);
+                    let r = ui.add(crate::widgets::drag_value_reading_any(egui::DragValue::new(value).speed(*speed).max_decimals(dec), units));
                     // The first field takes the keyboard when the form opens. (A number edits
                     // as text once focused; the selection is clamped to what it shows.)
                     if !std::mem::replace(focused, true) {

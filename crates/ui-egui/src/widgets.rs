@@ -301,7 +301,12 @@ pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
 /// [`drag_value`] that also reads `unit` typed by hand after the number, without writing it in
 /// the field: for a unit that a label beside the field, or a later field, shows.
 pub fn drag_value_reading<'a>(value: egui::DragValue<'a>, unit: &'a str) -> impl egui::Widget + 'a {
-    let value = value.custom_parser(move |text| crate::num_math::calc(crate::num_math::without_unit(text, unit), None));
+    drag_value_reading_any(value, vec![unit])
+}
+
+/// [`drag_value_reading`] for a unit with more than one spelling ("pixels", "px").
+pub fn drag_value_reading_any<'a>(value: egui::DragValue<'a>, units: Vec<&'a str>) -> impl egui::Widget + 'a {
+    let value = value.custom_parser(move |text| crate::num_math::calc(crate::num_math::without_any_unit(text, &units), None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);

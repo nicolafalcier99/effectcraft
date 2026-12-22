@@ -302,6 +302,14 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     {
         object.insert("skipImported".into(), Value::Bool(true));
     }
+    // A FilmCraft project from the Media Browser or Import Recent lists its sequences first, as a
+    // dropped one does. An agent's request keeps the engine's own import.
+    if matches!(id, "mediaBrowser.import" | "file.importRecent")
+        && app.session.command_gate.is_none()
+        && let Some(r) = crate::panels::craft_link_in::import_from_window(app, ctx, id, &params)
+    {
+        return r;
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }

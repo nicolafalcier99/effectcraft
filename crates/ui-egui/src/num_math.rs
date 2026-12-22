@@ -95,6 +95,30 @@ pub fn without_unit<'a>(text: &'a str, unit: &str) -> &'a str {
     if tail.chars().flat_map(char::to_lowercase).eq(unit.chars().flat_map(char::to_lowercase)) { number.trim_end() } else { text }
 }
 
+/// [`without_unit`] for the first of `units` the text ends with; a longer spelling comes first.
+pub fn without_any_unit<'a>(text: &'a str, units: &[&str]) -> &'a str {
+    let text = text.trim();
+    units.iter().map(|unit| without_unit(text, unit)).find(|number| number.len() < text.len()).unwrap_or(text)
+}
+
+/// The units a number may be typed with in a field labelled `label`: what stands in brackets at its
+/// end ("Feather (pixels)"), long and short.
+pub fn label_units(label: &str) -> Vec<&str> {
+    let label = label.trim_end_matches(':').trim_end();
+    let unit = match label.strip_suffix(')').and_then(|l| l.rsplit_once('(')) {
+        Some((_, unit)) => unit,
+        // Layer ▸ Transform ▸ Rotation names its field by the unit alone.
+        None if label == "Degrees" => "degrees",
+        None => return vec![],
+    };
+    match unit {
+        "degrees" => vec!["degrees", "deg", "°"],
+        "pixels" => vec!["pixels", "px"],
+        "seconds" | "s" => vec!["seconds", "sec", "s"],
+        other => vec![other],
+    }
+}
+
 /// The value typed `text` stands for: [`read`], with a step applied to `current` (the value the
 /// field showed; without it a leading `*` or `/` is no value and `+` only a sign).
 pub fn calc(text: &str, current: Option<f64>) -> Option<f64> {

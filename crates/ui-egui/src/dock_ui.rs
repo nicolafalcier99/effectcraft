@@ -504,11 +504,13 @@ impl EffectcraftApp {
 
     /// Whether a group's overflow menu is open over a text edit: its button was pressed, and since then neither Escape
     /// nor a press elsewhere closed it. Its button takes the key focus, which focuses no panel then: the panel picked
-    /// in the menu says whether the edit goes on ([`panels::viewer_text::panel_clicked`]). Escape, or the button
-    /// again, gives the keyboard back to the text.
+    /// in the menu says whether the edit goes on ([`panels::viewer_text::panel_clicked`]). Escape, the button
+    /// again, or a press elsewhere that closes the menu gives the keyboard back to the text. The last never reaches
+    /// this pass (the menu takes it), so the menu itself is watched: it was shown and is no more.
     fn text_edit_menu(&mut self, ctx: &egui::Context, sources: &[DockSource<PanelKind>]) -> bool {
         if self.session.state.text_edit.is_none() {
             self.live_dock.text_edit_menu = false;
+            self.live_dock.text_edit_menu_shown = false;
             return false;
         }
         let was_open = self.live_dock.text_edit_menu;
@@ -528,10 +530,14 @@ impl EffectcraftApp {
         let on_button = press.map(|(viewport, pos)| {
             sources.iter().any(|source| matches!(source.kind, SourceKind::Overflow(_)) && source.viewport == viewport && source.rect.contains(pos))
         });
+        // (The popups of the running window: a menu in a floating panel's OS window goes by the presses alone.)
+        let shown = !craft_ui::runtime::overlay::open_popups(ctx).is_empty();
+        let closed = self.live_dock.text_edit_menu_shown && !shown;
         self.live_dock.text_edit_menu = match on_button {
             Some(on_button) => on_button && !was_open,
-            None => was_open && !escape,
+            None => was_open && !escape && !closed,
         };
+        self.live_dock.text_edit_menu_shown = was_open && self.live_dock.text_edit_menu && (shown || self.live_dock.text_edit_menu_shown);
         if was_open && !self.live_dock.text_edit_menu && on_button != Some(false) {
             panels::viewer_text::take_keyboard(ctx);
         }
@@ -660,6 +666,8 @@ pub(crate) struct LiveDock {
     focused: Option<PanelKind>,
     /// Whether a group's overflow menu is open over a text edit.
     text_edit_menu: bool,
+    /// Whether that menu has been on screen.
+    text_edit_menu_shown: bool,
 }
 
 impl LiveDock {

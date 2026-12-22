@@ -148,3 +148,36 @@ fn browser_cache_refreshes_filters_navigates_and_recovers_from_errors() {
         h.render_serialized().unwrap().save(path).unwrap();
     }
 }
+
+/// The panel's own Import goes the window's way: a FilmCraft project lists its sequences first.
+#[test]
+fn importing_a_filmcraft_project_from_the_media_browser_opens_the_sequence_list() {
+    let browser = Arc::new(MutableBrowser::default());
+    browser.tree.lock().unwrap().add_file("/Shoot/Edit.fcproj", "/files/Edit.fcproj", 1, None);
+    let mut session = Session { browser: Some(browser), ..Default::default() };
+    session.prefs.general.language = "en".into();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_step_dt(1.0 / 60.0)
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| {
+            let mut app = EffectcraftApp::new(session);
+            app.ui.start_screen = false;
+            app.show_panel(PanelKind::MediaBrowser);
+            app.ui.maximized = Some(PanelKind::MediaBrowser);
+            app
+        });
+    h.run_steps(3);
+    let entry = h.state().auto.find("mediaBrowser.entry.Edit.fcproj").expect("the project is listed").rect;
+    let pos = pos2(entry[0] + 8.0, entry[1] + 8.0);
+    h.input_mut().events.push(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    click(&mut h, "mediaBrowser.entry.Edit.fcproj.import");
+    assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::CraftLinkImport), "{}", h.state().ui.status);
+    assert!(h.state().session.project.items.is_empty(), "nothing is imported before the choice");
+}

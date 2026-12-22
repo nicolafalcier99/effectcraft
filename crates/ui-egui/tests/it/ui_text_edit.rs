@@ -343,6 +343,23 @@ fn the_overflow_button_pressed_twice_keeps_the_text_edit() {
     assert_eq!(edited(&h), (lid, "Bye world".into(), 3, 3));
 }
 
+/// A press elsewhere closes the » menu without reaching the app: the keys go back to the text, and the button's
+/// next press opens the menu again.
+#[test]
+fn a_press_elsewhere_closing_the_overflow_menu_keeps_the_text_edit() {
+    let (mut h, lid) = editing_beside_a_full_group();
+    open_more_tabs(&mut h);
+    let elsewhere = rect(&h, "viewer.area").left_top() + egui::vec2(8.0, 8.0);
+    click(&mut h, elsewhere, Modifiers::NONE);
+    h.run_steps(2);
+    type_text(&mut h, "Bye");
+    assert_eq!(edited(&h), (lid, "Bye world".into(), 3, 3));
+    open_more_tabs(&mut h);
+    pick_tab(&mut h, "Properties");
+    type_text(&mut h, "!");
+    assert_eq!(edited(&h), (lid, "Bye! world".into(), 4, 4));
+}
+
 /// A menu that was open holds nothing back later: a click on another group's tab ends the edit.
 #[test]
 fn a_tab_clicked_after_the_overflow_menu_closed_ends_the_text_edit() {
