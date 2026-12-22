@@ -455,7 +455,13 @@ fn open_menu_form(app: &mut EffectcraftApp, it: &RenderQueueItem, form: &str) {
         }
         "frameRate" => {
             let r = app.session.project.comp(it.comp).map(|c| it.settings.rate(c).as_f64()).unwrap_or(30.0);
-            open(app, "Use This Frame Rate", "renderQueue.setRenderSettings", json!({"item": id}), vec![Field::num("frameRate", "Frames per second", r)])
+            open(
+                app,
+                "Use This Frame Rate",
+                "renderQueue.setRenderSettings",
+                json!({"item": id}),
+                vec![Field::num("frameRate", "Frames per second", r).with_units(crate::num_math::unit_spellings("fps"))],
+            )
         }
         "crop" => open(
             app,

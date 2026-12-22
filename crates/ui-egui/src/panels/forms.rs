@@ -63,12 +63,20 @@ pub struct Field {
     /// A hidden field keeps its value but is not applied: the command only receives fields that
     /// show.
     pub show_if: Option<(String, Value)>,
+    /// The units that may be typed after a Number's value (see [`crate::num_math::unit_spellings`]).
+    pub units: &'static [&'static str],
 }
 
 impl Field {
     /// Show this field only while the field keyed `key` holds `value` (see [`Field::show_if`]).
     pub fn shown_while(mut self, key: &str, value: Value) -> Field {
         self.show_if = Some((key.into(), value));
+        self
+    }
+
+    /// Read these units after the number, in place of what the label names.
+    pub fn with_units(mut self, units: &'static [&'static str]) -> Field {
+        self.units = units;
         self
     }
 
@@ -85,14 +93,15 @@ impl Field {
     }
 
     pub fn num(key: &str, label: &str, value: f64) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Number { value, speed: 1.0 }, show_if: None }
+        let units = crate::num_math::label_units(label);
+        Field { key: key.into(), label: label.into(), kind: FieldKind::Number { value, speed: 1.0 }, show_if: None, units }
     }
     pub fn text(key: &str, label: &str, value: &str) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Text(value.into()), show_if: None }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::Text(value.into()), show_if: None, units: &[] }
     }
     pub fn string_list(key: &str, label: &str, items: Vec<String>) -> Field {
         let items = items.into_iter().map(StringListItem::new).collect();
-        Field { key: key.into(), label: label.into(), kind: FieldKind::StringList { items, next_editor: 0 }, show_if: None }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::StringList { items, next_editor: 0 }, show_if: None, units: &[] }
     }
     pub fn path(key: &str, label: &str, value: &str, exts: &[&str]) -> Field {
         Field {
@@ -100,16 +109,17 @@ impl Field {
             label: label.into(),
             kind: FieldKind::Path { value: value.into(), exts: exts.iter().map(|e| e.to_string()).collect() },
             show_if: None,
+            units: &[],
         }
     }
     pub fn save_path(key: &str, label: &str, value: &str) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::SavePath(value.into()), show_if: None }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::SavePath(value.into()), show_if: None, units: &[] }
     }
     pub fn note(key: &str, text: &str) -> Field {
-        Field { key: key.into(), label: String::new(), kind: FieldKind::Note(text.into()), show_if: None }
+        Field { key: key.into(), label: String::new(), kind: FieldKind::Note(text.into()), show_if: None, units: &[] }
     }
     pub fn bool(key: &str, label: &str, value: bool) -> Field {
-        Field { key: key.into(), label: label.into(), kind: FieldKind::Bool(value), show_if: None }
+        Field { key: key.into(), label: label.into(), kind: FieldKind::Bool(value), show_if: None, units: &[] }
     }
     pub fn choice(key: &str, label: &str, options: &[(&str, Value)], sel: usize) -> Field {
         Field {
@@ -117,6 +127,7 @@ impl Field {
             label: label.into(),
             kind: FieldKind::Choice { options: options.iter().map(|(l, v)| (l.to_string(), v.clone())).collect(), sel },
             show_if: None,
+            units: &[],
         }
     }
 }
@@ -355,13 +366,34 @@ fn sequence_fields(runs: &[Vec<String>], sequence: bool, alphabetical: bool) -> 
     ]
 }
 
+/// The units a value of `prop` may be typed with: the property's own, never read from its name.
+fn property_units(layer: &effectcraft_engine::project::Layer, prop: &effectcraft_engine::project::Property) -> &'static [&'static str] {
+    use effectcraft_engine::project::ParamUi;
+    let unit = match prop.ui {
+        ParamUi::Angle => "degrees",
+        // A Range Selector's Start, End and Offset count characters with Units = Index.
+        _ if matches!(prop.ui, ParamUi::Percent) || prop.match_id == "opacity" => {
+            if effectcraft_engine::render::text::in_index_units(layer, prop.uid) {
+                ""
+            } else {
+                "percent"
+            }
+        }
+        ParamUi::Pixels | ParamUi::Point | ParamUi::Point3 => "pixels",
+        _ if prop.spatial => "pixels",
+        _ => "",
+    };
+    crate::num_math::unit_spellings(unit)
+}
+
 /// Fields to type a numeric property value in (`value`, or `value[0]`… per dimension).
-fn value_fields(name: &str, v: &effectcraft_engine::keyframe::Value) -> Option<Vec<Field>> {
+fn value_fields(name: &str, v: &effectcraft_engine::keyframe::Value, units: &'static [&'static str]) -> Option<Vec<Field>> {
     use effectcraft_engine::keyframe::Value as KV;
+    let num = |key: &str, label: &str, value: f64| Field::num(key, label, value).with_units(units);
     Some(match v {
-        KV::Scalar(v) => vec![Field::num("value", name, *v)],
-        KV::Vec2(v) => vec![Field::num("value[0]", "X", v[0]), Field::num("value[1]", "Y", v[1])],
-        KV::Vec3(v) => vec![Field::num("value[0]", "X", v[0]), Field::num("value[1]", "Y", v[1]), Field::num("value[2]", "Z", v[2])],
+        KV::Scalar(v) => vec![num("value", name, *v)],
+        KV::Vec2(v) => vec![num("value[0]", "X", v[0]), num("value[1]", "Y", v[1])],
+        KV::Vec3(v) => vec![num("value[0]", "X", v[0]), num("value[1]", "Y", v[1]), num("value[2]", "Z", v[2])],
         _ => return None,
     })
 }
@@ -419,7 +451,7 @@ fn interpret_footage_form(s: &effectcraft_engine::Session, proxy: bool, base: &m
         Field::text("matteColor", "Matte color (premultiplied)", &hex(f.premul_color)),
         Field::bool("invertAlpha", "Invert Alpha", f.invert_alpha),
         // Main Options ▸ Frame Rate, Fields and Pulldown, Other Options.
-        Field::num("frameRate", "Assume this frame rate", f.frame_rate.as_f64()),
+        Field::num("frameRate", "Assume this frame rate", f.frame_rate.as_f64()).with_units(crate::num_math::unit_spellings("fps")),
         Field::choice(
             "fields",
             "Separate Fields",
@@ -677,6 +709,13 @@ fn transform_form(p: &Value, layer: Option<&effectcraft_engine::project::Layer>,
         _ if three => vec![Field::num("value[0]", "X", v[0]), Field::num("value[1]", "Y", v[1]), Field::num("value[2]", "Z", v[2])],
         _ => vec![Field::num("value[0]", "X", v[0]), Field::num("value[1]", "Y", v[1])],
     };
+    let units = crate::num_math::unit_spellings(match prop {
+        "scale" | "opacity" => "percent",
+        "rotation" | "orientation" => "degrees",
+        "position" | "anchor" | "anchorPoint" => "pixels",
+        _ => "",
+    });
+    let fields = fields.into_iter().map(|f| f.with_units(units)).collect();
     (title.into(), fields)
 }
 
@@ -760,18 +799,18 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         // that key, like After Effects' value dialog.
         "keys.set" if !has(p, &["value", "newTime"]) => {
             let l = p.get("layer").and_then(Value::as_u64).and_then(|l| comp?.layer(effectcraft_engine::project::LayerId(l)));
-            let pr = l.and_then(|l| l.props.find(p.get("prop").and_then(Value::as_u64)?));
+            let found = l.and_then(|l| Some((l, l.props.find(p.get("prop").and_then(Value::as_u64)?)?)));
             let t = p.get("time").and_then(Value::as_f64).map(effectcraft_engine::time::Tick::from_seconds_f64);
-            let Some((pr, t)) = pr.zip(t) else { return false };
+            let Some(((l, pr), t)) = found.zip(t) else { return false };
             let Some(k) = pr.keys.iter().min_by_key(|k| (k.time.0 - t.0).abs()) else { return false };
-            let Some(fields) = value_fields(&pr.name, &k.value) else { return false };
+            let Some(fields) = value_fields(&pr.name, &k.value, property_units(l, pr)) else { return false };
             (pr.name.clone(), fields)
         }
         // A property's context menu ▸ Edit Value…: its value at the current time.
         "prop.set" if !has(p, &["value"]) => {
             let l = p.get("layer").and_then(Value::as_u64).and_then(|l| comp?.layer(effectcraft_engine::project::LayerId(l)));
             let Some((l, pr)) = l.and_then(|l| Some((l, l.props.find(p.get("prop").and_then(Value::as_u64)?)?))) else { return false };
-            let Some(fields) = value_fields(&pr.name, &pr.value_at(l.layer_time(t))) else { return false };
+            let Some(fields) = value_fields(&pr.name, &pr.value_at(l.layer_time(t)), property_units(l, pr)) else { return false };
             (pr.name.clone(), fields)
         }
         "layer.setTransform" if !has(p, &["value"]) => transform_form(p, layer, lt),
@@ -833,7 +872,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
             "Add Percentage Guide".into(),
             vec![
                 Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
-                Field::num("position", "Position (percent of the composition)", 50.0),
+                Field::num("position", "Position (percent of the composition)", 50.0).with_units(crate::num_math::unit_spellings("percent")),
             ],
         ),
         // Several items selected: After Effects' New Composition from Selection dialog.
@@ -879,7 +918,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                     0,
                 ),
                 Field::bool("invert", "Invert", false),
-                Field::num("blur", "Blur (pixels before auto-trace)", 1.0),
+                Field::num("blur", "Blur (pixels before auto-trace)", 1.0).with_units(crate::num_math::unit_spellings("pixels")),
                 Field::num("tolerance", "Tolerance (pixels)", 1.0),
                 Field::num("threshold", "Threshold (%)", 50.0),
                 Field::num("minimumArea", "Minimum Area (pixels)", 10.0),
@@ -918,7 +957,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                     Field::choice("data", "Data", &opts, 0),
                     Field::text("key", "Time field (empty: automatic)", ""),
                     Field::text("videoStart", "Video start (ISO date-time, hh:mm:ss, timecode; empty: file date)", ""),
-                    Field::num("dataStart", "First sample at (comp seconds)", 0.0),
+                    Field::num("dataStart", "First sample at (comp seconds)", 0.0).with_units(crate::num_math::unit_spellings("seconds")),
                 ],
             )
         }
@@ -939,7 +978,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                 Field::text("name", "Name", "Placeholder"),
                 Field::num("width", "Width", 1920.0),
                 Field::num("height", "Height", 1080.0),
-                Field::num("frameRate", "Frame rate", 29.97),
+                Field::num("frameRate", "Frame rate", 29.97).with_units(crate::num_math::unit_spellings("fps")),
                 Field::num("duration", "Duration (seconds)", 30.0),
             ],
         ),
@@ -977,7 +1016,13 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         // View ▸ Simulate Output ▸ My Custom RGB…
         "view.customRgb" if p.as_object().is_none_or(|m| m.is_empty()) => {
             let c = &s.prefs.custom_rgb;
-            let num = |k: &str, l: &str, v: f64| Field { key: k.into(), label: l.into(), kind: FieldKind::Number { value: v, speed: 0.001 }, show_if: None };
+            let num = |k: &str, l: &str, v: f64| Field {
+                key: k.into(),
+                label: l.into(),
+                kind: FieldKind::Number { value: v, speed: 0.001 },
+                show_if: None,
+                units: &[],
+            };
             (
                 "My Custom RGB".into(),
                 vec![
@@ -1106,8 +1151,8 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
-                    // the unit the label names may be typed after the number
-                    let units = crate::num_math::label_units(&fl.label);
+                    // the field's unit may be typed after the number
+                    let units = fl.units.to_vec();
                     let r = ui.add(crate::widgets::drag_value_reading_any(egui::DragValue::new(value).speed(*speed).max_decimals(dec), units));
                     // The first field takes the keyboard when the form opens. (A number edits
                     // as text once focused; the selection is clamped to what it shows.)
@@ -1377,6 +1422,41 @@ pub fn show_view_options(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Toke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the field keyed `key` of the open form makes of `text`.
+    fn typed(app: &EffectcraftApp, key: &str, text: &str) -> Option<f64> {
+        let field = app.dialog_state.form.fields.iter().find(|f| f.key == key).expect("the field");
+        crate::num_math::calc(crate::num_math::without_any_unit(text, field.units), None)
+    }
+
+    #[test]
+    fn a_field_reads_its_unit_when_the_label_does_not_end_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data.csv");
+        std::fs::write(&data, "time,value\n0,1\n1,2\n").unwrap();
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("file.import", json!({"paths": [data.to_string_lossy()]})).unwrap();
+        let mut app = EffectcraftApp::new(session);
+        for (command, key, text, value) in [
+            ("layer.autoTrace", "blur", "2 px", 2.0),
+            ("layer.alignVideoToData", "dataStart", "3 s", 3.0),
+            ("view.addPercentGuide", "position", "25%", 25.0),
+            ("file.importPlaceholder", "frameRate", "25 fps", 25.0),
+        ] {
+            assert!(open_form(&mut app, command, &json!({})), "{command}");
+            assert_eq!(typed(&app, key, text), Some(value), "{command}: {text:?}");
+            assert_eq!(typed(&app, key, "3 dB"), None, "{command}: a wrong unit");
+        }
+    }
+
+    #[test]
+    fn a_property_name_gives_no_unit() {
+        use effectcraft_engine::keyframe::Value as KV;
+        let fields = value_fields("Size (2)", &KV::Scalar(42.0), &[]).expect("a number");
+        assert!(fields[0].units.is_empty());
+        let fields = value_fields("Angle (px)", &KV::Scalar(0.0), crate::num_math::unit_spellings("degrees")).expect("a number");
+        assert_eq!(fields[0].units, crate::num_math::unit_spellings("degrees"));
+    }
 
     #[test]
     fn photocraft_import_offers_footage_or_canvas_sized_layers() {
