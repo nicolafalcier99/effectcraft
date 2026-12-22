@@ -126,7 +126,9 @@ did not change.
 
 `picture_rules` (`effectcraft_project::PICTURE_RULES`) says how the renderer reads values whose
 picture changed while the file's form did not. A file without it was written before there were any
-rules, or by a version from 0.27.0 on that did not say so yet, which `savedBy` tells. Opening a
+rules, or by a version from 0.27.0 on that did not say so yet, which `savedBy` tells. Templates,
+auto-saves and collected projects written before the field have neither: they count as older, also
+those of 0.27.0 and 0.27.1, which can't be told apart and so open with the older picture. Opening a
 project from before rule 1 keeps its picture (`session::earlier_look`): its shape layers with effects
 get the switch Effects in Layer Space (`layerSpaceEffects`, Layer ▸ Switches), Reverse Path is turned over for text
 on a closed clockwise mask, and the Composite of fills and strokes, which had no effect, is set to

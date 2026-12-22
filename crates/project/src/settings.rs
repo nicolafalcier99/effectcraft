@@ -20,6 +20,9 @@ pub const PICTURE_RULES: u32 = 1;
 const PICTURE_RULES_1_VERSION: &str = "0.27.0";
 
 /// The [`PICTURE_RULES`] of a project file that doesn't name them, by the version that wrote it.
+/// One that doesn't say its version either counts as older, as most are: templates, auto-saves and
+/// collected projects never said it. Those that 0.27.0 or 0.27.1 wrote can't be told apart, and
+/// open with the older picture.
 pub(crate) fn unnamed_picture_rules(text: &str) -> u32 {
     u32::from(saved_by(text).is_some_and(|v| !is_newer_version(PICTURE_RULES_1_VERSION, &v)))
 }
