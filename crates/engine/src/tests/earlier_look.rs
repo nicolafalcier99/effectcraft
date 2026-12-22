@@ -62,8 +62,12 @@ fn open(name: &str, text: &str) -> (Session, Vec<String>) {
     let mut s = Session::default();
     s.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     let _ = std::fs::remove_dir_all(dir);
-    let told = s.drain_events().into_iter().filter_map(|e| if let Event::Toast { message, .. } = e { Some(message) } else { None }).collect();
+    let told = told(&mut s);
     (s, told)
+}
+
+fn told(s: &mut Session) -> Vec<String> {
+    s.drain_events().into_iter().filter_map(|e| if let Event::Toast { message, .. } = e { Some(message) } else { None }).collect()
 }
 
 fn picture(s: &Session, cid: ItemId) -> Image {
@@ -189,29 +193,44 @@ fn paints_saved_before_0_27_keep_their_order() {
     assert!(told.iter().any(|m| m.contains("Composite") && m.contains(&layer(&s, cid, id).name)), "{told:?}");
 }
 
-/// `Outer` holds `Inner`, whose shape has motion blur on.
-fn nested(outer_blur: bool, inner_blur: bool, precomp_blur: bool) -> Session {
-    let (mut s, inner) = session([100, 100]);
-    add(&mut s, inner, LayerSource::Shape, |_, l| l.switches.motion_blur = true);
-    project(&mut s).comp_mut(inner).unwrap().enable_motion_blur = inner_blur;
-    s.execute("comp.new", json!({"name": "Outer", "width": 100, "height": 100, "frameRate": 30, "duration": 2})).unwrap();
-    let outer = s.active_comp_id().unwrap();
-    add(&mut s, outer, LayerSource::Comp { item: inner }, |_, l| l.switches.motion_blur = precomp_blur);
-    project(&mut s).comp_mut(outer).unwrap().enable_motion_blur = outer_blur;
+/// Comps nested in each other, outermost first (`Outer`, then `Comp 1` and so on): whether each has
+/// Enable Motion Blur on, and the Motion Blur switch of each one's layer. The innermost comp's
+/// layer is a shape, the others' the next comp.
+fn nested(comps: &[(bool, bool)]) -> Session {
+    let mut s = Session::default();
+    let mut inside = None;
+    for (depth, (enabled, switch)) in comps.iter().enumerate().rev() {
+        let name = if depth == 0 { "Outer".to_owned() } else { format!("Comp {depth}") };
+        s.execute("comp.new", json!({"name": name, "width": 100, "height": 100, "frameRate": 30, "duration": 2})).unwrap();
+        let cid = s.active_comp_id().unwrap();
+        let source = inside.map_or(LayerSource::Shape, |item| LayerSource::Comp { item });
+        add(&mut s, cid, source, |_, l| l.switches.motion_blur = *switch);
+        project(&mut s).comp_mut(cid).unwrap().enable_motion_blur = *enabled;
+        inside = Some(cid);
+    }
     s
 }
 
 #[test]
 fn nested_motion_blur_that_changes_is_told_once() {
     let tells = |told: &[String]| told.iter().any(|m| m.contains("Motion blur") && m.contains("Outer"));
-    for (i, (outer, inner, precomp, changes)) in
-        [(true, false, true, true), (true, true, false, true), (false, true, true, true), (true, true, true, false), (false, false, true, false)]
-            .into_iter()
-            .enumerate()
-    {
-        let s = nested(outer, inner, precomp);
+    let (on, off) = (true, false);
+    let cases: [(&[(bool, bool)], bool); 9] = [
+        (&[(on, on), (off, on)], true),
+        (&[(on, off), (on, on)], true),
+        (&[(off, on), (on, on)], true),
+        (&[(on, on), (on, on)], false),
+        (&[(off, on), (off, on)], false),
+        // Two levels down: the comp between them looks the same, alone and in `Outer`.
+        (&[(on, off), (off, off), (on, on)], true),
+        (&[(off, on), (on, off), (off, on)], false),
+        (&[(on, on), (off, on), (on, on)], true),
+        (&[(on, on), (on, on), (on, off)], false),
+    ];
+    for (i, (comps, changes)) in cases.into_iter().enumerate() {
+        let s = nested(comps);
         let (old, told) = open(&format!("blur-old-{i}"), &saved_by(&s, "0.26.0"));
-        assert_eq!(tells(&told), changes, "outer {outer}, inner {inner}, precomp layer {precomp}: {told:?}");
+        assert_eq!(tells(&told), changes, "(Enable Motion Blur, the layer's switch) {comps:?}: {told:?}");
         let (_, told) = open(&format!("blur-again-{i}"), &old.project.to_file_json().unwrap());
         assert!(!tells(&told), "saved by this version: {told:?}");
     }

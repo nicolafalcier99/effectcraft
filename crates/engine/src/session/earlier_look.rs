@@ -2,6 +2,7 @@
 //! ([`effectcraft_project::PICTURE_RULES`]) keep the picture they had. What has a setting for it
 //! is set so that it draws as before; what has none is listed, for the person to check.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use effectcraft_keyframe::Value;
@@ -14,7 +15,7 @@ pub(super) struct EarlierLook {
     turned_text: Vec<String>,
     /// Shape layers whose Composite was set to Above, which had no effect: now Below.
     composite: Vec<String>,
-    /// Comps with a precomp whose layers' motion blur goes on or off.
+    /// Comps with a nested comp, at any depth, whose layers' motion blur goes on or off.
     nested_blur: Vec<String>,
 }
 
@@ -22,15 +23,10 @@ impl EarlierLook {
     /// What to tell the person. `nested_switches`: Switches Affect Nested Comps is on; without it
     /// a nested comp's motion blur is its own, as before.
     pub(super) fn messages(&self, nested_switches: bool) -> Vec<String> {
-        let names = |v: &[String]| {
-            let more = v.len().saturating_sub(3);
-            let shown = v.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            if more > 0 { format!("{shown} and {more} more") } else { shown }
-        };
         let mut out = vec![];
         if nested_switches && !self.nested_blur.is_empty() {
             out.push(format!(
-                "Motion blur of layers in a nested composition now follows the Motion Blur switch of the composition it is in: check {}",
+                "Motion blur of layers in a nested composition now follows the Motion Blur switch of the outermost composition it is in: check {}",
                 names(&self.nested_blur)
             ));
         }
@@ -48,6 +44,13 @@ impl EarlierLook {
         }
         out
     }
+}
+
+/// The first names of `v`, and how many more there are.
+pub(super) fn names(v: &[String]) -> String {
+    let more = v.len().saturating_sub(3);
+    let shown = v.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{shown} and {more} more") } else { shown }
 }
 
 /// Make a project from before [`effectcraft_project::PICTURE_RULES`] draw as it did, and stamp it.
@@ -76,15 +79,53 @@ pub(super) fn keep_earlier_look(p: &mut Project) -> EarlierLook {
     look
 }
 
-/// The comps with a precomp whose layers' motion blur changes: they followed their own comp's
-/// switch and the precomp layer's, and now follow the switch of the comp the precomp is in.
+/// A comp drawn inside another, for the motion blur of its layers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Nested {
+    comp: ItemId,
+    /// The Motion Blur switch is on for every precomp layer it is drawn through.
+    through: bool,
+    /// Enable Motion Blur of the outermost comp.
+    outermost: bool,
+}
+
+/// The comps with a nested comp, at any depth, whose layers' motion blur changes: they followed
+/// their own comp's switch and those of all precomp layers above, and now follow the switch of the
+/// outermost comp.
 fn nested_blur_changes(p: &Project) -> Vec<String> {
     let blurs = |l: &Layer| l.switches.video && l.switches.motion_blur && l.source.is_av();
-    let changes = |inner: ItemId, precomp: &Layer, now: bool| {
-        p.comp(inner).is_some_and(|c| (c.enable_motion_blur && precomp.switches.motion_blur) != now && c.layers.iter().any(blurs))
-    };
+    // Where each comp is nested, and whether that precomp layer's Motion Blur switch is on.
+    let mut nested_in: HashMap<ItemId, HashSet<(ItemId, bool)>> = HashMap::new();
+    let mut todo = vec![];
+    for (id, c) in p.comps() {
+        for l in c.layers.iter().filter(|l| l.switches.video) {
+            if let LayerSource::Comp { item } = l.source {
+                nested_in.entry(item).or_default().insert((*id, l.switches.motion_blur));
+            }
+        }
+        if c.layers.iter().any(blurs) {
+            let cases = [(false, false), (false, true), (true, false), (true, true)];
+            todo.extend(
+                cases
+                    .map(|(through, outermost)| Nested { comp: *id, through, outermost })
+                    .into_iter()
+                    .filter(|n| (c.enable_motion_blur && n.through) != n.outermost),
+            );
+        }
+    }
+    // From the comps with a layer that changes outwards, each case once: a damaged project may
+    // nest a comp in itself, and a comp may be reached on many paths.
+    let mut changes = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !changes.insert(n) {
+            continue;
+        }
+        for (comp, switch) in nested_in.get(&n.comp).into_iter().flatten() {
+            todo.extend([false, true].into_iter().filter(|above| (*above && *switch) == n.through).map(|through| Nested { comp: *comp, through, ..n }));
+        }
+    }
     p.comps()
-        .filter(|(_, c)| c.layers.iter().any(|l| matches!(l.source, LayerSource::Comp { item } if l.switches.video && changes(item, l, c.enable_motion_blur))))
+        .filter(|(id, c)| changes.contains(&Nested { comp: **id, through: true, outermost: c.enable_motion_blur }))
         .filter_map(|(id, _)| p.item(*id).map(|i| i.name.clone()))
         .collect()
 }
