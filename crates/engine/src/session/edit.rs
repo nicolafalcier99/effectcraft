@@ -383,22 +383,33 @@ impl Session {
         self.project_document = None;
         self.bump();
         self.mark_saved();
-        // (channel selection can't be animated, as in After Effects: a document that animated it
-        // keeps its first value; said once, not as an error)
-        let lost = &upgraded.static_channels;
-        if !lost.is_empty() {
-            log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
-            self.toast(format!("Channel selection can't be animated: kept the first value of {}", lost.join(", ")));
-        }
-        for message in upgraded.look_messages(self.prefs.general.switches_affect_nested_comps) {
-            self.toast(format!("{message}."));
-        }
+        self.tell_upgraded(&upgraded);
         // The viewers' RAM preview shows the closed project's frames, whose comp ids can collide
         // with the new project's.
         self.events.push(Event::PurgeCaches);
         let first = self.project.comps().next().map(|(id, _)| *id);
         if let Some(c) = first {
             self.open_comp(c);
+        }
+    }
+
+    /// Tell the person, once and all together, what bringing a project up to date changed or
+    /// could not keep ([`Event::Notice`]); the log has it too.
+    pub(crate) fn tell_upgraded(&mut self, upgraded: &Upgraded) {
+        let mut told = vec![];
+        // (channel selection can't be animated, as in After Effects: a document that animated it
+        // keeps its first value)
+        let lost = &upgraded.static_channels;
+        if !lost.is_empty() {
+            log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
+            told.push(format!("Channel selection can't be animated: kept the first value of {}.", earlier_look::names(lost)));
+        }
+        for message in upgraded.look_messages(self.prefs.general.switches_affect_nested_comps) {
+            log::warn!("{message}");
+            told.push(format!("{message}."));
+        }
+        if !told.is_empty() {
+            self.events.push(Event::Notice { message: told.join("\n") });
         }
     }
 }

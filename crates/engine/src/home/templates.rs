@@ -30,7 +30,7 @@ use effectcraft_time::Tick;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, read_template};
+use crate::commands::essential::{Entries, TEMPLATE_FORMAT, TEMPLATE_VERSION, read_template, read_template_to_use};
 use crate::commands::{CommandSpec, always, bad, str_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -622,23 +622,23 @@ pub fn list(s: &Session) -> Vec<TemplateInfo> {
     v
 }
 
-/// A template's project, its name and its archive entries (embedded footage), by id or by
-/// `.ectemplate` file.
-type Opened = (Project, String, Vec<(String, Vec<u8>)>);
+/// A template's project, its name, its archive entries (embedded footage) and what bringing it up
+/// to date has to tell, by id or by `.ectemplate` file.
+type Opened = (Project, String, Entries, crate::Upgraded);
 
 fn project_of(s: &Session, id: Option<&str>, path: Option<&str>) -> Result<Opened> {
     if let Some(path) = path {
         let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-        let (m, p, e) = read_template(&bytes).map_err(|e| bad("templates.create", e))?;
-        return Ok((p, str_of(&m, "name"), e));
+        let (m, p, e, upgraded) = read_template_to_use(&bytes).map_err(|e| bad("templates.create", e))?;
+        return Ok((p, str_of(&m, "name"), e, upgraded));
     }
     let id = id.ok_or_else(|| bad("templates.create", "missing `id` (see templates.list) or `path`"))?;
     if let Some(f) = id.strip_prefix("user/") {
-        let (m, p, e) = read_template(&read_user(s, f)?).map_err(|e| bad("templates.create", e))?;
-        return Ok((p, str_of(&m, "name"), e));
+        let (m, p, e, upgraded) = read_template_to_use(&read_user(s, f)?).map_err(|e| bad("templates.create", e))?;
+        return Ok((p, str_of(&m, "name"), e, upgraded));
     }
     let b = builtin(id).ok_or_else(|| bad("templates.create", format!("unknown template `{id}` (see templates.list)")))?;
-    Ok((cached_builtin(id)?, b.name.to_string(), vec![]))
+    Ok((cached_builtin(id)?, b.name.to_string(), vec![], Default::default()))
 }
 
 fn base_name(path: &str) -> String {
@@ -816,7 +816,7 @@ fn thumb_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let (mut proj, name, entries) = project_of(s, str_p(p, "id"), str_p(p, "path"))?;
+    let (mut proj, name, entries, upgraded) = project_of(s, str_p(p, "id"), str_p(p, "path"))?;
     let project_path = str_p(p, "projectPath").filter(|p| !p.is_empty());
     let mut footage = vec![];
     if entries.iter().any(|(k, _)| k.starts_with("media/")) {
@@ -826,6 +826,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = main_comp(&proj);
     let poster = cid.and_then(|c| proj.comp(c)).map(|c| c.poster_time).unwrap_or(Tick::ZERO);
     s.replace_project(proj, None);
+    s.tell_upgraded(&upgraded);
     s.update_sentinel();
     if let Some(c) = cid {
         s.open_comp(c);

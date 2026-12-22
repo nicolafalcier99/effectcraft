@@ -110,17 +110,20 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = vec![];
     let lost = &upgraded.static_channels;
     if !lost.is_empty() {
-        log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
         warnings.push(format!("channel selection can't be animated: kept the first value of {}", lost.join(", ")));
     }
     warnings.extend(upgraded.look_messages(s.prefs.general.switches_affect_nested_comps));
+    // (these stay until they are read; the others go with the import's own message)
+    s.tell_upgraded(&upgraded);
+    let told = warnings.len();
     if let Some(v) = saved_by.as_deref().filter(|v| effectcraft_project::is_newer_version(v, effectcraft_project::APP_VERSION)) {
         warnings.push(format!("saved by EffectCraft {v}, newer than this version ({})", effectcraft_project::APP_VERSION));
     }
     if !missing.is_empty() {
         warnings.push(format!("{} footage file{} missing", missing.len(), if missing.len() == 1 { " is" } else { "s are" }));
     }
-    s.toast(if warnings.is_empty() { format!("Imported {folder_name}") } else { format!("Imported {folder_name}: {}", warnings.join("; ")) });
+    let rest = warnings.get(told..).unwrap_or_default();
+    s.toast(if rest.is_empty() { format!("Imported {folder_name}") } else { format!("Imported {folder_name}: {}", rest.join("; ")) });
     Ok(json!({
         "folder": folder.0,
         "items": items,

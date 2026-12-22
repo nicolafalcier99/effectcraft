@@ -231,6 +231,12 @@ impl EffectcraftApp {
                         self.toast = Some((message, self.now));
                     }
                 }
+                effectcraft_engine::Event::Notice { message } => {
+                    let project = self.session.script_ui.project_epoch;
+                    // Two imports in a row each have something to say.
+                    let unread = self.notice.take().filter(|(m, about)| *about == project && *m != message).map(|(m, _)| m);
+                    self.notice = Some((crate::ErrorToast::bounded_text(unread.iter().chain([&message]).map(String::as_str)), project));
+                }
                 effectcraft_engine::Event::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
                 // Frames are keyed by content: an edit keeps those of comps it doesn't touch.
                 effectcraft_engine::Event::ProjectChanged { .. } => {}
@@ -730,7 +736,7 @@ impl EffectcraftApp {
     }
 
     /// The status message or the latest toast, bottom left (`lift` points higher while the
-    /// Importing card is there).
+    /// Importing card is there), with what an older project's opening changed under it in full.
     fn draw_toast(&mut self, ui: &mut egui::Ui, full: egui::Rect, lift: f32) {
         let now = self.now;
         // A message cleared before its time (a click on it, Esc, another pick) forgets its time, so
@@ -758,16 +764,41 @@ impl EffectcraftApp {
             m.push('\n');
             m.push_str(notice);
         }
+        // Messages that pass need the next frames for their time; a notice waits for the person.
+        let passing = msg.is_some();
+        self.notice.take_if(|(_, about)| *about != self.session.script_ui.project_epoch);
+        let summary = msg.as_deref().and_then(|m| m.lines().next()).map(str::to_owned);
+        let kept = self.notice.as_ref().map(|(notice, _)| notice.as_str());
+        if let Some(notice) = kept {
+            msg = Some(msg.map_or_else(|| notice.to_owned(), |m| format!("{m}\n{notice}")));
+        }
         if let Some(m) = msg {
             let t = &self.tokens;
-            let summary = m.lines().next().unwrap_or_default().to_owned();
-            let galley = ui.painter().layout_no_wrap(summary, Tokens::ui(12.0), t.text);
-            let r = egui::Rect::from_min_size(egui::pos2(full.min.x + 16.0, full.max.y - 44.0 - lift), galley.size() + egui::vec2(24.0, 14.0));
+            let hint = kept.map(|_| crate::i18n::ui::tr("Click to dismiss"));
+            let text = summary.as_deref().into_iter().chain(kept).chain(hint).collect::<Vec<_>>().join("\n");
+            let mut job = egui::text::LayoutJob::simple(text, Tokens::ui(12.0), t.text, f32::INFINITY);
+            if kept.is_some() {
+                // (the tooltip has the rest of a very long one)
+                job.wrap.max_width = (full.width() - 56.0).clamp(80.0, 720.0);
+                job.wrap.max_rows = 14;
+            }
+            let galley = ui.painter().layout_job(job);
+            let size = galley.size() + egui::vec2(24.0, 14.0);
+            // One line has its top 44 points above the window's edge; more lines grow upwards.
+            let line = galley.rows.first().map_or(0.0, |row| row.height()) + 14.0;
+            let r = egui::Rect::from_min_size(egui::pos2(full.min.x + 16.0, full.max.y - 44.0 - lift + line - size.y), size);
             ui.painter().rect_filled(r, 6.0, t.panel_bg);
             ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
             ui.painter().galley(r.min + egui::vec2(12.0, 7.0), galley, t.text);
             self.auto.add("toast", r, &m);
             let resp = ui.interact(r, egui::Id::unique("toast"), egui::Sense::click()).on_hover_text(&m);
+            if self.notice.is_some() {
+                // It waits for the person, so it is within reach of the keyboard and of a reader.
+                crate::a11y::button(&resp, &m, true);
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                }
+            }
             if resp.clicked() {
                 if self.ui.status.is_empty() {
                     self.error_toasts.pop_front();
@@ -778,6 +809,7 @@ impl EffectcraftApp {
                 }
                 self.ui.status.clear();
                 self.toast = None;
+                self.notice = None;
             }
             // "Preparing the GPU compositor…" stays until the compositor is attached (tens of
             // seconds on a cold shader cache), not 5 s: `finish_gpu_build` clears it, and the
@@ -786,7 +818,9 @@ impl EffectcraftApp {
             if self.ui.status == crate::GPU_PREPARING && self.gpu_initializing() {
                 return;
             }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            if passing {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
             if !self.ui.status.is_empty() {
                 // Each message gets its own 5 s (a new one doesn't inherit the old one's time).
                 let key = egui::Id::unique("status-since");
@@ -1314,6 +1348,84 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label.contains("second failed file")));
         assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label.contains("missing frames")));
+    }
+
+    /// A project saved before 0.27 whose picture changes in one way and whose settings change in
+    /// another: the motion blur of a nested comp, and the Composite of a fill set to Above.
+    fn older_project() -> String {
+        use effectcraft_engine::project::{ItemId, LayerSource, Node, build};
+        let mut s = effectcraft_engine::Session::default();
+        let mut comp = |name: &str, enabled: bool, inside: Option<ItemId>| {
+            s.execute("comp.new", json!({"name": name, "width": 64, "height": 64, "frameRate": 30, "duration": 1})).unwrap();
+            let cid = s.active_comp_id().unwrap();
+            let p = Arc::make_mut(&mut s.project);
+            let c = p.comp(cid).unwrap().clone();
+            let mut l = build::layer(p, &c, "Card", inside.map_or(LayerSource::Shape, |item| LayerSource::Comp { item }), (64, 64), None);
+            l.switches.motion_blur = true;
+            if inside.is_none() {
+                let mut fill = build::shape_fill(&mut build::Ids(&mut p.next_id), [1.0; 4]);
+                fill.get_mut("composite").unwrap().value = effectcraft_engine::keyframe::Value::Enum(1);
+                l.props.sub_mut("contents").unwrap().children.push(Node::from(fill));
+            }
+            let c = p.comp_mut(cid).unwrap();
+            c.enable_motion_blur = enabled;
+            c.layers.push(l);
+            cid
+        };
+        let inner = comp("Inner", false, None);
+        comp("Outer", true, Some(inner));
+        let mut file: serde_json::Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+        file["savedBy"] = json!("0.26.0");
+        file.as_object_mut().unwrap().remove("picture_rules");
+        file.to_string()
+    }
+
+    /// What changed in an older project is all shown, whatever else is said after it, until it is
+    /// dismissed or another project opens; nothing says it a second time.
+    #[test]
+    fn what_changed_in_an_older_project_stays_until_it_is_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Older.ecproj");
+        std::fs::write(&path, older_project()).unwrap();
+        let shown = |app: &mut EffectcraftApp, ctx: &egui::Context, click: bool| {
+            app.handle_events(ctx);
+            let draw = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {
+                app.auto.elements.clear();
+                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
+                app.auto.elements.iter().find(|e| e.id == "toast").map(|e| (e.rect, e.label.clone()))
+            };
+            let mut at = draw(app, vec![]);
+            if let Some((r, _)) = at.as_ref().filter(|_| click) {
+                let pos = egui::pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+                for pressed in [true, false] {
+                    draw(
+                        app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                        ],
+                    );
+                }
+                at = draw(app, vec![]);
+            }
+            at.map(|(_, label)| label).unwrap_or_default()
+        };
+        let both = |said: &str| said.contains("Outer") && said.contains("Composite");
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        app.session.toast("2 footage items missing");
+        let said = shown(&mut app, &ctx, false);
+        assert!(both(&said) && said.contains("2 footage items missing"), "{said}");
+        app.now = 60.0;
+        let said = shown(&mut app, &ctx, false);
+        assert!(both(&said) && !said.contains("footage"), "still there, without what was said for a moment: {said}");
+        assert_eq!(shown(&mut app, &ctx, true), "", "dismissed");
+        app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(both(&shown(&mut app, &ctx, false)));
+        app.session.execute("file.newProject", json!({})).unwrap();
+        assert_eq!(shown(&mut app, &ctx, false), "", "about the project that was closed");
     }
 
     #[test]

@@ -10,6 +10,11 @@ pub enum Event {
         message: String,
         error: bool,
     },
+    /// What opening or importing an older project changed or could not keep, one line each: it is
+    /// said once, so frontends show it until the person dismisses it or opens another project.
+    Notice {
+        message: String,
+    },
     OpenComp(ItemId),
     OpenUrl(String),
     /// A frontend-only command (viewer zoom, panels, dialogs…) ran: the UI performs it. Headless

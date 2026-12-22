@@ -130,8 +130,10 @@ rules, or by a version from 0.27.0 on that did not say so yet, which `savedBy` t
 project from before rule 1 keeps its picture (`session::earlier_look`): its shape layers with effects
 get the switch Effects in Layer Space (`layerSpaceEffects`, Layer ▸ Switches), Reverse Path is turned over for text
 on a closed clockwise mask, and the Composite of fills and strokes, which had no effect, is set to
-Below. What can't be kept is told when the project opens: a Reverse Path expression, and motion blur
-in nested comps, which now follows the containing comp's switch.
+Below. What can't be kept is told when the project opens or is imported, and when a template is used:
+a Reverse Path expression, and motion blur in nested comps, which now follows the outermost comp's
+switch. It is one `Event::Notice`, which the window shows until it is dismissed or another project
+opens, and it is written to the log.
 
 Cineon Converter has a hidden Version parameter (`version`). In version 2, Log to Linear raises
 the exposure to `1 / gamma` before subtracting the black offset and normalizing at the white

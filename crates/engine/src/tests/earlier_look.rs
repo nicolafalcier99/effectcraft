@@ -67,7 +67,7 @@ fn open(name: &str, text: &str) -> (Session, Vec<String>) {
 }
 
 fn told(s: &mut Session) -> Vec<String> {
-    s.drain_events().into_iter().filter_map(|e| if let Event::Toast { message, .. } = e { Some(message) } else { None }).collect()
+    s.drain_events().into_iter().filter_map(|e| if let Event::Notice { message } = e { Some(message) } else { None }).collect()
 }
 
 fn picture(s: &Session, cid: ItemId) -> Image {
@@ -234,6 +234,50 @@ fn nested_motion_blur_that_changes_is_told_once() {
         let (_, told) = open(&format!("blur-again-{i}"), &old.project.to_file_json().unwrap());
         assert!(!tells(&told), "saved by this version: {told:?}");
     }
+}
+
+/// A template is a project too, saved without the version that wrote it.
+#[test]
+fn a_template_of_an_older_version_tells_what_changed_when_it_is_used() {
+    let mut s = nested(&[(true, true), (false, true)]);
+    let outer = s.active_comp_id().unwrap();
+    let precomp = s.active_comp().unwrap().layers[0].id;
+    s.execute("essential.addProperty", json!({"layer": precomp.0, "path": "transform/opacity"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("ec-earlier-look-{}-template", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Old.ectemplate").to_string_lossy().into_owned();
+    s.execute("essential.exportTemplate", json!({"comp": outer.0, "path": path})).unwrap();
+    let use_it = |command: &str| {
+        let mut into = Session::default();
+        into.execute(command, json!({"path": path})).unwrap();
+        told(&mut into).iter().any(|m| m.contains("Motion blur") && m.contains("Outer"))
+    };
+    for command in ["templates.create", "essential.importTemplate"] {
+        assert!(!use_it(command), "{command}: a template of this version is up to date");
+    }
+    let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&path).unwrap());
+    let project = &mut entries.iter_mut().find(|(name, _)| name == "project.ecproj").unwrap().1;
+    let mut old: serde_json::Value = serde_json::from_slice(project).unwrap();
+    old.as_object_mut().unwrap().remove("picture_rules").unwrap();
+    *project = old.to_string().into_bytes();
+    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    for command in ["templates.create", "essential.importTemplate"] {
+        assert!(use_it(command), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_imported_older_project_tells_what_changed() {
+    let dir = std::env::temp_dir().join(format!("ec-earlier-look-{}-import-told", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Old.ecproj");
+    std::fs::write(&path, saved_by(&nested(&[(true, true), (false, true)]), "0.26.0")).unwrap();
+    let mut into = Session::default();
+    let r = into.execute("file.importProject", json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("Outer"));
+    assert!(warned && told(&mut into).iter().any(|m| m.contains("Motion blur") && m.contains("Outer")), "{r}");
 }
 
 #[test]

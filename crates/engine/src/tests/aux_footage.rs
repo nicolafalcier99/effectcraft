@@ -273,7 +273,7 @@ fn a_keyed_channel_selection_opens_static() {
     let pr = c.layer(effectcraft_project::LayerId(l)).unwrap().props.prop("effects/#1/red").unwrap();
     assert!(pr.static_only && pr.keys.is_empty() && pr.expr.is_none());
     assert_eq!(pr.value, K::Str("Z".into()), "the first key's value");
-    let said = o.drain_events().into_iter().any(|e| matches!(e, crate::Event::Toast { message, .. } if message.contains("Channel selection")));
+    let said = o.drain_events().into_iter().any(|e| matches!(e, crate::Event::Notice { message } if message.contains("Channel selection")));
     assert!(said, "the loss is reported");
     let _ = std::fs::remove_dir_all(&dir);
 }

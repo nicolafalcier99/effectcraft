@@ -904,8 +904,18 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": path, "name": name, "bytes": bytes.len(), "controls": eg.flat().len(), "items": deps.len()}))
 }
 
+/// A template's archive entries by name.
+pub(crate) type Entries = Vec<(String, Vec<u8>)>;
+
 /// Read a template's manifest and project (with media paths still archive-relative).
-pub fn read_template(bytes: &[u8]) -> std::result::Result<(Value, Project, Vec<(String, Vec<u8>)>), String> {
+pub fn read_template(bytes: &[u8]) -> std::result::Result<(Value, Project, Entries), String> {
+    // (read for listings and thumbnails too, so what an older one changed is not said here)
+    read_template_to_use(bytes).map(|(manifest, project, entries, _)| (manifest, project, entries))
+}
+
+/// [`read_template`] for a project made from the template: also what bringing it up to date has to
+/// tell the person ([`Session::tell_upgraded`]).
+pub(crate) fn read_template_to_use(bytes: &[u8]) -> std::result::Result<(Value, Project, Entries, crate::Upgraded), String> {
     let entries = effectcraft_lottie::zip::read_stored(bytes);
     let get = |n: &str| entries.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
     let manifest: Value =
@@ -918,10 +928,8 @@ pub fn read_template(bytes: &[u8]) -> std::result::Result<(Value, Project, Vec<(
     }
     let text = String::from_utf8(get("project.ecproj").ok_or("template has no project.ecproj")?).map_err(|e| e.to_string())?;
     let mut project = Project::from_json(&text).map_err(|e| e.to_string())?;
-    // (channel selection can't be animated, as in After Effects: a template made before that
-    // keeps its first value; read for listings and thumbnails too, so not said each time)
-    let _told = crate::upgrade_effects(&mut project);
-    Ok((manifest, project, entries))
+    let upgraded = crate::upgrade_effects(&mut project);
+    Ok((manifest, project, entries, upgraded))
 }
 
 /// Where a template's media goes: `<dir>/<stem> Media`, next to the template file.
@@ -1035,7 +1043,7 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.importTemplate";
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ectemplate)"))?.to_string();
     let bytes = s.services.read_file(&path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-    let (manifest, mut sub, entries) = read_template(&bytes).map_err(|e| bad(C, e))?;
+    let (manifest, mut sub, entries, upgraded) = read_template_to_use(&bytes).map_err(|e| bad(C, e))?;
     let name = manifest.get("name").and_then(Value::as_str).unwrap_or("Template").to_string();
     let tcomp = manifest.get("comp").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(C, "manifest has no `comp`"))?;
     // Every id shifts past the open project's: refuse before anything is written or changed when
@@ -1159,6 +1167,7 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         instance = r["instance"].clone();
     }
     s.toast(format!("Imported template “{name}”"));
+    s.tell_upgraded(&upgraded);
     let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name});
     if !instance.is_null() {
         out["instance"] = instance;

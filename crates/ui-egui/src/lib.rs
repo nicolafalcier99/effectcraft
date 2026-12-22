@@ -472,6 +472,9 @@ pub struct EffectcraftApp {
     /// When the project last changed, and its revision then (see [`Self::editing`]).
     last_edit: (f64, u64),
     pub(crate) toast: Option<(String, f64)>,
+    /// What an older project's opening or import changed (`Event::Notice`), and the project it is
+    /// about (`ScriptUi::project_epoch`): shown until it is dismissed or another project opens.
+    pub(crate) notice: Option<(String, u64)>,
     /// Error details survive routine notifications and wait for a foreground status to clear.
     pub(crate) error_toasts: std::collections::VecDeque<ErrorToast>,
     /// Texture of the last CPU frame shown in the viewer.
