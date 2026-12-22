@@ -1120,3 +1120,100 @@ fn the_magnification_rows_take_the_whole_row_and_a_middle_click_fits() {
     assert_eq!(h.state().ui.viewer.zoom, None, "a middle click fits");
     assert!(item(&h, "200%").is_none(), "and opens no popup");
 }
+
+/// Switches the Top pane with `switch` while no frame can land: its picture of before must not
+/// stay, it is another view's.
+fn assert_top_picture_goes(h: &mut Harness<'_, EffectcraftApp>, frames: &Held, switch: impl FnOnce(&mut Session)) {
+    settle(h);
+    let top = rect_of(h, "viewer.pane.0");
+    let picture = *images_in(h, top).first().unwrap_or_else(|| panic!("the Top pane draws its picture"));
+    frames.hold();
+    switch(&mut h.state_mut().session);
+    h.run_steps(4);
+    let now = images_in(h, top);
+    assert!(!now.contains(&picture), "the pane keeps the picture of its last view: {now:?}");
+    frames.release();
+}
+
+/// A side pane switched from one camera layer to another never shows the first camera's picture
+/// as the second's: a press would act through a camera the picture was not made through.
+#[test]
+fn a_side_pane_switched_to_another_camera_drops_the_last_cameras_picture() {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, "effectcraft", Some(frames.clone()));
+    let cam = |h: &mut Harness<'_, EffectcraftApp>, x: f64| {
+        let s = &mut h.state_mut().session;
+        s.execute("layer.newCamera", json!({"position": [x, 180, -300], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap()
+    };
+    let (one, two) = (cam(&mut h, 100.0), cam(&mut h, 500.0));
+    let pick = |s: &mut Session, id: u64| {
+        s.execute("view.setPaneView", json!({"position": 0, "view": "activeCamera", "layer": id})).unwrap();
+    };
+    pick(&mut h.state_mut().session, one);
+    assert_top_picture_goes(&mut h, &frames, |s| pick(s, two));
+}
+
+/// Picking the Custom row is no navigation: the Custom camera is elsewhere, so the picture of
+/// the view before does not stand in for it.
+#[test]
+fn picking_the_custom_view_drops_the_last_views_picture() {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, "effectcraft", Some(frames.clone()));
+    assert_top_picture_goes(&mut h, &frames, |s| {
+        s.execute("view.setPaneView", json!({"position": 0, "view": "scratch0"})).unwrap();
+    });
+}
+
+/// A comp that gains its first 3D layer draws the side panes through their own views from then
+/// on: the Active Camera picture they showed in 2D does not stay.
+#[test]
+fn a_side_pane_drops_its_2d_picture_when_the_comp_gains_3d() {
+    let frames = Arc::new(Held::default());
+    let (mut h, solid) = harness_rendering(4, "effectcraft", Some(frames.clone()));
+    let s = &mut h.state_mut().session;
+    let cameras: Vec<u64> = s.active_comp().unwrap().layers.iter().filter(|l| l.is_camera()).map(|l| l.id.0).collect();
+    s.execute("edit.clear", json!({"layers": cameras})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    assert_top_picture_goes(&mut h, &frames, |s| {
+        s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    });
+}
+
+/// The active pane switched to another view never shows an angle it was navigated through before,
+/// landed or not: that is the last view's picture.
+#[test]
+fn a_switched_active_pane_never_shows_its_last_views_angles() {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, "aeBlender", Some(frames.clone()));
+    let cid = h.state().session.active_comp_id().unwrap();
+    h.event(Event::PointerMoved(centre(&h, "viewer.pane.3")));
+    h.step();
+    frames.hold();
+    let mut before = vec![];
+    for _ in 0..3 {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(12.0, 0.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        h.step();
+        h.state().frames.dispatch_remote();
+        before.push(h.state().view_hash(cid));
+    }
+    // (let the swipe end, then switch)
+    h.run_steps(30);
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 3, "view": "left"})).unwrap();
+    // The orbit's frames land now, Left's own does not: it is asked for after them and held.
+    frames.release();
+    for _ in 0..4 {
+        h.step();
+        h.state().frames.dispatch_remote();
+        let k = h.state().viewer_frame_key();
+        assert!(k.is_none_or(|k| !before.contains(&k.view)), "the Left view shows an angle of the orbit: {k:?}");
+    }
+    frames.release();
+    settle(&mut h);
+    assert_eq!(h.state().viewer_frame_key().map(|k| k.view), Some(h.state().view_hash(cid)), "then its own frame");
+}

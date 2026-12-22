@@ -224,14 +224,13 @@ impl EffectcraftApp {
         drawn: Option<FrameKey>,
     ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
         let opts = RenderOpts { view: lens.view, camera: lens.camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
-        let view_key = view_key(lens.view);
         let key = FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
             comp: comp.0,
             frame,
             scale: (scale * 1000.0).round() as u32,
-            view: view_key,
+            view: view_key(lens.view, lens.camera),
             opts: camera_free_hash(&opts) ^ self.key_stamps(),
         };
         if drawn == Some(key) {
@@ -408,15 +407,22 @@ fn camera_free_hash(opts: &RenderOpts) -> u64 {
     frames::opts_hash(&RenderOpts { view: None, ..*opts })
 }
 
-/// The `view` of a frame key rendered through the 3D view camera `view` (0: through the comp's
-/// own camera). The viewer's own key carries the same hash while no region is shown
-/// ([`EffectcraftApp::view_hash`]).
-pub(crate) fn view_key(view: Option<effectcraft_engine::render::three_d::CameraState>) -> u64 {
-    view.map_or(0, |cam| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+/// The `view` of a frame key rendered through the 3D view camera `view` or the picked camera
+/// layer `camera` (0: neither, through the comp's own camera). The viewer's own key carries the
+/// same hash while no region is shown ([`EffectcraftApp::view_hash`]).
+pub(crate) fn view_key(view: Option<effectcraft_engine::render::three_d::CameraState>, camera: Option<effectcraft_engine::project::LayerId>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if view.is_none() && camera.is_none() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(id) = camera {
+        id.0.hash(&mut h);
+    }
+    if let Some(cam) = view {
         hash_camera(&cam, &mut h);
-        std::hash::Hasher::finish(&h) | 1
-    })
+    }
+    h.finish() | 1
 }
 
 /// Hash a 3D view camera (its view matrix, zoom and projection) into `h`, for frame keys.
