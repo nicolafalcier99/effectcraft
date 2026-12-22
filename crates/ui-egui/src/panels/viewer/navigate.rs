@@ -50,11 +50,12 @@ fn view_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> View3D {
 
 /// Whether a step at `pos` of comp `cid` would create or replace that pane's Custom view while
 /// it is locked: navigation (`navigate`) of the Active Camera view starts it from the camera, and
-/// an orbit (`orbit`) of a fixed view starts it from that view (the engine does not ask the lock).
+/// an orbit (`orbit`) of a fixed or flat view starts it from that view
+/// ([`effectcraft_engine::Session::orbit_replaces_view`]; the engine does not ask the lock).
 /// A pan or dolly of the Active Camera view moves the picture and is not asked here.
 fn custom_view_locked(app: &EffectcraftApp, cid: ItemId, pos: usize, orbit: bool, navigate: bool) -> bool {
     let v = view_at(app, cid, pos);
-    let writes = (navigate && v == View3D::ActiveCamera) || (orbit && v.is_fixed());
+    let writes = (navigate && v == View3D::ActiveCamera) || (orbit && app.session.orbit_replaces_view(cid, v));
     writes && app.session.state.views3d.get(&cid).is_some_and(|vs| vs.is_locked(View3D::Scratch(pos as u8)))
 }
 
@@ -332,10 +333,11 @@ pub(crate) fn overlay_drag(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui:
         return true;
     }
     // Whether the right button went down with Alt in a 3D view, and the dolly's point, kept
-    // from the press on.
+    // from the press on. A locked view's press counts too: the drag says so below and does
+    // nothing, rather than becoming the overlay's marquee.
     let id = egui::Id::unique("viewer-nav-overlay-dolly");
     if right_pressed {
-        let dolly = alt && nav_view(app, cid, pos).is_some();
+        let dolly = alt && app.session.project.comp(cid).is_some_and(|c| scheme_on(app, c));
         ui.data_mut(|m| m.insert_temp(id, (dolly, None::<[f64; 3]>)));
     }
     let Some((true, pivot)) = ui.data(|m| m.get_temp::<(bool, Option<[f64; 3]>)>(id)).filter(|_| right) else { return false };

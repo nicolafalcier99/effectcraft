@@ -1231,6 +1231,30 @@ fn a_locked_custom_view_is_not_written_over() {
     check(&mut h, "F");
     drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Middle, Modifiers::NONE, &[], &[]);
     assert_eq!(h.state().ui.viewer.pan, [40.0, 0.0], "the picture still pans");
+
+    // A preset saved from a flat view is orbited into the Custom view too.
+    let s = &mut h.state_mut().session;
+    s.execute("view.set3DView", json!({"view": "front"})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": "Flat"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    settle(&mut h);
+    let custom = |h: &Harness<'_, EffectcraftApp>| {
+        let views = views(h);
+        (views.cams.get(&View3D::Scratch(3)).copied(), views.bases.get(&View3D::Scratch(3)).copied())
+    };
+    let kept = custom(&h);
+    let check = |h: &mut Harness<'_, EffectcraftApp>, what: &str| {
+        assert_eq!(views(h).current, View3D::Preset(id), "{what}");
+        assert_eq!(custom(h), kept, "{what}");
+        assert_eq!(h.state().ui.status, "This pane's Custom view is locked", "{what}");
+        h.state_mut().ui.status.clear();
+    };
+    h.state_mut().ui.status.clear();
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    check(&mut h, "orbit of the preset");
+    wheel(&mut h, c, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
+    check(&mut h, "swipe over the preset");
 }
 
 /// Z held is the Zoom tool: a double-click over a text layer starts no text editing.
@@ -1257,5 +1281,41 @@ fn a_double_click_with_z_held_edits_no_text() {
         }
         h.run_steps(5);
         assert_eq!(h.state().session.state.text_edit.is_some(), !held, "Z held {held}: a zoom edits no text");
+    }
+}
+
+/// Shift and Alt belong to the whole swipe: let go before the fingers lift, the rest of a pan or
+/// a dolly does not turn into an orbit.
+#[test]
+fn letting_go_of_shift_or_alt_during_a_swipe_never_orbits() {
+    for mods in [Modifiers::SHIFT, Modifiers::ALT] {
+        for (command, view) in [("view.3d.activeCamera", View3D::ActiveCamera), ("view.3d.top", View3D::Top)] {
+            let (mut h, _) = harness(1, "aeBlender");
+            h.state_mut().session.execute(command, json!({})).unwrap();
+            settle(&mut h);
+            let at = centre(&h, "viewer.pane.3");
+            let state = |h: &Harness<'_, EffectcraftApp>| (views(h).cam(View3D::Top, 640.0, 360.0), h.state().ui.viewer.pan, h.state().ui.viewer.zoom);
+            let before = state(&h);
+            let event = |phase, delta, modifiers| egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                modifiers,
+                phase,
+                source: egui::MouseWheelSource::Trackpad,
+            };
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+            h.event(egui::Event::ModifiersChanged(mods));
+            h.event(event(egui::TouchPhase::Start, egui::Vec2::ZERO, mods));
+            h.event(event(egui::TouchPhase::Move, egui::vec2(0.0, 40.0), mods));
+            h.run_steps(3);
+            h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+            h.event(event(egui::TouchPhase::Move, egui::vec2(0.0, 40.0), Modifiers::NONE));
+            h.run_steps(3);
+            h.event(event(egui::TouchPhase::End, egui::Vec2::ZERO, Modifiers::NONE));
+            h.run_steps(30);
+            assert_eq!(views(&h).current, view, "{mods:?}: the view keeps its name");
+            assert_ne!(state(&h), before, "{mods:?} on {view:?}: it moved the view or the picture");
+        }
     }
 }

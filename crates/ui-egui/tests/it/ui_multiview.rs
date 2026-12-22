@@ -66,6 +66,15 @@ impl Held {
     fn hold(&self) {
         self.0.lock().unwrap().0 = true;
     }
+    /// How many renders are held.
+    fn held(&self) -> usize {
+        self.0.lock().unwrap().1.len()
+    }
+    /// Land the `n` renders held longest and keep the rest.
+    fn release_first(&self, n: usize) {
+        let jobs: Vec<_> = self.0.lock().unwrap().1.drain(..n).collect();
+        jobs.into_iter().for_each(|(job, done)| Self::finish(job, done));
+    }
     fn release(&self) {
         let jobs = std::mem::take(&mut *self.0.lock().unwrap()).1;
         jobs.into_iter().for_each(|(job, done)| Self::finish(job, done));
@@ -1216,4 +1225,78 @@ fn a_switched_active_pane_never_shows_its_last_views_angles() {
     frames.release();
     settle(&mut h);
     assert_eq!(h.state().viewer_frame_key().map(|k| k.view), Some(h.state().view_hash(cid)), "then its own frame");
+}
+
+/// A side pane pressed and panned, then left for another pane before the frame of its last angle
+/// is in: it goes on to draw the earlier angle it showed, not an empty frame.
+#[test]
+fn a_pane_moved_and_left_before_its_exact_frame_keeps_its_picture() {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, "aeBlender", Some(frames.clone()));
+    let top = rect_of(&h, "viewer.pane.0");
+    let at = empty_point(&h, 0);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    frames.hold();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let pan = |h: &mut Harness<'_, EffectcraftApp>, step: f32| {
+        h.event(Event::PointerMoved(at + egui::vec2(12.0, 8.0) * step));
+        h.step();
+        h.state().frames.dispatch_remote();
+    };
+    pan(&mut h, 1.0);
+    pan(&mut h, 2.0);
+    let earlier = frames.held();
+    pan(&mut h, 3.0);
+    frames.release_first(earlier);
+    h.run_steps(3);
+    let to = at + egui::vec2(36.0, 24.0);
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert!(!images_in(&h, top).is_empty(), "the active Top pane draws an earlier angle");
+    h.state_mut().session.execute("view.activatePane", json!({"position": 3})).unwrap();
+    h.run_steps(3);
+    assert!(!images_in(&h, top).is_empty(), "and goes on drawing it as a side pane");
+}
+
+/// An eye position for Custom View 0 of a 640×360 comp whose camera comes back from a saved preset
+/// changed in its last digits.
+fn an_eye_a_preset_rounds() -> [f64; 3] {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    for i in 1..500 {
+        let a = f64::from(i) * 0.013;
+        let eye = [320.0 + 600.0 * a.sin(), 60.0, -600.0 * a.cos()];
+        s.execute("view.setPaneView", json!({"position": 0, "view": "scratch0"})).unwrap();
+        s.execute("view.set3DViewCamera", json!({"view": "scratch0", "eye": eye, "poi": [320, 180, 0]})).unwrap();
+        let set = s.state.views3d[&comp].cam(View3D::Scratch(0), 640.0, 360.0);
+        let saved = s.execute("view.savePreset", json!({"name": "Angle", "position": 0, "replace": true})).unwrap();
+        let id = saved["id"].as_u64().unwrap() as u32;
+        if s.state.views3d[&comp].cam(View3D::Preset(id), 640.0, 360.0) != set {
+            return eye;
+        }
+    }
+    panic!("every angle came back exactly");
+}
+
+/// A side pane's Custom view saved as a preset keeps its picture while the preset's frame renders,
+/// also when the preset gives the camera back changed in its last digit.
+#[test]
+fn saving_a_side_panes_custom_view_as_a_preset_keeps_its_picture() {
+    let eye = an_eye_a_preset_rounds();
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, "effectcraft", Some(frames.clone()));
+    let s = &mut h.state_mut().session;
+    s.execute("view.setPaneView", json!({"position": 0, "view": "scratch0"})).unwrap();
+    s.execute("view.set3DViewCamera", json!({"view": "scratch0", "eye": eye, "poi": [320, 180, 0]})).unwrap();
+    settle(&mut h);
+    let top = rect_of(&h, "viewer.pane.0");
+    let picture = *images_in(&h, top).first().unwrap_or_else(|| panic!("the pane draws its picture"));
+    frames.hold();
+    h.state_mut().session.execute("view.savePreset", json!({"name": "Angle", "position": 0})).unwrap();
+    h.run_steps(4);
+    assert!(matches!(views(&h).view_at(0), View3D::Preset(_)));
+    assert!(images_in(&h, top).contains(&picture), "the pane went empty: {:?}", images_in(&h, top));
 }

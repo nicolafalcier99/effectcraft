@@ -282,7 +282,7 @@ pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: Item
     pic.failed = None;
     let look = look_at(app, cid, old);
     // (the pane was switched, and the frame on screen was still its last view's)
-    pic.other_view = !ctx.data(|d| d.get_temp::<ShownLook>(shown_look_id())).is_some_and(|s| s.key == key && look.follows(s.look));
+    pic.other_view = !ctx.data(|d| d.get_temp::<ShownLook>(shown_look_id())).is_some_and(|s| s.pos == old && s.key == key && look.follows(s.look));
     pic.look = Some(look);
     ctx.data_mut(|d| d.insert_temp(id, pic));
 }
@@ -315,6 +315,8 @@ struct PaneLook {
     /// The start camera and the camera of the position's Custom view: a navigation into that
     /// view sets them, a pick of the Custom row leaves them as they were.
     custom: [Option<three_d::ViewCam>; 2],
+    /// The view camera of the view (None on the Active Camera view and without 3D layers).
+    cam: Option<three_d::ViewCam>,
 }
 
 impl PaneLook {
@@ -324,16 +326,27 @@ impl PaneLook {
         let has_3d = comp.has_3d();
         let camera = (has_3d && view == View3D::ActiveCamera).then(|| views.picked_camera(comp, pos)).flatten().map(|l| l.id);
         let scratch = View3D::Scratch(pos as u8);
-        PaneLook { view, camera, has_3d, custom: [views.bases.get(&scratch).copied(), views.cams.get(&scratch).copied()] }
+        let cam = (has_3d && view != View3D::ActiveCamera).then(|| views.cam(view, comp.width as f64, comp.height as f64));
+        PaneLook { view, camera, has_3d, custom: [views.bases.get(&scratch).copied(), views.cams.get(&scratch).copied()], cam }
     }
 
     /// Whether a picture made through `was` may stand in for this view while its own renders: the
-    /// same view at an earlier angle, or the one navigated into the pane's Custom view.
+    /// same view at an earlier angle, the one navigated into the pane's Custom view, or another
+    /// view that looks the same way (a Custom view saved as a preset, whose camera can come back
+    /// with its last digit changed).
     fn follows(self, was: PaneLook) -> bool {
         let same = (self.view, self.camera) == (was.view, was.camera);
         let navigated = matches!(self.view, View3D::Scratch(_)) && self.custom != was.custom;
-        self.has_3d == was.has_3d && (same || navigated)
+        let alike = self.cam.zip(was.cam).is_some_and(|(a, b)| same_camera(a, b));
+        self.has_3d == was.has_3d && (same || navigated || alike)
     }
+}
+
+/// Two view cameras that differ by rounding at most.
+fn same_camera(a: three_d::ViewCam, b: three_d::ViewCam) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0);
+    let all = |x: [f64; 3], y: [f64; 3]| x.into_iter().zip(y).all(|(x, y)| near(x, y));
+    a.ortho == b.ortho && near(a.zoom, b.zoom) && all(a.eye, b.eye) && all(a.poi, b.poi) && all(a.down, b.down)
 }
 
 /// The view layout position `pos` of comp `cid` shows.
@@ -341,13 +354,15 @@ fn look_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> PaneLook {
     let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
     match app.session.project.comp(cid) {
         Some(comp) => PaneLook::of(&views, comp, pos),
-        None => PaneLook { view: views.view_at(pos), camera: None, has_3d: false, custom: [None; 2] },
+        None => PaneLook { view: views.view_at(pos), camera: None, has_3d: false, custom: [None; 2], cam: None },
     }
 }
 
 /// The view the frame on screen in the active pane was made through.
 #[derive(Clone, Copy)]
 struct ShownLook {
+    /// The layout position of the pane that showed it.
+    pos: usize,
     key: FrameKey,
     look: PaneLook,
 }
@@ -361,10 +376,11 @@ fn shown_look_id() -> egui::Id {
 pub(super) fn note_shown(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, pos: usize, key: FrameKey, own: bool) {
     let look = look_at(app, cid, pos);
     ctx.data_mut(|d| {
-        let was = d.get_temp::<ShownLook>(shown_look_id()).filter(|s| s.key.comp == key.comp).map(|s| s.look);
+        // (another pane's record says nothing about this one's frames)
+        let was = d.get_temp::<ShownLook>(shown_look_id()).filter(|s| s.key.comp == key.comp && s.pos == pos).map(|s| s.look);
         // (an earlier angle asked for before the pane was switched is still its last view's)
         let look = was.filter(|was| !own && !look.follows(*was)).unwrap_or(look);
-        d.insert_temp(shown_look_id(), ShownLook { key, look });
+        d.insert_temp(shown_look_id(), ShownLook { pos, key, look });
     });
 }
 
@@ -617,7 +633,7 @@ mod pane_tests {
     /// of the view navigated into the pane's Custom view; never one of a view it was switched from.
     #[test]
     fn only_a_picture_of_the_same_view_or_the_navigated_one_stands_in() {
-        let look = |view: View3D| PaneLook { view, camera: None, has_3d: true, custom: [None; 2] };
+        let look = |view: View3D| PaneLook { view, camera: None, has_3d: true, custom: [None; 2], cam: None };
         let moved = PaneLook { custom: [Some(three_d::Views3D::default().cam(View3D::Top, 640.0, 360.0)); 2], ..look(View3D::Scratch(0)) };
         assert!(look(View3D::Top).follows(look(View3D::Top)));
         assert!(moved.follows(look(View3D::Top)), "a swipe over the Top pane");

@@ -555,7 +555,9 @@ fn an_opened_project_shows_presets_as_the_settings_have_them() {
     let want = crate::cmd::view_presets::preset_cam(&changed[0], 640.0, 360.0);
     assert!(same_cam(&vs(&s2).cam(v, 640.0, 360.0), &want), "before any edit");
 
-    let mut s3 = Session::default();
+    // With a settings store the session knows the preset is gone.
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s3 = Session { config: Some(store), ..Default::default() };
     s3.execute("file.open", json!({"path": path})).unwrap();
     let back = vs(&s3);
     assert_eq!(back.current, View3D::Default);
@@ -608,4 +610,51 @@ fn last_view_copies_another_panes_custom_view() {
     assert!(matches!(views.current, View3D::Scratch(_)));
     assert_ne!(views.current, first);
     assert!(same_cam(&views.cam(views.current, 640.0, 360.0), &cam));
+}
+
+/// A session without a settings store (the command line, an agent) holds no presets. Opening and
+/// saving a project there keeps the preset pane, its moved angle and its lock, so they are there
+/// again where the presets are.
+#[test]
+fn a_save_without_a_settings_store_keeps_the_preset_panes() {
+    use crate::config::MemoryConfig;
+    let (dir, path) = temp_project("preset-no-store");
+    let (mut s, id) = hero(640, 360);
+    let v = View3D::Preset(id);
+    s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    s.execute("view.lock", json!({"value": true})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let left = vs(&s);
+
+    let mut agent = Session::default();
+    agent.execute("file.open", json!({"path": path})).unwrap();
+    agent.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut back = Session { config: Some(std::sync::Arc::new(MemoryConfig::default())), ..Default::default() };
+    back.prefs.three_d.view_presets = s.prefs.three_d.view_presets.clone();
+    back.execute("file.open", json!({"path": path})).unwrap();
+    let views = vs(&back);
+    assert_eq!(views.current, v, "the pane is on the preset");
+    assert!(views.is_locked(v) && views.is_changed(v), "locked and moved as it was left");
+    assert!(same_cam(&views.cam(v, 640.0, 360.0), &left.cam(v, 640.0, 360.0)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Switch to Last 3D View does not copy another pane's Custom view over this pane's own locked one.
+#[test]
+fn last_view_leaves_a_locked_custom_view_as_it_is() {
+    let mut s = session(640, 360);
+    s.execute("view.activatePane", json!({"position": 3})).unwrap();
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": -40.0})).unwrap();
+    s.execute("view.lock", json!({"value": true})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.execute("view.activatePane", json!({"position": 0})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.execute("view.activatePane", json!({"position": 3})).unwrap();
+    let before = vs(&s);
+    let error = s.execute("view.3d.last", json!({})).unwrap_err().to_string();
+    assert!(error.contains("locked"), "{error}");
+    assert_eq!(vs(&s), before, "the cameras and the current view stay");
 }

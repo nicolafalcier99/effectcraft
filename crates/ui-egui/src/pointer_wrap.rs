@@ -297,6 +297,41 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
     }
 }
 
+/// A monitor as the window system reports it: its place and size on the desktop, and the scale
+/// that brings them to the units the desktop is laid out in. macOS lays it out in points, while
+/// winit reports each monitor in that monitor's own pixels and the window in the window's, so
+/// there the scale is the monitor's (the window's); elsewhere everything is in pixels and it is 1.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Copy)]
+struct Screen {
+    position: [f64; 2],
+    size: [f64; 2],
+    scale: f64,
+}
+
+/// The monitor a drag that began at `press` (UI points in the window) is on, as a rectangle in
+/// the window's UI points: the one of `screens` that holds the press, else `current`. `origin` and
+/// `window_scale` are the window's inner position and its scale, as a [`Screen`]'s, and `ppp` is
+/// the UI's pixels per point.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn screen_bounds(screens: &[Screen], current: Option<Screen>, origin: [f64; 2], window_scale: f64, press: Pos2, ppp: f32) -> Option<Rect> {
+    let usable = |s: f64| if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let window_scale = usable(window_scale);
+    let per_point = f64::from(ppp) / window_scale;
+    let origin = origin.map(|v| v / window_scale);
+    let press = [origin[0] + f64::from(press.x) * per_point, origin[1] + f64::from(press.y) * per_point];
+    let on_desktop = |s: &Screen| (s.position.map(|v| v / usable(s.scale)), s.size.map(|v| v / usable(s.scale)));
+    let holds = |s: &&Screen| {
+        let (p, size) = on_desktop(s);
+        (0..2).all(|i| press[i] >= p[i] && press[i] <= p[i] + size[i])
+    };
+    let (p, size) = on_desktop(screens.iter().find(holds).or(current.as_ref())?);
+    Some(Rect::from_min_size(
+        pos2(((p[0] - origin[0]) / per_point) as f32, ((p[1] - origin[1]) / per_point) as f32),
+        vec2((size[0] / per_point) as f32, (size[1] / per_point) as f32),
+    ))
+}
+
 /// Native monitor coordinates are physical pixels; egui input uses UI points.
 /// Use the monitor containing the original press, including negative desktop origins.
 #[cfg(not(target_arch = "wasm32"))]
@@ -315,22 +350,21 @@ pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
         return;
     }
     let Some(press) = ctx.input(|i| i.pointer.press_origin()) else { return };
-    let screen_press = press * ppp + vec2(origin.x as f32, origin.y as f32);
-    let monitor = window
+    let unit = |scale: f64| if cfg!(target_os = "macos") { scale } else { 1.0 };
+    let current = window.current_monitor();
+    let has_current = current.is_some();
+    let mut screens: Vec<Screen> = window
         .available_monitors()
-        .find(|m| {
-            let p = m.position();
-            let s = m.size();
-            Rect::from_min_size(pos2(p.x as f32, p.y as f32), vec2(s.width as f32, s.height as f32)).contains(screen_press)
+        .chain(current)
+        .map(|m| {
+            let (p, size) = (m.position(), m.size());
+            Screen { position: [f64::from(p.x), f64::from(p.y)], size: [f64::from(size.width), f64::from(size.height)], scale: unit(m.scale_factor()) }
         })
-        .or_else(|| window.current_monitor());
-    let Some(monitor) = monitor else { return };
-    let p = monitor.position();
-    let s = monitor.size();
-    let bounds = Rect::from_min_size(
-        pos2((p.x as f64 - origin.x as f64) as f32, (p.y as f64 - origin.y as f64) as f32) / ppp,
-        vec2(s.width as f32, s.height as f32) / ppp,
-    );
+        .collect();
+    // (the current monitor was chained last)
+    let current = if has_current { screens.pop() } else { None };
+    let at = [f64::from(origin.x), f64::from(origin.y)];
+    let Some(bounds) = screen_bounds(&screens, current, at, unit(window.scale_factor()), press, ppp) else { return };
     finish_frame(ctx, bounds, |to| {
         // Reuse winit's physical position type obtained above, now client-relative.
         let mut target = origin;
@@ -362,3 +396,23 @@ pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    /// A Retina screen (scale 2) with a scale 1 screen to its right, as macOS reports them: each
+    /// in its own pixels. A drag in a window on either one is bounded by that screen. Compared as
+    /// reported, the Retina screen's rectangle reaches far over its neighbour and takes its drags.
+    #[test]
+    fn a_drag_is_bounded_by_the_screen_it_is_on_when_the_scales_differ() {
+        let retina = Screen { position: [0.0, 0.0], size: [3024.0, 1964.0], scale: 2.0 };
+        let plain = Screen { position: [1512.0, 0.0], size: [1920.0, 1080.0], scale: 1.0 };
+        let press = pos2(50.0, 50.0);
+        let on_plain = screen_bounds(&[retina, plain], None, [1600.0, 100.0], 1.0, press, 1.0).unwrap();
+        assert_eq!(on_plain, Rect::from_min_size(pos2(-88.0, -100.0), vec2(1920.0, 1080.0)));
+        // A window at (100, 100) points on the Retina screen: its own pixels are twice that.
+        let on_retina = screen_bounds(&[plain, retina], None, [200.0, 200.0], 2.0, press, 2.0).unwrap();
+        assert_eq!(on_retina, Rect::from_min_size(pos2(-100.0, -100.0), vec2(1512.0, 982.0)));
+    }
+}

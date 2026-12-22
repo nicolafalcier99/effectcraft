@@ -326,16 +326,13 @@ struct ActiveAsks {
     /// options, with its job's place in the order of requests (`Frames::viewer_stand_in`).
     landed: Option<(FrameKey, u64)>,
     /// The frames it asked for earlier, of the same comp, time, scale and options, that may still
-    /// land (at most [`MAX_ACTIVE_ASKS`]).
+    /// land (at most [`MAX_ASKS`]).
     asks: Vec<FrameKey>,
 }
 
-/// How many earlier frames of the active pane can still stand in when they land.
-const MAX_ACTIVE_ASKS: usize = 8;
-
-/// How many frames a side pane asked for since its picture can still stand in when they land: a
-/// render slower than the passes of a swipe lands many asks later.
-const MAX_PANE_ASKS: usize = 256;
+/// How many frames a pane, active or side, asked for since its picture can still stand in when
+/// they land: a render slower than the passes of a swipe or a drag lands many asks later.
+const MAX_ASKS: usize = 256;
 
 struct Cache {
     series: craft_preview_policy::snapshot::Snapshot<FrameKey, i64>,
@@ -362,7 +359,7 @@ struct Cache {
     /// earlier angle the pane asked for itself (the pane is navigated, `Frames::pane_stand_in`).
     landed: [Option<(FrameKey, u64)>; 4],
     /// For each position, the frames its side pane asked for since its view was last switched or
-    /// it drew the frame it waited for (at most [`MAX_PANE_ASKS`], the newest last): only these
+    /// it drew the frame it waited for (at most [`MAX_ASKS`], the newest last): only these
     /// stand in as its own. A late frame of another view, or of an angle older than the picture,
     /// is none of them.
     asked: [Vec<FrameKey>; 4],
@@ -1943,7 +1940,7 @@ impl Frames {
         }
         a.asks.retain(|k| k.same_time(&key));
         a.asks.push(key);
-        if a.asks.len() > MAX_ACTIVE_ASKS {
+        if a.asks.len() > MAX_ASKS {
             a.asks.remove(0);
         }
         a.wanted = key;
@@ -2085,7 +2082,7 @@ impl Frames {
                         }
                         asked.retain(|k| k.same_time(&key) && *k != key);
                         asked.push(key);
-                        if asked.len() > MAX_PANE_ASKS {
+                        if asked.len() > MAX_ASKS {
                             asked.remove(0);
                         }
                         *slot = Some(key);

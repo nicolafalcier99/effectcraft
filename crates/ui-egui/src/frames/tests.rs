@@ -4990,3 +4990,17 @@ fn a_side_pane_never_goes_back_to_an_older_angle() {
     insert_own(&f, view(8), 0, 1);
     assert!(f.pane_stand_in(0, &view(10), Some(&view(9))).is_none());
 }
+
+/// A frame of the active pane that takes many passes to render still stands in when it lands: a
+/// drag asks for another angle on every pass, and none would show until it stopped.
+#[test]
+fn an_angle_that_lands_many_asks_later_stands_in_for_the_active_pane() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    for v in 1..=20 {
+        f.viewer_asks(3, view(v));
+    }
+    insert_seq(&f, view(1), 1);
+    assert_eq!(f.viewer_stand_in(3, &view(20), Some(&view(0))).map(|frame| frame.key.view), Some(1));
+}

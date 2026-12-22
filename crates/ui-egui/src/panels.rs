@@ -212,11 +212,64 @@ pub(crate) struct ViewerScroll {
     pub wheel_modified: bool,
     /// The pan is the smoothed tail of a trackpad swipe after the fingers lifted (momentum).
     pub momentum: bool,
-    /// Shift is held, or was with the gesture's last wheel event.
+    /// Shift is held, or was with the last wheel event, or at any time during the gesture under
+    /// way (one that began with [`egui::TouchPhase::Start`]).
     pub shift: bool,
     /// This frame has a pinch of its own (a zoom gesture or two fingers on a touch screen): part
     /// of `zoom` that is never a swipe's momentum.
     pub pinch: bool,
+}
+
+/// What the wheel events so far say about the scroll of the frames that follow them.
+#[derive(Clone, Copy, Default)]
+struct ScrollLatch {
+    /// The last wheel event was momentum.
+    momentum: bool,
+    shift: bool,
+    alt: bool,
+    /// A gesture that began with [`egui::TouchPhase::Start`] is under way.
+    gesture: bool,
+}
+
+impl ScrollLatch {
+    /// Momentum belongs to the last wheel event, so it holds for its smoothed tail. Shift and Alt
+    /// belong to the whole gesture: taken as it starts, added when pressed during it, and kept
+    /// past its end, so that a key let go before the fingers lift doesn't turn a pan or a dolly
+    /// into an orbit. Without a start (a wheel, or a platform that names no phases) Shift is the
+    /// last event's and Alt is only what is held now.
+    fn after(self, phase: egui::TouchPhase, source: egui::MouseWheelSource, mods: egui::Modifiers) -> ScrollLatch {
+        let momentum = source == egui::MouseWheelSource::Momentum;
+        let wheel = source == egui::MouseWheelSource::Wheel;
+        match phase {
+            egui::TouchPhase::Start if !wheel => ScrollLatch { momentum, shift: mods.shift, alt: mods.alt, gesture: true },
+            egui::TouchPhase::Move if self.gesture && !wheel => {
+                ScrollLatch { momentum, shift: self.shift || mods.shift, alt: self.alt || mods.alt, gesture: true }
+            }
+            egui::TouchPhase::End | egui::TouchPhase::Cancel if self.gesture => ScrollLatch { momentum, gesture: false, ..self },
+            _ => ScrollLatch { momentum, shift: mods.shift, alt: false, gesture: false },
+        }
+    }
+}
+
+/// The [`ScrollLatch`] with this pass's wheel events. The scroll is read more than once in a
+/// pass, so each reading starts from what the pass before left.
+fn scroll_latch(ctx: &egui::Context) -> ScrollLatch {
+    let id = egui::Id::unique(("viewer-scroll-latch", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    let stored: Option<(u64, ScrollLatch, ScrollLatch)> = ctx.data(|d| d.get_temp(id));
+    let before = match stored {
+        Some((at, before, _)) if at == pass => before,
+        Some((_, _, after)) => after,
+        None => ScrollLatch::default(),
+    };
+    let after = ctx.input(|i| {
+        i.events.iter().fold(before, |latch, e| match e {
+            egui::Event::MouseWheel { phase, source, modifiers, .. } => latch.after(*phase, *source, *modifiers),
+            _ => latch,
+        })
+    });
+    ctx.data_mut(|d| d.insert_temp(id, (pass, before, after)));
+    after
 }
 
 /// Splits the frame's scroll input into a viewer pan and a zoom: a mouse wheel zooms and a
@@ -229,6 +282,7 @@ pub(crate) struct ViewerScroll {
 /// once, or a pinch. That holds until a wheel scrolls in lines. Until then the vertical part
 /// zooms; the horizontal part always pans.
 pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
+    let latched = scroll_latch(ctx);
     let id = egui::Id::unique("viewer-scroll-trackpad");
     // The scroll is smoothed over the frames after its event, so the device is remembered.
     let was: bool = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
@@ -248,7 +302,7 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     if trackpad != was {
         ctx.data_mut(|d| d.insert_temp(id, trackpad));
     }
-    let (scroll, pinch, alt) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.alt));
+    let (scroll, pinch, alt) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.alt || latched.alt));
     let pinch = if pinch.is_finite() && pinch > 0.0 { pinch } else { 1.0 };
     let scroll = if scroll.x.is_finite() && scroll.y.is_finite() { scroll } else { egui::Vec2::ZERO };
     let (wheel_lines, wheel_modified) = ctx.input(|i| {
@@ -276,18 +330,8 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     } else {
         (egui::vec2(scroll.x, 0.0), pinch * (scroll.y / 300.0).exp())
     };
-    // Momentum and Shift belong to the gesture's last wheel event, so they hold for its smoothed tail.
-    let latch = egui::Id::unique("viewer-scroll-latch");
-    let latched: (bool, bool) = ctx.data(|d| d.get_temp(latch)).unwrap_or_default();
-    let (momentum, shift) = ctx.input(|i| {
-        let (m, s) = latched;
-        i.events.iter().fold((m, s), |(m, s), e| match e {
-            egui::Event::MouseWheel { source, modifiers, .. } => (matches!(source, egui::MouseWheelSource::Momentum), modifiers.shift),
-            _ => (m, s),
-        })
-    });
-    ctx.data_mut(|d| d.insert_temp(latch, (momentum, shift)));
-    let shift = shift || ctx.input(|i| i.modifiers.shift);
+    let momentum = latched.momentum;
+    let shift = latched.shift || ctx.input(|i| i.modifiers.shift);
     let pinch = ctx.input(|i| i.multi_touch().is_some() || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))));
     let line = ctx.options(|o| o.input_options.line_scroll_speed);
     let raw = ctx.input(|i| {
