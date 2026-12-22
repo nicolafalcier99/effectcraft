@@ -201,7 +201,7 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let (pos, shown) = view_target(s, cid, p, CMD)?;
     let cam = if shown == View3D::ActiveCamera {
         let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
-        active_view_cam(s, cid, t)?
+        active_view_cam(s, cid, pos, t)?
     } else {
         views(s, cid).cam(shown, w, h)
     };

@@ -126,12 +126,47 @@ fn far_move() -> (Project, ItemId) {
 #[test]
 fn a_move_past_the_most_smear_pieces_leaves_no_gaps() {
     let (p, cid) = far_move();
-    let alpha = row(&render(&p, cid, frame(1.0)));
-    let inner = &alpha[64..=1856];
+    even_streak(&render(&p, cid, frame(1.0)));
+}
+
+/// The streak of [`far_move`] has no gaps and no peaks.
+fn even_streak(img: &Image) {
+    let inner = &row(img)[64..=1856];
     let (lo, hi) = inner.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     let dark = inner.iter().filter(|&&v| v <= 1e-6).count();
     assert_eq!(dark, 0, "{dark} dark pixels inside the streak");
     assert!(hi < 1.5 * lo, "the streak is uneven: {lo} to {hi}");
+}
+
+#[test]
+fn a_styled_layer_past_the_sample_limit_is_one_smear() {
+    let (mut p, cid) = far_move();
+    let light = p.comp(cid).unwrap().global_light.clone();
+    let mut l = p.comp(cid).unwrap().layers[0].clone();
+    effectcraft_project::styles::add_style(&mut l, &mut build::Ids(&mut p.next_id), "dropShadow", &light, true).unwrap();
+    p.comp_mut(cid).unwrap().layers[0] = l;
+    even_streak(&render(&p, cid, frame(1.0)));
+}
+
+#[test]
+fn a_shape_with_an_effect_past_the_sample_limit_is_one_smear() {
+    // its transform is drawn before its effects, not when the layer is placed
+    let (mut p, cid) = far_move();
+    let comp = p.comp(cid).unwrap().clone();
+    let mut l = build::layer(&mut p, &comp, "Shape", LayerSource::Shape, (W, 8), None);
+    let mut ids = build::Ids(&mut p.next_id);
+    let rect = build::shape_rect(&mut ids, [4.0, 8.0], [0.0; 2], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    l.props.sub_mut("contents").unwrap().children.push(group.into());
+    let ramp = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let ramp = effectcraft_effects::instantiate(ramp, &mut ids, ramp.name, [f64::from(W), 8.0]);
+    l.props.sub_mut("effects").unwrap().children.push(ramp.into());
+    l.switches.motion_blur = true;
+    let keys = comp.layers[0].props.prop("transform/position").unwrap().keys.clone();
+    l.props.prop_mut("transform/position").unwrap().keys = keys;
+    p.comp_mut(cid).unwrap().layers[0] = l;
+    even_streak(&render(&p, cid, frame(1.0)));
 }
 
 #[test]

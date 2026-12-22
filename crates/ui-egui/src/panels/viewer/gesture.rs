@@ -1,3 +1,7 @@
+use std::sync::Weak;
+
+use effectcraft_engine::project::Project;
+
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
 /// What a drag in the viewer is doing.
@@ -9,6 +13,17 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
+        applied_path: Option<([f64; 2], Weak<Project>)>,
+    },
+    /// A light source or its Point of Interest dragged in its camera-facing plane.
+    Light {
+        layer: LayerId,
+        path: &'static str,
+        start: [f64; 2],
+        initial: [f64; 3],
+        ax: [f64; 3],
+        ay: [f64; 3],
     },
     /// A camera drag of the view at layout position `position`: the toolbar's Orbit / Pan / Dolly
     /// Camera tools (`navigate` false: on the Active Camera view they move the camera layer, as in
@@ -29,8 +44,8 @@ pub(super) enum Gesture {
         navigate: bool,
     },
     /// A bounding-box handle: scales about the anchor point so the grabbed point follows the
-    /// pointer (corners both axes, edges one), relative to the layer as the drag began; the
-    /// handle snaps.
+    /// pointer (corners both axes, edges one, Shift keeps the proportions), relative to the layer
+    /// as the drag began; the handle snaps.
     Scale {
         layer: LayerId,
         start_scale: [f64; 3],
@@ -128,7 +143,8 @@ pub(super) enum Gesture {
         inv: Mat3,
         layer: LayerId,
     },
-    /// Dragging a vertex's Bezier tangent (both sides symmetric unless Alt breaks them).
+    /// Dragging a vertex's Bezier tangent (both sides symmetric unless the press was Alt: `one_side`,
+    /// fixed at press like the pointer's glyph, so Alt pressed or released mid-drag changes nothing).
     Tangent {
         layer: LayerId,
         mask: u64,
@@ -136,12 +152,17 @@ pub(super) enum Gesture {
         out: bool,
         vertex: [f64; 2],
         inv: Mat3,
+        one_side: bool,
     },
-    /// Dragging a Puppet pin (comp → layer matrix inverse).
+    /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
+    /// drag placed, which goes on the mesh under the release point (as a click there would).
+    /// `made_mesh`: the mesh the press made for that pin, removed if the pin leaves it empty.
     PuppetPin {
         layer: LayerId,
         pin: u64,
         inv: Mat3,
+        place: bool,
+        made_mesh: Option<u64>,
     },
     /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer's last
     /// angle (radians) and the rotation so far (°, accumulated so it can pass a full turn).
@@ -204,13 +225,14 @@ pub(super) enum Gesture {
 
 impl Gesture {
     /// Whether the drag follows the pointer's travel, so it may carry on past the screen's edge
-    /// (the pointer reappears on the opposite side, `pointer_wrap`): moving, scaling, rotating,
-    /// turning the camera, panning, and dragging vertices, tangents, pins and the anchor. A drag
+    /// (the pointer reappears on the opposite side, `pointer_wrap`): moving (a layer or a light),
+    /// scaling, rotating, turning the camera, panning, and dragging vertices, tangents, pins and the anchor. A drag
     /// that draws a box or a shape, places a point, or is sampled against the clock stays put:
     /// its end is where the pointer is.
-    pub(super) fn wraps(&self) -> bool {
+    pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
         match self {
             Self::Move { .. }
+            | Self::Light { .. }
             | Self::Camera { .. }
             | Self::Scale { .. }
             | Self::Rotate { .. }

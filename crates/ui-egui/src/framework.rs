@@ -22,6 +22,7 @@ use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, escape_mods, with_window_intents};
 use craft_ui::shell::embed::{self, CloseDecision};
 use craft_window::system::WindowSystem;
+use effectcraft_engine::render::three_d::Views3D;
 use egui::ViewportId;
 
 use crate::EffectcraftApp;
@@ -40,7 +41,7 @@ fn ui_fonts() -> UiFonts<'static> {
     UiFonts::new(&SCRIPTS).system_fonts(SystemFonts::Off)
 }
 
-fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
+pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::channel::app_id());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
@@ -128,7 +129,10 @@ fn clipboard_events(output: &FrameOutput) -> Vec<egui::Event> {
         .filter_map(|fired| match fired.command.id.as_str() {
             id if id == EditCommands::Copy.id() => Some(egui::Event::Copy),
             id if id == EditCommands::Cut.id() => Some(egui::Event::Cut),
-            id if id == EditCommands::Paste.id() => fired.pasted.as_ref()?.text.as_ref().map(|text| egui::Event::Paste(text.to_string())),
+            id if id == EditCommands::Paste.id() => {
+                let pasted = fired.pasted.as_ref()?;
+                pasted.text.as_ref().map(|text| egui::Event::Paste(text.to_string())).or_else(|| pasted.image.clone().map(egui::Event::PasteImage))
+            }
             _ => None,
         })
         .collect()
@@ -139,38 +143,32 @@ fn clipboard_events(_: &FrameOutput) -> Vec<egui::Event> {
     Vec::new()
 }
 
-/// The Composition viewer's widget, its window's document canvas: in a 2- or 4-view layout, the widget of the home
-/// position (the one-view layout's); the other positions have [`viewer_pane_id`].
-pub(crate) fn viewer_id() -> egui::Id {
-    egui::Id::unique("viewer-interact")
+/// The Composition viewer's widget in layout position `pos` of a 2- or 4-view layout (one view is the last position).
+/// The active position's is the window's document canvas.
+pub(crate) fn viewer_id(pos: usize) -> egui::Id {
+    if pos == Views3D::HOME { egui::Id::unique("viewer-interact") } else { egui::Id::unique(("viewer-interact", pos)) }
 }
 
-/// The widget of the Composition viewer's layout position `pos`: the inactive pane's sensor, or the viewer itself
-/// while that pane is active. The home position's is [`viewer_id`], so a one-view layout has the same widget as before
-/// panes took input.
-pub(crate) fn viewer_pane_id(pos: usize) -> egui::Id {
-    if pos == effectcraft_engine::render::three_d::Views3D::HOME { viewer_id() } else { egui::Id::unique(("viewer-interact", pos)) }
-}
-
-/// Whether `id` is the widget of one of the viewer's four layout positions.
+/// Whether `id` is the Composition viewer's widget in any layout position.
 fn is_viewer(id: egui::Id) -> bool {
-    (0..4).any(|pos| id == viewer_pane_id(pos))
+    (0..=Views3D::HOME).any(|pos| viewer_id(pos) == id)
 }
 
-/// Declares the Composition viewer, drawn in this pass, as the window's document canvas. With nothing focused it
+/// Declares the Composition viewer's widget `viewer`, drawn in this pass, as the window's document canvas. With nothing focused it
 /// is the window's key target: the edit chords and the clipboard events stay in
 /// egui's input for EffectCraft's shortcuts. The focused viewer keeps its focus at Escape, which EffectCraft's own
 /// handlers read from egui.
-/// `id` is the widget of the active pane ([`viewer_pane_id`]).
-pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id) {
+pub(crate) fn host_canvas(ctx: &egui::Context, viewer: egui::Id) {
     const KEYS: KeyUse = KeyUse::CANVAS.with_edits(EditSet::ALL);
-    craft_ui::runtime::focus::host_canvas(ctx, id, KEYS);
+    craft_ui::runtime::focus::host_canvas(ctx, viewer, KEYS);
 }
 
-/// The widget other than the Composition viewer that has the keyboard. The viewer (any of its panes) as the focused
-/// Tab stop leaves the keys to EffectCraft, as with nothing focused.
+/// The widget other than the Composition viewer and the open Mini-Flowchart's focused comp that has the keyboard.
+/// Those two as the focused widget leave the keys to EffectCraft, as with nothing focused (the Mini-Flowchart takes
+/// its own keys before the shortcuts).
 pub(crate) fn focused_widget(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|m| m.focused()).filter(|id| !is_viewer(*id))
+    let pill = crate::panels::precomp::mini_focus_widget(ctx);
+    ctx.memory(|m| m.focused()).filter(|id| !is_viewer(*id) && Some(*id) != pill)
 }
 
 /// Whether a widget other than the Composition viewer has the keyboard ([`focused_widget`]).
@@ -232,5 +230,15 @@ mod tests {
         let ctx = egui::Context::default();
         app.frame_input(&ctx, output);
         assert_eq!(app.forwarded.clips, [egui::Event::Copy, egui::Event::Paste("x".into())]);
+        let bitmap = Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let mut output = FrameOutput::default();
+        let mut paste = fired("edit.paste", None);
+        let mut content = ClipContent::default();
+        content.image = Some(bitmap.clone());
+        paste.pasted = Some(content);
+        output.fired.push(paste);
+        app.forwarded.clips.clear();
+        app.frame_input(&ctx, output);
+        assert_eq!(app.forwarded.clips, [egui::Event::PasteImage(bitmap)]);
     }
 }

@@ -1,7 +1,8 @@
 use super::navigate;
 use super::tools::draw_rigs;
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, multiview, pos2, three_d, vec2, vt};
-use crate::frames::FrameKey;
+use crate::frames::{FrameImage, FrameKey};
+use effectcraft_engine::project::{ItemId, LayerId};
 
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
 /// the active pane's rectangle, where the viewer's pipeline runs. In a comp with 3D layers an
@@ -26,26 +27,29 @@ pub(super) fn aux_views(
         panes = vec![(active, full)];
     }
     let main = panes.iter().find(|(pos, _)| *pos == active).map_or(full, |(_, r)| *r);
+    // A position with no side pane in this pass (the layout hides it, or it is the active one)
+    // waits for no frame: it would never draw the frame it asked for, so never release it.
+    let side: Vec<usize> = panes.iter().map(|(pos, _)| *pos).filter(|pos| *pos != active).collect();
+    app.frames.retain_panes(&side);
     let ctx = ui.ctx().clone();
-    let label_of = |app: &EffectcraftApp, v: View3D| if comp.has_3d() { super::view3d_label(app, v) } else { crate::i18n::tr("Active Camera").to_string() };
+    // (a comp with no 3D layer has the one view)
+    let label_of = |app: &EffectcraftApp, views: &three_d::Views3D, pos: usize| {
+        if comp.has_3d() { super::pane_view_label(app, views, comp, pos) } else { crate::i18n::tr("Active Camera").to_string() }
+    };
     for (pos, r) in &panes {
-        let label = label_of(app, views.view_at(*pos));
+        let label = label_of(app, &views, *pos);
         app.auto.add(&format!("viewer.pane.{pos}"), *r, &label);
     }
     if panes.len() < 2 {
-        // No side pane: the cache keeps no frame for one.
-        app.frames.keep_panes(&[]);
         multiview::close_idle_menus(&ctx, &[]);
         let mut corners = vec![];
         if comp.has_3d() {
             corners.push(multiview::lock_rect(main));
             corners.extend(multiview::corner_action_rect(app, &ctx, main, views.view_at(active), false));
         }
-        multiview::publish(&ctx, cid, active, vec![(active, main, None)], corners);
+        multiview::publish(&ctx, cid, active, vec![(active, main)], corners);
         return main;
     }
-    // The frames the cache keeps for side panes are only these panes' (not the active pane's).
-    app.frames.keep_panes(&panes.iter().map(|(pos, _)| *pos).filter(|pos| *pos != active).collect::<Vec<_>>());
     scroll_inactive(app, ui, comp, cid, &panes, active);
     // Navigation by scroll just now moved a pane's view.
     let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
@@ -75,7 +79,7 @@ pub(super) fn aux_views(
     // expressions each time; the snapshot stays as it is for this frame.
     let _camera_memo = three_d::CameraMemo::scope(&snap_project);
     let selected = app.session.state.selected_layers.clone();
-    let mut shown = vec![(active, main, None)];
+    let mut shown = vec![(active, main)];
     let mut corners = vec![];
     let mut menus = vec![];
     for (pos, r) in panes.into_iter().filter(|(pos, _)| *pos != active) {
@@ -88,39 +92,49 @@ pub(super) fn aux_views(
         let (map, _) = multiview::fit_map(inner, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
         let cr = Rect::from_min_size(map.origin, vec2(cw * map.zoom, ch * map.zoom));
         let scale = pane_scale_in(comp.resolution, map.zoom * ppp);
-        // The Active Camera pane renders through the comp's own camera (as a 2D comp's panes do),
-        // so a move of the camera layer is an edit of the frame it shows, which the pane follows
-        // like any other; the others render through their view camera.
+        // The Active Camera pane looks through the camera layer picked for it, else the comp's own
+        // camera; the others through their view camera. A picked layer goes to the renderer
+        // (`RenderOpts::camera`), which evaluates it at each frame's own time, so a move of the
+        // camera layer is an edit of the frame the pane shows, which it follows like any other;
+        // `cam` is its state now, for the overlays.
         let through_active = v == View3D::ActiveCamera;
-        let cam = if through_active { three_d::active_camera(&ectx) } else { views.cam(v, comp.width as f64, comp.height as f64).state() };
+        let through = views.through_camera(comp, t, pos);
+        let cam = match through {
+            Some(l) => three_d::camera::layer_camera(&ectx, l),
+            None if through_active => three_d::active_camera(&ectx),
+            None => views.cam(v, comp.width as f64, comp.height as f64).state(),
+        };
+        let picked_camera = if through_active { views.picked_camera(comp, pos).map(|l| l.id) } else { None };
         // Rendered in the background, as a passive viewer's frame is: the pane draws its last
         // picture until the frame it asked for lands, and during an edit (a drag in the active
-        // pane) the newest completed revision of that frame.
+        // pane) or a navigation the newest completed revision or angle of it.
         let id = egui::Id::unique(("viewer-aux", pos));
         let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+        let look = PaneLook { view: v, camera: picked_camera };
+        let switched = pic.look.is_some_and(|was| !look.follows(was));
+        if switched {
+            // The frames the pane asked for through its last view stand in for none of this one's.
+            app.frames.release_pane(pos);
+            pic.other_view = true;
+        }
+        let mut changed = pic.look != Some(look);
+        pic.look = Some(look);
         let drawn = pic.drawn.as_ref().map(|(k, _)| *k).filter(|k| k.comp == cid.0);
-        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, (comp.has_3d() && !through_active).then_some(cam), pos, drawn);
-        let mut changed = false;
+        let lens = crate::app::viewer_frames::PaneLens { view: (comp.has_3d() && !through_active).then_some(cam), camera: picked_camera };
+        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, lens, pos, drawn);
         if let Some((k, img)) = got
             && pane_step(k, drawn, pic.failed) == PaneStep::Convert
         {
-            match pane_texture(app, &ctx, pos, img, pic.drawn.as_ref().map(|(_, t)| t)) {
-                Some(t) => {
+            match pane_texture(app, &ctx, pos, img, pic.drawn.as_ref().map(|(_, tex)| tex)) {
+                Some(tex) => {
                     // The frame it asked for: the pane holds it now, the cache need not keep it.
                     if k == key {
                         app.frames.release_pane(pos);
                     }
-                    // A GPU picture that a CPU frame replaces goes back to the renderer: its
-                    // registration would hold a frame's texture for as long as the app runs (a GPU
-                    // frame updates the registration in place and keeps its id).
-                    let id = t.id();
-                    if let Some((_, old)) = pic.drawn.replace((k, t))
-                        && old.id() != id
-                    {
-                        free_native(app, &old);
-                    }
+                    pic.drawn = Some((k, tex));
+                    pic.other_view = false;
                 }
-                // Not retried every UI frame: the next try waits for a different frame.
+                // Not tried again every UI frame: the next try is with another frame.
                 None => pic.failed = Some(k),
             }
             changed = true;
@@ -134,16 +148,25 @@ pub(super) fn aux_views(
             k.revision = key.revision;
             changed = true;
         }
+        // The picture is this view's after all: the pane was switched back, or to a view that
+        // looks the same way (a Custom view saved as a preset).
+        if pic.other_view && pic.drawn.as_ref().is_some_and(|(k, _)| k.comp == cid.0 && k.view == key.view) {
+            pic.other_view = false;
+            changed = true;
+        }
         if changed {
             ctx.data_mut(|d| d.insert_temp(id, pic.clone()));
         }
-        // Never another comp's frame (after a comp switch), as the active pane does.
-        let tex = pic.drawn.filter(|(k, _)| k.comp == cid.0).map(|(_, t)| t.id());
+        // Never another comp's frame (after a comp switch), as the active pane does, nor another
+        // view's (the pane was switched from Top to Left and Left's frame is still rendering): a
+        // press would act through Left's projection on Top's picture. The same view's earlier
+        // revision (a drag) or angle (a swipe over the pane) stays until the next one lands.
+        let drawn = pic.drawn.as_ref().filter(|(k, _)| k.comp == cid.0 && !pic.other_view);
         let pp = p.with_clip_rect(inner);
         let b = comp.background;
         pp.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
-        if let Some(tex) = &tex {
-            pp.image(*tex, cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        if let Some((_, tex)) = drawn {
+            pp.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
         pp.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         if share && app.ui.viewer.safe_margins {
@@ -152,10 +175,10 @@ pub(super) fn aux_views(
             }
         }
         if comp.has_3d() {
-            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through_active, Some(&v.id()));
-            multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active).then_some(cam));
+            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through.map(|l| l.id), Some(&v.id()), None);
+            multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active || picked_camera.is_some()).then_some(cam));
         }
-        let label = label_of(app, v);
+        let label = label_of(app, &views, pos);
         p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &label, Tokens::ui(11.0), Color32::from_white_alpha(200));
         app.auto.add(&format!("viewer.view.{}", v.id()), r, &label);
         // In a comp with 3D layers the pane takes a press, which `multiview::pre_activate` then
@@ -163,7 +186,8 @@ pub(super) fn aux_views(
         // controls, which stay on top and take their own presses. A comp with no 3D layer keeps
         // its side panes passive pictures, as before.
         if comp.has_3d() {
-            ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
+            // (no Tab stop, unlike the viewer itself: the keys act in the active pane)
+            ui.interact(r, multiview::input_id(pos), Sense::CLICK | Sense::DRAG);
             corners.extend(multiview::selector_rect(r));
             corners.push(multiview::lock_rect(r));
             // The rulers' strips (empty here): a press there is a ruler's once the pane is
@@ -174,7 +198,7 @@ pub(super) fn aux_views(
             // A pick of the menu is carried out there (`view.setPaneView`).
             multiview::pane_corners(app, ui, pos, r, v, true);
         }
-        shown.push((pos, r, Some(map)));
+        shown.push((pos, r));
     }
     if comp.has_3d() {
         corners.push(multiview::lock_rect(main));
@@ -221,51 +245,102 @@ fn scroll_inactive(
 /// that frame: the newly active pane's frame comes in a texture of its own, its side-pane picture
 /// standing in meanwhile (`multiview::stand_in`). A half-float frame (the display pass draws it)
 /// is not handed over, nor a frame of a region (the region of interest, the Extended Viewer's
-/// area): a side pane draws the whole comp.
-pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: effectcraft_engine::project::ItemId) {
+/// area), also one turned off while its frame is still on screen: a side pane draws the whole
+/// comp. Only a frame the viewer showed as the whole comp's is handed over.
+pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: ItemId) {
     let Some((comp, old)) = app.ui.viewer.shown_for else { return };
     let shown = multiview::shown_positions(app, cid, app.session.state.view_layout.max(1));
-    if comp != cid.0 || old == multiview::active_pos(app, cid) || !shown.contains(&old) || app.viewer_region(cid).is_some() {
+    if comp != cid.0 || old == multiview::active_pos(app, cid) || !shown.contains(&old) {
         return;
     }
     let Some((on_screen, key)) = app.viewer_shown else { return };
+    if app.ui.viewer.shown_region != Some((key, None)) {
+        return;
+    }
     let tex = match (&app.viewer_native, &app.viewer_tex) {
-        (Some((id, k, _)), _) if on_screen == Some(*id) && *k == key => app.viewer_native.take().map(|(id, _, f)| PaneTex::Gpu(id, f)),
-        (_, Some((h, k, _))) if on_screen == Some(h.id()) && *k == key => app.viewer_tex.take().map(|(h, _, _)| PaneTex::Cpu(h)),
+        (Some((id, k, _)), _) if on_screen == Some(*id) && *k == key => app.viewer_native.take().map(|(id, _, f)| PaneTex::Gpu { id, _frame: f }),
+        (_, Some(t)) if on_screen == Some(t.handle.id()) && t.key == key => app.viewer_tex.take().map(|t| PaneTex::Cpu(t.handle)),
         _ => None,
     };
     let Some(tex) = tex else { return };
     app.viewer_shown = None;
+    app.viewer_shown_render_time = None;
     app.viewer_image = None;
     let id = egui::Id::unique(("viewer-aux", old));
     let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
     if let Some((_, prev)) = pic.drawn.replace((key, tex)) {
-        free_native(app, &prev);
+        free_native(app, Some(&prev));
     }
     pic.failed = None;
+    let look = look_at(app, cid, old);
+    // (the pane was switched, and the frame on screen was still its last view's)
+    pic.other_view = !ctx.data(|d| d.get_temp::<ShownLook>(shown_look_id())).is_some_and(|s| s.key == key && look.follows(s.look));
+    pic.look = Some(look);
     ctx.data_mut(|d| d.insert_temp(id, pic));
-}
-
-/// Give the native egui-wgpu texture of a side pane's GPU frame back to the renderer (CPU
-/// textures go with their last handle).
-fn free_native(app: &EffectcraftApp, tex: &PaneTex) {
-    if let (PaneTex::Gpu(id, _), Some(rs)) = (tex, &app.wgpu) {
-        rs.renderer.write().free_texture(id);
-    }
 }
 
 /// The cache key of the frame the side pane at layout position `pos` draws of comp `cid` (for
 /// tests).
 #[doc(hidden)]
-pub fn shown_frame_key(ctx: &egui::Context, cid: effectcraft_engine::project::ItemId, pos: usize) -> Option<FrameKey> {
+pub fn shown_frame_key(ctx: &egui::Context, cid: ItemId, pos: usize) -> Option<FrameKey> {
     let pic: PanePicture = ctx.data(|d| d.get_temp(egui::Id::unique(("viewer-aux", pos))))?;
     pic.drawn.map(|(k, _)| k).filter(|k| k.comp == cid.0)
 }
 
-/// The last picture the side pane at layout position `pos` drew of comp `cid` (None: none yet).
-pub(super) fn side_picture(ctx: &egui::Context, cid: effectcraft_engine::project::ItemId, pos: usize) -> Option<egui::TextureId> {
+/// The last picture the side pane at layout position `pos`, active now, drew of comp `cid` through
+/// the view it has now, whatever the angle (None: none yet, or of another view).
+pub(super) fn side_picture(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, pos: usize) -> Option<egui::TextureId> {
     let pic: PanePicture = ctx.data(|d| d.get_temp(egui::Id::unique(("viewer-aux", pos))))?;
-    pic.drawn.filter(|(k, _)| k.comp == cid.0).map(|(_, tex)| tex.id())
+    let same = !pic.other_view && pic.look.is_some_and(|was| look_at(app, cid, pos).follows(was));
+    let view = crate::app::viewer_frames::view_key(app.session.view_camera(cid));
+    pic.drawn.filter(|(k, _)| k.comp == cid.0 && (same || k.view == view)).map(|(_, tex)| tex.id())
+}
+
+/// The view a pane shows by name: the 3D view and the camera layer picked for it. A navigation
+/// moves the view's camera and keeps its name, or makes it the pane's own Custom view.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PaneLook {
+    view: View3D,
+    camera: Option<LayerId>,
+}
+
+impl PaneLook {
+    /// Whether a picture made through `was` may stand in for this view while its own renders: the
+    /// same view at an earlier angle, or the one navigated into the pane's Custom view.
+    fn follows(self, was: PaneLook) -> bool {
+        self == was || matches!(self.view, View3D::Scratch(_))
+    }
+}
+
+/// The view layout position `pos` of comp `cid` shows.
+fn look_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> PaneLook {
+    let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
+    let view = views.view_at(pos);
+    let camera = app.session.project.comp(cid).filter(|_| view == View3D::ActiveCamera).and_then(|c| views.picked_camera(c, pos)).map(|l| l.id);
+    PaneLook { view, camera }
+}
+
+/// The view the frame on screen in the active pane was made through.
+#[derive(Clone, Copy)]
+struct ShownLook {
+    key: FrameKey,
+    look: PaneLook,
+}
+
+fn shown_look_id() -> egui::Id {
+    egui::Id::unique("viewer-shown-look")
+}
+
+/// The active pane of comp `cid`, at layout position `pos`, shows frame `key`; `own`: through the
+/// view it has now, not a frame of an earlier angle standing in. Kept for [`hand_over`].
+pub(super) fn note_shown(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, pos: usize, key: FrameKey, own: bool) {
+    let look = look_at(app, cid, pos);
+    ctx.data_mut(|d| {
+        let was = d.get_temp::<ShownLook>(shown_look_id()).filter(|s| s.key.comp == key.comp).map(|s| s.look);
+        // (an earlier angle asked for before the pane was switched is still its last view's)
+        let look = was.filter(|was| !own && !look.follows(*was)).unwrap_or(look);
+        d.insert_temp(shown_look_id(), ShownLook { key, look });
+    });
 }
 
 /// The render scale of a side pane drawn at `pixels` screen pixels per comp pixel: in eighths, so
@@ -287,27 +362,35 @@ fn pane_scale_in(res: effectcraft_engine::project::Resolution, pixels: f32) -> f
     if res.is_auto() { needed } else { needed.min(res.scale(1.0, 1.0)) }
 }
 
-/// What a side pane drew last: the frame's key and its texture, and the key of a frame that could not be shown.
+/// What a side pane drew last: the frame's key and its texture, and the key of a frame it could
+/// not show.
 #[derive(Clone, Default)]
 struct PanePicture {
     drawn: Option<(FrameKey, PaneTex)>,
     failed: Option<FrameKey>,
+    /// The view the pane showed when it was last laid out.
+    look: Option<PaneLook>,
+    /// The picture is of a view the pane was switched away from since.
+    other_view: bool,
 }
 
 /// A side pane's texture: pixels uploaded to egui, or a GPU frame registered as a native
-/// egui-wgpu texture (no readback). The id of a GPU texture stays the pane's while it is updated.
+/// egui-wgpu texture (no readback), the pane's registration updated in place.
 #[derive(Clone)]
 enum PaneTex {
     Cpu(egui::TextureHandle),
     /// The frame is held so its texture outlives the registration.
-    Gpu(egui::TextureId, #[allow(dead_code)] std::sync::Arc<effectcraft_gpu::DisplayFrame>),
+    Gpu {
+        id: egui::TextureId,
+        _frame: std::sync::Arc<effectcraft_gpu::DisplayFrame>,
+    },
 }
 
 impl PaneTex {
     fn id(&self) -> egui::TextureId {
         match self {
             PaneTex::Cpu(h) => h.id(),
-            PaneTex::Gpu(id, _) => *id,
+            PaneTex::Gpu { id, .. } => *id,
         }
     }
 }
@@ -320,34 +403,60 @@ enum PaneStep {
     Convert,
 }
 
-/// Whether a pane makes a texture of the frame `wanted` now: when it landed, is not
-/// drawn already (`drawn`) and did not fail to show before (`failed`: tried once per frame).
+/// Whether a pane makes a texture of the frame `wanted`, which landed: not when it already drew
+/// it (`drawn`) or could not show it before (`failed`: each frame is tried once).
 fn pane_step(wanted: FrameKey, drawn: Option<FrameKey>, failed: Option<FrameKey>) -> PaneStep {
     if drawn == Some(wanted) || failed == Some(wanted) { PaneStep::Keep } else { PaneStep::Convert }
 }
 
-/// The texture of a side pane's frame `img`; `old` is the pane's last texture (a GPU one is updated in place).
-/// CPU frames are uploaded; GPU frames become native egui-wgpu textures, never read back.
-fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: crate::frames::FrameImage, old: Option<&PaneTex>) -> Option<PaneTex> {
-    use crate::frames::FrameImage;
+/// The texture of side pane `pos`'s frame `img`, after its last one, `old`: CPU frames are
+/// uploaded (into the old texture when it has their size), GPU frames become native egui-wgpu
+/// textures and are never read back. `None`: the frame cannot be shown (a GPU frame without
+/// egui-wgpu's device).
+fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: FrameImage, old: Option<&PaneTex>) -> Option<PaneTex> {
+    let smooth = app.session.prefs.viewer_zoom_smooth();
     match crate::panels::viewers::cpu_passive_image(app, img, None) {
-        FrameImage::Cpu(c) => Some(PaneTex::Cpu(crate::frames::load_fitted(ctx, format!("viewer-aux-{pos}"), (*c).clone(), super::zoom_texture_options(true)))),
+        FrameImage::Cpu(c) => {
+            let max = crate::frames::max_texture_side(ctx);
+            let opts = super::zoom_texture_options(smooth);
+            let tex = match old {
+                Some(PaneTex::Cpu(h)) if h.size() == crate::frames::fitted_size(c.size, max) => {
+                    let mut h = h.clone();
+                    h.set(crate::frames::fit_texture((*c).clone(), max), opts);
+                    h
+                }
+                _ => {
+                    // After a GPU frame: its native texture goes back to egui-wgpu.
+                    free_native(app, old);
+                    crate::frames::load_fitted(ctx, format!("viewer-aux-{pos}"), (*c).clone(), opts)
+                }
+            };
+            Some(PaneTex::Cpu(tex))
+        }
         FrameImage::Gpu(f) => {
             let rs = app.wgpu.as_ref()?;
             let view = f.texture.create_view(&Default::default());
-            let sampler = || super::zoom_sampler(true);
+            let sampler = || super::zoom_sampler(smooth);
             let mut ren = rs.renderer.write();
             let id = match old {
-                // (a registration the renderer no longer has is made anew: updating one panics)
-                Some(PaneTex::Gpu(id, _)) if ren.texture(id).is_some() => {
+                // (a registration the renderer no longer has is made anew, not updated)
+                Some(PaneTex::Gpu { id, .. }) if ren.texture(id).is_some() => {
                     ren.update_egui_texture_from_wgpu_texture_with_sampler_options(&rs.device, &view, sampler(), *id);
                     *id
                 }
                 _ => ren.register_native_texture_with_sampler_options(&rs.device, &view, sampler()),
             };
-            Some(PaneTex::Gpu(id, f))
+            Some(PaneTex::Gpu { id, _frame: f })
         }
+        // (`cpu_passive_image` makes 8-bit pixels of half-float frames)
         FrameImage::CpuF16(_) => None,
+    }
+}
+
+/// Give the native egui-wgpu texture of a side pane's GPU frame back to the renderer.
+fn free_native(app: &EffectcraftApp, tex: Option<&PaneTex>) {
+    if let (Some(PaneTex::Gpu { id, .. }), Some(rs)) = (tex, &app.wgpu) {
+        rs.renderer.write().free_texture(id);
     }
 }
 
@@ -372,9 +481,12 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     let t = app.session.time_of(lv.comp);
     let cam = (lv.view != View3D::ActiveCamera && comp.has_3d())
         .then(|| app.session.state.views3d.get(&lv.comp).cloned().unwrap_or_default().cam(lv.view, comp.width as f64, comp.height as f64).state());
+    // The camera layer the viewer was split with, while it is still a camera layer of the comp.
+    let camera = lv.camera.and_then(|id| comp.layer(id)).filter(|l| l.is_camera() && lv.view == View3D::ActiveCamera && comp.has_3d());
+    let camera_id = camera.map(|l| l.id);
     let dc = effectcraft_engine::viewer::DisplayColor::of(&app.session);
     // The display conversion's inputs, keyed as in the main viewer's texture caches.
-    let dc_key = format!("{cam:?}{}", crate::panels::viewer_tools::display_key(app, dc.is_some()));
+    let dc_key = format!("{cam:?}{camera_id:?}{}", crate::panels::viewer_tools::display_key(app, dc.is_some()));
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -386,7 +498,7 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     let tex = match cached {
         Some((k, tex)) if k == key => tex,
         _ => {
-            let opts = effectcraft_engine::render::RenderOpts { scale, view: cam, ..Default::default() };
+            let opts = effectcraft_engine::render::RenderOpts { scale, view: cam, camera: camera_id, ..Default::default() };
             let img = app.session.render(lv.comp, t, opts);
             let mut ci = crate::frames::to_color_image(&img);
             if let Some(dc) = dc {
@@ -403,10 +515,13 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     p.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
     p.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     p.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
-    let label = crate::i18n::tr_args(
-        "Locked: {} — {}",
-        &[&name, &(if comp.has_3d() { super::view3d_label(app, lv.view) } else { crate::i18n::tr("Active Camera").to_string() })],
-    );
+    // A camera is named by its layer, as written (not translated).
+    let view_label = match camera {
+        Some(l) => l.name.clone(),
+        None if comp.has_3d() => super::view3d_label(app, lv.view),
+        None => crate::i18n::tr("Active Camera").to_string(),
+    };
+    let label = crate::i18n::tr_args("Locked: {} — {}", &[&name, &view_label]);
     p.text(r.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, &label, Tokens::ui(11.0), Color32::from_white_alpha(210));
     app.auto.add("viewer.locked", r, &label);
     // Close the locked viewer.
@@ -473,6 +588,20 @@ mod pane_tests {
         assert_eq!(pane_scale_in(Resolution::Full, 0.337), pane_scale(0.337), "Full asks for no more than the pane shows");
     }
 
+    /// While a pane's frame renders, a picture of another angle of the same view stands in, and one
+    /// of the view navigated into the pane's Custom view; never one of a view it was switched from.
+    #[test]
+    fn only_a_picture_of_the_same_view_or_the_navigated_one_stands_in() {
+        let look = |view: View3D| PaneLook { view, camera: None };
+        assert!(look(View3D::Top).follows(look(View3D::Top)));
+        assert!(look(View3D::Scratch(0)).follows(look(View3D::Top)), "a swipe over the Top pane");
+        assert!(!look(View3D::Left).follows(look(View3D::Top)));
+        assert!(!look(View3D::Top).follows(look(View3D::Scratch(0))));
+        let through = |id: u64| PaneLook { view: View3D::ActiveCamera, camera: Some(LayerId(id)) };
+        assert!(!through(1).follows(through(2)), "another camera layer");
+        assert!(!through(1).follows(look(View3D::ActiveCamera)));
+    }
+
     #[test]
     fn a_new_frame_is_converted_once() {
         assert_eq!(pane_step(key(1), None, None), PaneStep::Convert);
@@ -485,5 +614,66 @@ mod pane_tests {
         assert_eq!(pane_step(key(1), Some(key(0)), Some(key(1))), PaneStep::Keep);
         // A different frame is tried again.
         assert_eq!(pane_step(key(2), Some(key(0)), Some(key(1))), PaneStep::Convert);
+    }
+
+    /// A side pane draws a GPU frame from its own texture, registered with egui-wgpu once and
+    /// updated in place. When its frames move to the CPU, the registration goes back to
+    /// egui-wgpu; it was kept until the window closed, one more each time. (The web build's frame
+    /// cache holds GPU frames, and CPU ones while the viewer shows a channel, an exposure, a
+    /// region of interest or the Extended Viewer, or for a frame the GPU cannot render.) Skips
+    /// without a GPU compositor.
+    #[test]
+    fn a_pane_gives_its_gpu_texture_back_when_its_frames_move_to_the_cpu() {
+        use eframe::wgpu;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        if pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())).is_empty() {
+            eprintln!("no wgpu adapter: skipping");
+            return;
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(800.0, 600.0))
+            .with_context_setup(crate::framework::install_headless)
+            .wgpu()
+            .build_eframe(|_| crate::EffectcraftApp::new(effectcraft_engine::Session::default()));
+        // GPU frames come once the compositor (built on a worker thread) is attached to the
+        // window's device.
+        h.step();
+        for _ in 0..3000 {
+            if !h.state().gpu_initializing() {
+                break;
+            }
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let Some(rs) = h.state().wgpu.clone() else {
+            eprintln!("no GPU compositor on the window's device: skipping");
+            return;
+        };
+        let gpu_frame = || {
+            let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("side pane test frame"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            FrameImage::Gpu(std::sync::Arc::new(effectcraft_gpu::DisplayFrame { texture, width: 4, height: 4 }))
+        };
+        let registered = |id: egui::TextureId| rs.renderer.read().texture(&id).is_some();
+        let ctx = h.ctx.clone();
+        let app = h.state();
+        let first = pane_texture(app, &ctx, 0, gpu_frame(), None).unwrap_or_else(|| panic!("a GPU frame is shown"));
+        let PaneTex::Gpu { id, .. } = &first else { panic!("as a native texture") };
+        let id = *id;
+        assert!(registered(id));
+        let next = pane_texture(app, &ctx, 0, gpu_frame(), Some(&first)).unwrap_or_else(|| panic!("the next GPU frame is shown"));
+        assert_eq!(next.id(), id, "the next GPU frame updates the pane's registration");
+        let cpu = FrameImage::Cpu(std::sync::Arc::new(egui::ColorImage::new([4, 4], vec![Color32::RED; 16])));
+        let shown = pane_texture(app, &ctx, 0, cpu, Some(&next)).unwrap_or_else(|| panic!("a CPU frame is shown"));
+        assert!(matches!(shown, PaneTex::Cpu(_)));
+        assert!(!registered(id), "the GPU frame's registration went back to egui-wgpu");
     }
 }

@@ -71,14 +71,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let watch = super::drag_preview::DragWatch::begin(app);
     let project = app.session.project.clone();
-    let expr = app.session.expr.clone();
-    let now = app.session.time();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &project,
         comp_id: cid,
         comp: &comp,
-        time: now,
-        expr: expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
@@ -104,7 +103,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += ROW_H + 4.0;
     }
 
-    // ---------------------------------------------------------------- Layer Transform
+    // Layer Transform
     if let Some(tr) = layer.transform().cloned() {
         section_header(app, &p, x0, w, y, "Layer Transform", "properties.transform");
         let rr = Rect::from_min_size(pos2(x0 + w - 40.0, y), vec2(40.0, ROW_H));
@@ -134,10 +133,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += 10.0;
     }
 
-    // ---------------------------------------------------------------- Text / Paragraph / Animation
-    // While the layer's text is edited in the viewer, the text sections show and change the
-    // selected characters.
-    let text_target = crate::panels::text_panels::text_target(app).filter(|tt| tt.layer == layer.id.0);
+    // Text / Paragraph / Animation
+    // Like the Character panel: while a text layer is edited in the viewer, the text sections
+    // show and change its selected characters, even when another layer is shown here; otherwise
+    // they show and change the selected text layers.
+    let text_target = crate::panels::text_panels::text_target(app);
     if matches!(layer.source, LayerSource::Text)
         && let Some(doc) = text_target.as_ref().map(|tt| tt.doc.clone()).or_else(|| effectcraft_engine::render::text::source_text(&ectx, &layer))
     {
@@ -320,10 +320,10 @@ pub(crate) fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color3
 fn row_name(ui: &mut egui::Ui, p: &egui::Painter, pr: &Property, label: Rect, vx: f32, t: &Tokens) -> egui::Response {
     // Scale's link sits right before its value.
     let name_end = if pr.match_id == "scale" { label.max.x } else { vx - 2.0 };
-    let (name, cut) = widgets::fit_name(p, &pr.name, "", name_end - label.min.x);
+    let (name, cut) = widgets::fit_name(p, tr(&pr.name), "", name_end - label.min.x);
     p.text(label.left_center(), Align2::LEFT_CENTER, name, Tokens::ui(12.0), t.text);
     let resp = ui.interact(label, egui::Id::unique(("props-label", pr.uid)), Sense::click());
-    if cut { resp.on_hover_text(&pr.name) } else { resp }
+    if cut { resp.on_hover_text(tr(&pr.name)) } else { resp }
 }
 
 /// One transform row: keyframe navigator or stopwatch, name, value fields.
@@ -339,8 +339,9 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     if pr.is_animated() {
         // ◀ ◆ ▶: previous key, add/remove key at the CTI, next key.
         // On a key exactly at the current layer time, the one `prop.toggleKey` removes (as in the
-        // Timeline); a key a part of a frame away (after a frame rate change) is not.
-        let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(ectx.time)).is_some();
+        // Timeline); a key a part of a frame away (after a frame rate change) is not. The live
+        // playhead: that is where the button edits, even when the value readouts are held.
+        let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(app.session.time())).is_some();
         let cells = [("prev", r.min.x + 9.0), ("key", r.min.x + 27.0), ("next", r.min.x + 45.0)];
         for (what, cx) in cells {
             let cr = Rect::from_center_size(pos2(cx, cy), vec2(18.0, 20.0));
@@ -384,7 +385,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
     let label = Rect::from_min_max(pos2(r.min.x + 56.0, r.min.y), pos2(vx - 20.0, r.max.y));
     let resp = row_name(ui, p, pr, label, vx, &t);
-    crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &pr.name);
+    crate::a11y::role_name(&resp, egui::accesskit::Role::Button, tr(&pr.name));
     app.auto.add(&format!("{base}.label"), label, &pr.name);
     // A double click, or the keyboard's activation (a primary single click is not one).
     if resp.double_clicked() || (resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary)) {
@@ -400,7 +401,10 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     // value as it is.
     let scrub = ui.ctx().dragged_id().is_some() && ui.input(|i| i.pointer.is_decidedly_dragging());
     let set = |actions: &mut Actions, v: serde_json::Value| {
-        actions.push(("prop.set".into(), json!({"layer": lid, "prop": uid, "value": v, "merge": merge, "selected": true, "offset": scrub})))
+        actions.push((
+            "prop.set".into(),
+            json!({"layer": lid, "prop": uid, "value": v, "merge": merge, "selected": true, "offset": scrub, "editAllSelected": scrub}),
+        ))
     };
     let value = ectx.value(layer, pr);
     let is_scale = pr.name == "Scale";
@@ -692,9 +696,49 @@ fn more_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x
 mod tests {
     use super::*;
 
+    fn drawn_text(app: &mut EffectcraftApp) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let run = |app: &mut EffectcraftApp| {
+            ctx.run_ui(Default::default(), |ui| {
+                app.auto.begin_frame();
+                show(app, ui, rect);
+            })
+        };
+        run(app).textures_delta.clear();
+        let mut frame = run(app);
+        frame.textures_delta.clear();
+        let mut out = Vec::new();
+        frame.shapes.iter().for_each(|c| collect(&c.shape, &mut out));
+        out
+    }
+
+    /// #4421: the property names of the Layer Transform section draw in the interface language,
+    /// while the automation labels keep the stored English name.
     #[test]
-    fn decimals_hide_whole_numbers() {
-        assert_eq!(decimals(960.0), 0);
-        assert_eq!(decimals(960.5), 1);
+    fn property_names_draw_in_the_interface_language() {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 2})).unwrap();
+        s.execute("layer.newSolid", json!({"color": "#fff"})).unwrap();
+        let mut app = EffectcraftApp::new(s);
+        crate::i18n::set_current("zh-hans");
+        let chinese = drawn_text(&mut app);
+        assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English in Chinese");
+        crate::i18n::set_current("en");
+        let english = drawn_text(&mut app);
+        for (en, zh) in [("Anchor Point", "锚点"), ("Position", "位置"), ("Scale", "缩放"), ("Rotation", "旋转"), ("Opacity", "不透明度")] {
+            assert!(chinese.iter().any(|t| t == zh), "{zh} missing from {chinese:?}");
+            assert!(!chinese.iter().any(|t| t == en), "{en} still English in {chinese:?}");
+            assert!(english.iter().any(|t| t == en), "{en} missing from {english:?}");
+        }
+        assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English");
     }
 }

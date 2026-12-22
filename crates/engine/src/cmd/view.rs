@@ -2,10 +2,10 @@
 //! headless-relevant editor state (the region of interest).
 
 use effectcraft_project::{Guide, Resolution};
-use effectcraft_render::three_d::camera::Views3D;
+use effectcraft_render::three_d::Views3D;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, comp_id, f_p, has_comp, str_p};
+use super::{CommandSpec, always, bad, comp_id, f_p, has_comp, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn has_guides(s: &Session) -> std::result::Result<(), String> {
@@ -47,7 +47,7 @@ fn convert_guides(s: &mut Session, p: &Value) -> Result<Value> {
         "pixels" | "px" => false,
         o => return Err(bad("view.convertGuides", format!("`to` must be percent or pixels, not `{o}`"))),
     };
-    let only = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let only = uint_fit::<usize>(p, "index")?;
     let n = s.project.comp(cid).ok_or(EngineError::NoComp)?.guides.len();
     if only.is_some_and(|i| i >= n) {
         return Err(bad("view.convertGuides", format!("no guide {} (the comp has {n})", only.unwrap_or(0))));
@@ -139,13 +139,14 @@ fn custom_resolution(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn view_layout(s: &mut Session, p: &Value) -> Result<Value> {
-    let n = p.get("views").and_then(Value::as_u64).ok_or_else(|| bad("view.layout", "views: 1|2|4"))?;
+    let n = uint_p(p, "views")?.ok_or_else(|| bad("view.layout", "views: 1|2|4"))?;
     if !matches!(n, 1 | 2 | 4) {
         return Err(bad("view.layout", "views: 1|2|4"));
     }
     s.state.view_layout = n as u8;
     if n == 2 {
-        // The 2-view layout shows positions 0 and 3 only.
+        // Two views show the left and right panes (positions 0 and 3): an active top-right or
+        // bottom-left pane hands over to the right one.
         for vs in s.state.views3d.values_mut() {
             if !vs.shown(2).contains(&vs.active()) {
                 vs.activate(Views3D::HOME);
@@ -223,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch View Layout",
             [],
             None,
-            "{views: 1|2|4} (switching to 2 views activates the right pane when the active position is not shown)",
+            "{views: 1|2|4} (2 views show the left and right panes: the right one becomes active when the active pane is not shown)",
             has_comp,
             view_layout
         ),

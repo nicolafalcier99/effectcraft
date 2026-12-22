@@ -78,7 +78,7 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let a3 = vec3(a[0], a[1], a[2]);
     let wp = w.apply(a3);
     let len = ARROW / zoom * size;
-    let pinv = parent_world_inverse(ectx, l);
+    let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
     let axes = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)];
     axes.into_iter()
         .zip(COLORS)
@@ -525,7 +525,9 @@ pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Ge
     }
     let Some(rotation) = ROTATIONS.get(axis) else { return };
     let value = rotate_value(start, turned, shift);
-    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge}));
+    let _ = app
+        .session
+        .execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge, "editAllSelected": true}));
 }
 
 /// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`) with the pointer at `at` (screen
@@ -534,7 +536,7 @@ pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Ge
 pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, at: Pos2, all: bool, merge: &str) {
     let Gesture::ScaleAxis { layer, axis, start_scale, dir, press } = g else { return };
     let value = scaled(start_scale, axis, at - press, dir, all);
-    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge}));
+    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge, "editAllSelected": true}));
 }
 
 /// The Scale for a scale handle dragged `d` points: `start` with axis `axis` (every axis with

@@ -22,8 +22,8 @@ use craft_color::ColorInfo;
 use craft_frame::VideoFrame;
 use craft_link::{Alpha, App, FrameData, LinkClient, LinkError, LinkFile, Stamp, TargetInfo};
 use craft_media_source::{AudioStreamInfo, FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedSource, VideoStreamInfo};
-use craft_time::FrameRate;
 use effectcraft_project::{AlphaMode, Footage, FootageKind};
+use effectcraft_time::FrameRate;
 
 /// Most bytes of frames one linked sequence keeps (about 30 frames of 1920 x 1080).
 pub const CACHE_BYTES: usize = 256 << 20;
@@ -170,8 +170,8 @@ impl LinkedFootage {
             width: self.target.width,
             height: self.target.height,
             pixel_aspect: 1.0,
-            frame_rate: effectcraft_time::FrameRate::new(self.rate.num, self.rate.den),
-            duration: effectcraft_time::Tick(self.info.duration.0),
+            frame_rate: self.rate,
+            duration: self.info.duration,
             has_video: video,
             has_audio: self.info.has_audio(),
             // The frames come with straight alpha (see `picture_of`), or opaque.
@@ -358,6 +358,7 @@ fn info_of(link: &LinkFile, target: &TargetInfo, rate: FrameRate) -> MediaInfo {
         has_alpha: target.has_alpha,
         bitrate: None,
         hdr: None,
+        dolby_vision: None,
     });
     let audio_streams: Vec<AudioStreamInfo> = target
         .audio
