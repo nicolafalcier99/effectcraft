@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use effectcraft_project::render_queue::{RenderQueueItem, RenderStatus};
+
 use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
@@ -159,9 +161,10 @@ impl Session {
         Ok(())
     }
 
-    /// Keep what lives outside the undo history (each comp's Resolution) as it is in `from`, the
-    /// project before undo, redo or a history jump restored another state.
+    /// Keep what lives outside the undo history (each comp's Resolution, and how a render ended)
+    /// as it is in `from`, the project before undo, redo or a history jump restored another state.
     pub(crate) fn keep_view_settings(&mut self, from: &Project) {
+        self.keep_render_results(from);
         let keep: Vec<(ItemId, effectcraft_project::Resolution)> =
             self.project.comps().filter_map(|(id, c)| from.comp(*id).map(|f| (*id, f.resolution)).filter(|(_, r)| *r != c.resolution)).collect();
         if keep.is_empty() {
@@ -171,6 +174,34 @@ impl Session {
             for (id, r) in keep {
                 if let Some(c) = p.comp_mut(id) {
                     c.resolution = r;
+                }
+            }
+        });
+    }
+
+    /// An older state can hold a queue item as Rendering. One that the running render does not
+    /// hold takes its status and results from `from`: nothing else would ever end it.
+    fn keep_render_results(&mut self, from: &Project) {
+        let ended: Vec<RenderQueueItem> = self
+            .project
+            .render_queue
+            .iter()
+            .filter(|i| i.status == RenderStatus::Rendering && self.run_place(i.id).is_none())
+            .filter_map(|i| from.render_queue.iter().find(|f| f.id == i.id && f.comp == i.comp))
+            .cloned()
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        self.edit_without_undo(|p| {
+            for was in ended {
+                if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == was.id) {
+                    i.status = was.status;
+                    i.render = was.render;
+                    i.started = was.started;
+                    i.render_time = was.render_time;
+                    i.last_output = was.last_output;
+                    i.last_timing = was.last_timing;
                 }
             }
         });
@@ -290,6 +321,8 @@ impl Session {
 
     /// Replace the whole project (open/new), resetting history and state.
     pub fn replace_project(&mut self, mut p: Project, path: Option<String>) {
+        // The closing project's views as they are now, not as the last one-second tick saw them.
+        self.sync_view_setup(0.0, true);
         // Work still running for the closed project stops reading it (see `project_closed`).
         self.project_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.project_closed = Arc::default();

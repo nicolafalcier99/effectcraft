@@ -196,8 +196,9 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         s.avoid_sources(&mut it);
     }
     it.post_render = PostRenderAction::SetProxy;
+    let floor = s.queue_id_floor();
     let id = s.edit("Create Proxy", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = crate::render_queue::next_item_id(&proj.render_queue, floor);
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)

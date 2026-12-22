@@ -362,7 +362,8 @@ impl Session {
     ///
     /// With [`autosave::AutoSaveState::background`] the project is serialised and written on a
     /// background thread (the path is returned at once; [`Session::autosave_wait`] waits).
-    /// Auto-saves are compact JSON (opened like any project); File ▸ Save writes pretty JSON.
+    /// Auto-saves are compact JSON with the views (opened like any project); File ▸ Save writes
+    /// pretty JSON.
     /// A project whose id counter is past [`effectcraft_project::limits::MAX_NEXT_ID`] (which
     /// loading refuses) is not written: this returns an error and the previous auto-save stays.
     pub fn autosave_now(&mut self) -> Result<String> {
@@ -386,13 +387,15 @@ impl Session {
             return Ok(None);
         }
         let path = plan.path.to_string_lossy().into_owned();
+        // With the views, as File ▸ Save writes them: a recovered project opens as it was.
+        let view = self.saved_view();
         if self.autosave.background && !cfg!(target_arch = "wasm32") {
             let project = self.project.clone();
             let config = self.config.clone();
             let job = plan.clone();
             let pending =
                 autosave::PendingWrite::spawn(plan.path.clone(), plan.slot, self.revision, self.path.clone(), self.script_ui.project_epoch, move || {
-                    let json = project.to_json_compact();
+                    let json = project.to_file_json_with_view(&view, true).map_err(|e| std::io::Error::other(e.to_string()))?;
                     match &config {
                         Some(c) => job.write(c.files(), json.as_bytes()),
                         None => job.write(&crate::config::StdFiles, json.as_bytes()),
@@ -401,7 +404,7 @@ impl Session {
                 .map_err(fail)?;
             self.autosave.pending = Some(pending);
         } else {
-            let json = self.project.to_json_compact();
+            let json = self.project.to_file_json_with_view(&view, true).map_err(|e| EngineError::Other(format!("auto-save failed: {e}")))?;
             plan.write(self.file_ops(), json.as_bytes()).map_err(fail)?;
             self.commit_autosave(path.clone(), plan.slot, self.revision);
         }
@@ -460,7 +463,12 @@ impl Session {
             return None;
         }
         self.autosave.last = Some(now);
-        if !self.is_dirty() || self.autosave.pending.is_some() || self.autosave.saved_revision == Some(self.revision) || self.render_job.is_some() {
+        if !self.is_dirty() || self.autosave.pending.is_some() || self.autosave.saved_revision == Some(self.revision) {
+            return None;
+        }
+        // A running render has the disk and the processor; one that stands still in a pause has
+        // neither, and can stay like that for hours while the project is edited.
+        if self.render_progress().is_some_and(|p| !p.held || p.finished) {
             return None;
         }
         if self.path.is_none() && self.prefs.auto_save.location != "custom" && self.default_autosave_root().is_none() && self.autosave_folder_override.is_none()

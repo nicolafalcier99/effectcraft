@@ -563,7 +563,7 @@ impl Fixture {
         let refused = self.s.check_outputs(&items);
         let duplicates: Vec<Value> = self
             .s
-            .duplicate_outputs(&items, &refused)
+            .duplicate_outputs(&items, &refused, &Default::default())
             .unwrap()
             .iter()
             .map(|d| {
@@ -965,4 +965,51 @@ fn items_refused_for_footage_are_not_compared_with_each_other() {
     assert_eq!(failed, 2, "both items on the footage are refused: {r}");
     assert_eq!(f.read("clip.mov"), SOURCE);
     assert_eq!(f.read("ok.mp4"), RENDERED);
+}
+
+/// An item in the running render writes the frames of the composition as it was at its Render
+/// press: one that joins is checked against those, not against the composition as edited since.
+#[test]
+fn a_join_counts_a_running_items_frames_from_its_own_snapshot() {
+    /// Holds every export until the test drops its sender.
+    struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
+    impl Exporter for Held {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, _: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(Default::default())
+        }
+    }
+    let mut f = Fixture::new("join-snapshot");
+    f.comp("Other");
+    let other = f.s.active_comp_id().unwrap();
+    f.comp("Main");
+    let main = f.s.active_comp_id().unwrap();
+    let pattern = f.text("seq_[##].png");
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.s.exporter = Some(Arc::new(Held(Mutex::new(rx))));
+    let mut first = span(&pattern, 0.0, 0.5); // frames 0-4
+    first["comp"] = json!(main.0);
+    f.add(first);
+    f.render(json!({"wait": false})).unwrap();
+    f.s.edit("Shorten", None, |p, _| {
+        p.comp_mut(main).ok_or(crate::EngineError::NoComp)?.duration = Tick::from_seconds_f64(0.2);
+        Ok(())
+    })
+    .unwrap();
+    let mut second = span(&pattern, 0.3, 0.5); // frames 3-4
+    second["comp"] = json!(other.0);
+    f.add(second);
+    let joined = f.render(json!({"wait": false}));
+    drop(tx);
+    let t0 = std::time::Instant::now();
+    while f.s.is_rendering() {
+        assert!(t0.elapsed().as_secs() < 20);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    f.s.poll_render();
+    let e = joined.unwrap_err().to_string();
+    assert!(e.contains("would both write"), "{e}");
 }

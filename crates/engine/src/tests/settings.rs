@@ -1792,3 +1792,85 @@ fn setting_the_appearance_page_drops_use_gradients() {
     let err = p.set("appearance.useGradients", serde_json::json!(true)).unwrap_err();
     assert!(err.contains("unknown setting"), "{err}");
 }
+
+#[test]
+fn a_paused_render_does_not_hold_off_auto_save() {
+    use effectcraft_project::render_queue::OutputFormat;
+    /// Reports one of two frames once the test says so.
+    struct Gated(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    impl crate::Exporter for Gated {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, _: &crate::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+            let _ = self.0.lock().unwrap().recv();
+            progress(1, 2);
+            Ok(Default::default())
+        }
+    }
+    let dir = tmp("autosave-paused");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut s = session_with_comp();
+    s.exporter = Some(Arc::new(Gated(std::sync::Mutex::new(rx))));
+    s.prefs.auto_save.enabled = true;
+    s.prefs.auto_save.interval_minutes = 1;
+    s.prefs.auto_save.location = "custom".into();
+    s.prefs.auto_save.folder = dir.join("saves").to_string_lossy().into_owned();
+    s.execute("renderQueue.add", json!({"output": dir.join("out.mp4").to_string_lossy()})).unwrap();
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    assert!(s.autosave_tick(0.0).is_none());
+    assert!(s.autosave_tick(61.0).is_none(), "nothing is saved beside a running render");
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    tx.send(()).unwrap();
+    let t0 = std::time::Instant::now();
+    while !s.render_progress().is_some_and(|p| p.held) {
+        assert!(t0.elapsed().as_secs() < 20, "the pause never held");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    s.execute("layer.newNull", json!({})).unwrap();
+    let saved = s.autosave_tick(122.0).expect("a due save while the render stands still").unwrap();
+    assert!(std::path::Path::new(&saved).is_file());
+    s.stop_render();
+    drop(tx);
+    while s.is_rendering() {
+        assert!(t0.elapsed().as_secs() < 40);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_auto_save_keeps_the_views() {
+    for background in [false, true] {
+        let dir = tmp(&format!("autosave-views-{background}"));
+        let mut s = session_with_comp();
+        s.prefs.auto_save.location = "custom".into();
+        s.prefs.auto_save.folder = dir.to_string_lossy().into_owned();
+        s.autosave.background = background;
+        s.execute("view.layout", json!({"views": 4})).unwrap();
+        let saved = s.autosave_now().unwrap();
+        s.autosave_wait().unwrap();
+        let mut again = Session::default();
+        again.execute("file.open", json!({"path": saved})).unwrap();
+        assert_eq!(again.state.view_layout, 4, "background: {background}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_view_change_just_before_another_project_opens_is_remembered() {
+    let dir = tmp("view-flush");
+    let path = dir.join("a.ecproj").to_string_lossy().into_owned();
+    let store = Arc::new(MemoryConfig::default());
+    let session = || Session { config: Some(store.clone()), ..Default::default() };
+    let mut s = session();
+    s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    // No tick runs between the change and the next project.
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.replace_project(effectcraft_project::Project::default(), None);
+    let mut again = session();
+    again.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(again.state.view_layout, 4);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use effectcraft_project::render_queue::{RenderQueueItem, log_path, numbered_template, sequence_frame, sequence_parts, sequence_path};
-use effectcraft_project::{Footage, ItemKind};
+use effectcraft_project::{Footage, ItemKind, Project};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -133,6 +133,20 @@ pub(crate) struct Protected {
 pub struct OutputGuard(Protected);
 
 impl OutputGuard {
+    /// A Craft Link file larger than this is refused unread.
+    pub const MAX_LINK_FILE: u64 = craft_link::linkfile::MAX_LINK_FILE;
+
+    /// Whether `path` names a Craft Link file (`.craftlink`).
+    pub fn is_link_file(path: &Path) -> bool {
+        craft_link::linkfile::is_link_file(path)
+    }
+
+    /// The project that the Craft Link file at `link_file`, holding `bytes`, names: what a
+    /// caller that limits reads checks besides the link file. `None`: `bytes` are no link file.
+    pub fn linked_project(link_file: &Path, bytes: &[u8]) -> Option<PathBuf> {
+        craft_link::LinkFile::parse(bytes).ok().map(|link| link.project_path(link_file))
+    }
+
     /// `Err` when `path` is a file the project reads (footage, a proxy, the project file).
     pub fn refuse(&self, path: &str) -> crate::Result<()> {
         match self.0.find(Path::new(path)) {
@@ -984,23 +998,31 @@ impl Session {
         refused
     }
 
-    /// What the job writes more than once. An item in `refused` writes nothing, so it takes no part.
-    pub(crate) fn duplicate_outputs(&self, items: &[Vec<(RenderQueueItem, String)>], refused: &[Refused]) -> Result<Vec<DuplicateOutput>, String> {
+    /// What the job writes more than once. An item in `refused` writes nothing, so it takes no
+    /// part. An item in `snapshots` (by id) is measured by that project instead of the open one:
+    /// an item of a running render.
+    pub(crate) fn duplicate_outputs(
+        &self,
+        items: &[Vec<(RenderQueueItem, String)>],
+        refused: &[Refused],
+        snapshots: &HashMap<u64, &Project>,
+    ) -> Result<Vec<DuplicateOutput>, String> {
         let skip: HashSet<u64> = refused.iter().map(|r| r.item).collect();
         let mut writes = Writes::default();
         let mut duplicates = Vec::new();
         for (m, path) in items.iter().flatten().filter(|(m, _)| !skip.contains(&m.id)) {
+            let project: &Project = snapshots.get(&m.id).copied().unwrap_or(&self.project);
             let paths = self.write_paths(m, path)?;
             // Alternative destinations of one output cannot collide with themselves.
             for path in &paths {
-                let write = self.write_of(m, path);
+                let write = self.write_of(project, m, path);
                 if let Some(clash) = writes.clash(&write) {
                     duplicates.push(self.duplicate_of(&write, &clash));
                     break;
                 }
             }
             for path in paths {
-                writes.push(self.write_of(m, &path))?;
+                writes.push(self.write_of(project, m, &path))?;
             }
         }
         Ok(duplicates)
@@ -1036,10 +1058,10 @@ impl Session {
         Ok(paths)
     }
 
-    /// What `path`, an output of `m`, writes.
-    fn write_of(&self, m: &RenderQueueItem, path: &str) -> Write {
+    /// What `path`, an output of `m` as `project` has its composition, writes.
+    fn write_of(&self, project: &Project, m: &RenderQueueItem, path: &str) -> Write {
         let target = if m.output.format.is_sequence() {
-            let (first, count) = self.project.comp(m.comp).map_or((0, 0), |c| (m.settings.first_frame(c), m.settings.frame_count(c)));
+            let (first, count) = project.comp(m.comp).map_or((0, 0), |c| (m.settings.first_frame(c), m.settings.frame_count(c)));
             Target::frames(path, first, count)
         } else {
             Target::file(Path::new(path))
@@ -1122,7 +1144,7 @@ impl Session {
                         Ok(None) => {}
                     }
                 }
-                in_the_way |= paths.iter().any(|path| queue.clash(&self.write_of(module, path)).is_some());
+                in_the_way |= paths.iter().any(|path| queue.clash(&self.write_of(&self.project, module, path)).is_some());
             }
             if !in_the_way {
                 return;
@@ -1138,7 +1160,7 @@ impl Session {
         for outputs in self.project.render_queue.iter().filter_map(|it| self.outputs_of(it, None).ok()) {
             for (m, path) in &outputs {
                 for path in self.write_paths(m, path)? {
-                    writes.push(self.write_of(m, &path))?;
+                    writes.push(self.write_of(&self.project, m, &path))?;
                 }
             }
         }
@@ -1160,11 +1182,11 @@ mod tests {
             s.execute("renderQueue.add", json!({"format": "h264", "output": "/virtual/shared.mp4"})).unwrap();
         }
         let (outputs, _) = s.queued_outputs(&effectcraft_project::render_queue::OutputFormat::ALL);
-        let duplicates = s.duplicate_outputs(&outputs, &[]).unwrap();
+        let duplicates = s.duplicate_outputs(&outputs, &[], &HashMap::new()).unwrap();
         assert_eq!(duplicates.len(), 1);
         assert!(duplicates[0].path.ends_with("shared.mp4"));
         let refused = [Refused { item: duplicates[0].item, reason: "already refused".into() }];
-        assert!(s.duplicate_outputs(&outputs, &refused).unwrap().is_empty());
+        assert!(s.duplicate_outputs(&outputs, &refused, &HashMap::new()).unwrap().is_empty());
     }
 
     /// An output of queue item `item` that is a file, known by its name alone.
@@ -1744,7 +1766,7 @@ mod tests {
             s.execute("renderQueue.add", json!({"format": "h264", "output": path})).unwrap();
         }
         let (outputs, _) = s.queued_outputs(&effectcraft_project::render_queue::OutputFormat::ALL);
-        assert_eq!(s.duplicate_outputs(&outputs, &[]).unwrap().len(), 1);
+        assert_eq!(s.duplicate_outputs(&outputs, &[], &HashMap::new()).unwrap().len(), 1);
         DRIVE_ROOT.with(|h| *h.borrow_mut() = None);
     }
 

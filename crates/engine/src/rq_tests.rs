@@ -173,7 +173,7 @@ fn background_render_and_stop() {
     s.execute("renderQueue.add", json!({"output": "/tmp/b.mp4"})).unwrap();
     s.execute("renderQueue.render", json!({"wait": false})).unwrap();
     assert!(s.is_rendering());
-    // Render control (Nick's pick "add jobs while rendering"): Add works while a render runs; the
+    // Render control: Add works while a render runs; the
     // added item waits in the queue, outside the run, until Render is pressed again.
     assert!(s.is_enabled("renderQueue.add"), "Add is enabled while rendering");
     let added = s.execute("renderQueue.add", json!({"output": "/tmp/c.mp4"})).unwrap()["item"].as_u64().unwrap();
@@ -415,6 +415,8 @@ struct Stepped {
     layers: Mutex<Vec<usize>>,
     /// The render thread limit each frame was started with (`usize::MAX`: none given).
     threads: Mutex<Vec<usize>>,
+    /// The Switches Affect Nested Comps each export was given.
+    nested: Mutex<Vec<bool>>,
 }
 
 impl Stepped {
@@ -429,6 +431,7 @@ impl Exporter for Stepped {
     }
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
         self.log.lock().unwrap().push(job.path.to_string());
+        self.nested.lock().unwrap().push(job.nested_switches);
         self.layers.lock().unwrap().push(job.project.comp(job.item.comp).map_or(0, |c| c.layers.len()));
         if !progress(0, self.frames) {
             return Err(CANCELLED.into());
@@ -458,6 +461,7 @@ fn stepped(frames: u64) -> (Session, Arc<Stepped>, std::sync::mpsc::Sender<()>) 
         log: Default::default(),
         layers: Default::default(),
         threads: Default::default(),
+        nested: Default::default(),
     });
     s.exporter = Some(ex.clone());
     (s, ex, tx)
@@ -1005,6 +1009,17 @@ fn a_new_item_never_takes_the_id_of_the_item_that_renders() {
     let (mut s, ex, tx, a) = rendering_one(2, "same_id_a");
     s.undo();
     assert!(s.project.render_queue.is_empty(), "the undo took the rendering item off the list");
+    let comp = s.active_comp_id().unwrap().0;
+    let file = |name: &str| crate::tests::stubs::tmp_out(&format!("rq/{name}"));
+    for (command, params) in [
+        ("file.createProxy", json!({"comp": comp, "kind": "still", "path": file("same_id_proxy.png")})),
+        ("comp.saveFrameAs", json!({"comp": comp, "queue": true, "path": file("same_id_frame.png")})),
+    ] {
+        let id = s.execute(command, params).unwrap()["item"].as_u64().unwrap();
+        assert_ne!(id, a, "{command}: a new item has its own id");
+        s.undo();
+        assert!(s.project.render_queue.is_empty(), "{command} is one step");
+    }
     let b = add_out(&mut s, "same_id_b");
     assert_ne!(b, a, "a new item has its own id");
     assert_eq!(s.run_place(b), None, "the new item is not in the run");
@@ -1058,4 +1073,67 @@ fn the_render_threads_setting_reaches_every_job_and_follows_a_change_mid_run() {
     feed(&tx, 1);
     wait_for(&mut s, "the end", |l| l["rendering"] == false);
     assert_eq!(*ex.threads.lock().unwrap(), [2, 5]);
+}
+
+#[test]
+fn a_joined_item_takes_switches_affect_nested_comps_from_its_own_press() {
+    let (mut s, ex, tx, _a) = rendering_one(2, "nested_a");
+    let was = s.prefs.general.switches_affect_nested_comps;
+    s.prefs.general.switches_affect_nested_comps = !was;
+    add_out(&mut s, "nested_b");
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    feed(&tx, 3);
+    wait_for(&mut s, "the end", |l| l["rendering"] == false);
+    assert_eq!(*ex.nested.lock().unwrap(), [was, !was]);
+}
+
+#[test]
+fn undo_after_a_render_does_not_leave_its_item_rendering() {
+    let (mut s, _ex, tx, a) = rendering_one(2, "ended_a");
+    // A queue edit while it renders: the state before it holds the item as Rendering.
+    let b = add_out(&mut s, "ended_b");
+    feed(&tx, 1);
+    wait_for(&mut s, "the end", |l| l["rendering"] == false);
+    s.undo();
+    let l = rq_list(&mut s);
+    assert_eq!(status_of(&l, a), "Done", "{l}");
+    assert!(!s.project.render_queue[0].render && s.project.render_queue[0].render_time.is_some(), "{l}");
+    s.redo();
+    let l = rq_list(&mut s);
+    assert_eq!((status_of(&l, a), status_of(&l, b)), ("Done".to_string(), "Queued".to_string()), "{l}");
+}
+
+#[test]
+fn a_join_says_why_the_only_new_item_cannot_start() {
+    /// Writes no format at all.
+    struct NoFormats;
+    impl Exporter for NoFormats {
+        fn formats(&self) -> Vec<OutputFormat> {
+            Vec::new()
+        }
+        fn export(&self, _: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            Err("not used".into())
+        }
+    }
+    let (mut s, _ex, tx, _a) = rendering_one(3, "why_a");
+    let b = add_out(&mut s, "why_b");
+    // (the running job keeps its own exporter)
+    s.exporter = Some(Arc::new(NoFormats));
+    let e = s.execute("renderQueue.render", json!({"wait": false})).unwrap_err().to_string();
+    assert!(e.contains("export is not available"), "{e}");
+    assert_eq!(s.run_place(b), None);
+    stop_and_wait(&mut s, tx);
+}
+
+#[test]
+fn a_script_render_can_be_paused_and_resumed() {
+    let (mut s, _ex, tx, _a) = rendering_one(3, "script_pause");
+    // What the frontend sets while a script waits for its render.
+    s.script_ui.render_host = Some(0);
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    assert!(s.render_paused() && s.is_enabled("renderQueue.resume"));
+    s.execute("renderQueue.resume", json!({})).unwrap();
+    assert!(!s.render_paused());
+    s.script_ui.render_host = None;
+    stop_and_wait(&mut s, tx);
 }

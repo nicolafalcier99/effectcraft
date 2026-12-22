@@ -315,6 +315,8 @@ pub(crate) struct Cx<'a> {
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
+    /// The threads there are without a Render Threads limit, which a batch can raise later.
+    all_threads: usize,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -453,6 +455,8 @@ impl<'a> Cx<'a> {
             gpu_rendered: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
+            // (read here, outside the pool of [`limited`])
+            all_threads: rayon::current_num_threads(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::new(out::Written::new(job.options.new_file)),
@@ -883,7 +887,8 @@ impl<'a> Cx<'a> {
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
         let free = self.job.options.free_memory.and_then(|read| read());
-        let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
+        // Not the threads of this pool: the answer is kept, and the limit can be raised.
+        let n = auto_cpu_frames(frame, free, self.all_threads);
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot.get_or_insert_with(|| {
             let mib = |b: Option<u64>| b.map_or_else(|| "unknown".to_string(), |b| format!("{} MiB", b >> 20));
@@ -1533,6 +1538,56 @@ mod tests {
         fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
             None
         }
+    }
+
+    /// Auto's CPU cap is settled once per job. Settled inside the pool of a low Render Threads
+    /// limit, it would hold the whole job to that limit after it was raised.
+    #[test]
+    fn auto_cpu_frames_are_not_held_to_the_render_threads_limit() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        struct Measured;
+        impl effectcraft_render::Accelerator for Measured {
+            fn name(&self) -> String {
+                "measured".into()
+            }
+            fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+                None
+            }
+            fn supports_effect(&self, _id: &str) -> bool {
+                false
+            }
+            fn effects(
+                &self,
+                _chain: &[effectcraft_render::FxStep],
+                _buf: &effectcraft_effects::Buf,
+                _levels: Option<f32>,
+            ) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+            fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
+                Some(effectcraft_render::FrameMemory { frame: 1 << 20, ..Default::default() })
+            }
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let p = Project::default();
+        let free = || Some(64u64 << 30);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&Measured),
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: "/t/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&free), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        cx.gpu_rendered.store(true, Ordering::Relaxed);
+        let all = rayon::current_num_threads();
+        assert_eq!(limited(1, || cx.auto_cpu_frames()), Some(all));
     }
 
     #[test]

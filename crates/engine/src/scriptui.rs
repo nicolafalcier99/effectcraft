@@ -503,6 +503,8 @@ pub fn allowed_during_render(command: &str) -> bool {
     matches!(
         command,
         "renderQueue.stop"
+            | "renderQueue.pause"
+            | "renderQueue.resume"
             | "renderQueue.list"
             | "renderQueue.progress"
             | "editor.state"
