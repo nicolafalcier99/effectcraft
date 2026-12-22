@@ -182,6 +182,10 @@ fn write_link(s: &Session, link: &LinkFile, path: &Path, cmd: &str) -> Result<()
     // The same text `LinkFile::write` gives: pretty JSON and a line end.
     let mut json = serde_json::to_string_pretty(link).map_err(|e| EngineError::Other(format!("cannot write {shown}: {e}")))?;
     json.push('\n');
+    // The same link again (a sequence imported twice): a rewrite would read as a change on disk.
+    if s.services.read_file_bounded(shown, MAX_LINK_FILE).is_ok_and(|old| old == json.as_bytes()) {
+        return Ok(());
+    }
     s.services.store_file(shown, json.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {shown}: {e}")))
 }
 
@@ -766,6 +770,27 @@ mod tests {
         let other = files(&copy_composition(&mut s, &json!({"comps": [ids[1]]})).unwrap());
         assert_ne!(other, first);
         assert_eq!(std::fs::read_dir(dir.path().join(FOLDER)).unwrap().count(), 2);
+    }
+
+    /// A rewrite would read as a changed file, and have the sequence asked for again.
+    #[test]
+    fn a_sequence_imported_twice_leaves_its_link_file_alone() {
+        struct Probe;
+        impl crate::Importer for Probe {
+            fn probe(&self, path: &str) -> std::result::Result<effectcraft_project::Footage, String> {
+                Ok(effectcraft_project::Footage { path: path.into(), ..Default::default() })
+            }
+        }
+        let (dir, mut s, _) = saved(&[]);
+        s.importer = Some(std::sync::Arc::new(Probe));
+        let project = dir.path().join("Edit.fcproj");
+        let link = |s: &mut Session| files(&link_sequences(s, &project, &[target("7", "Cut")], &json!({})).unwrap()).remove(0);
+        let written = link(&mut s);
+        let modified = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        let first = modified(&written);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(link(&mut s), written);
+        assert_eq!(modified(&written), first);
     }
 
     #[test]

@@ -197,7 +197,10 @@ Commands (CLI, MCP, control channel):
   Photoshop file edited in PhotoCraft or Photoshop shows its new pixels without File ▸ Reload
   Footage. It is not an undo step and doesn't modify the project; a layer item stays on its layer
   (found again by name), and a file that can't be read yet (still being written) is tried again once it changes again.
-  `footage.reloadChanged` runs the same check once (CLI, agents)
+  An image sequence keeps the frames its item names (a picked range stays that range); File ▸ Reload
+  Footage picks up frames added to its folder. Craft Link's `.craftlink` files are not compared: the
+  app reads one again, away from the interface, when the project it shows is saved.
+  `footage.reloadChanged` runs the same check once, link files included (CLI, agents)
 - `import.unlabeledAlpha`: alpha of TGA / TIFF / movie footage (Ask opens Interpret Footage;
   Guess takes premultiplied for movies, straight for stills)
 - `import.dragImportAs`: layered files dropped on the window import as footage or a comp

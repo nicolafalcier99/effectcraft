@@ -115,7 +115,7 @@ fn browser_import(s: &mut Session, p: &Value) -> Result<Value> {
     // for the picked stills alone); `file.import` alone imports stills.
     let sequence = p.get("sequence").and_then(Value::as_bool).unwrap_or(true);
     let skip_imported = p.get("skipImported").and_then(Value::as_bool).unwrap_or(false);
-    let mut r = s.execute("file.import", json!({"paths": paths, "sequence": sequence, "skipImported": skip_imported}))?;
+    let mut r = s.execute("file.import", json!({"paths": paths, "sequence": sequence, "skipImported": skip_imported, "deferLinks": true}))?;
     // Dragged into the Timeline or the Composition viewer: into the comp, where they were dropped.
     let errors = super::file::add_to_comp(s, &r, target, p);
     if !errors.is_empty()

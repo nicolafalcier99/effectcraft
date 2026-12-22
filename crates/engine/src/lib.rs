@@ -319,6 +319,14 @@ pub struct Session {
     /// Each footage file's size and modification time when last seen (Settings ▸ Import ▸
     /// Reload Footage Changed on Disk, [`footage_reload`]).
     pub footage_stamps: std::collections::HashMap<String, footage_reload::Stamp>,
+    /// Each footage file's size and modification time when its item was last probed (import,
+    /// reload, a held file picked again), with the project those belong to
+    /// ([`scriptui::ScriptUi::project_epoch`]; another project's say nothing). Kept apart from
+    /// [`Session::footage_stamps`], which also holds files the watcher has only seen.
+    pub probed_stamps: (u64, std::collections::HashMap<String, footage_reload::Stamp>),
+    /// Link files picked again that wait to be read away from the interface thread: a window
+    /// that reads them sets and drains this. `None` where nothing does, and they are read at once.
+    pub link_read_queue: Option<std::collections::BTreeSet<String>>,
     /// Footage reloaded so far ([`Session::forget_decoded`]): part of the Project panel's
     /// thumbnail keys ([`Session::thumbnail_key`]), which otherwise look at no file.
     pub footage_reloads: std::sync::atomic::AtomicU64,
@@ -548,6 +556,8 @@ impl Default for Session {
             check_footage_on_open: false,
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
+            probed_stamps: Default::default(),
+            link_read_queue: None,
             footage_reloads: Default::default(),
             reloaded_paths: Default::default(),
             aux_footage: None,

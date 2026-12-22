@@ -968,6 +968,12 @@ impl EffectcraftApp {
         if !saved.is_empty() {
             self.reload_saved_links(&saved);
         }
+        // Held link files picked again in an import: the engine leaves their read to this worker.
+        // (Setting the queue is what tells it that there is one.)
+        let picked = std::mem::take(self.session.link_read_queue.get_or_insert_with(Default::default));
+        if let Some(work) = &mut self.link_watcher {
+            work.queue.extend(picked);
+        }
         self.poll_link_reads();
     }
 
@@ -1515,6 +1521,15 @@ mod tests {
         read(&mut app);
         assert_eq!(width(&app, 0), 32, "read on the first look after the project opened");
         assert!(!app.session.is_dirty());
+
+        // A held link picked again in an import is handed to the same worker.
+        if let Some(ItemKind::Footage(f)) = Arc::make_mut(&mut app.session.project).item_mut(items[0]).map(|x| &mut x.kind) {
+            f.width = 16;
+        }
+        app.session.link_read_queue.as_mut().expect("the window says it reads them").insert(paths[0].clone());
+        app.tick_craft_links(&egui::Context::default());
+        read(&mut app);
+        assert_eq!(width(&app, 0), 32);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

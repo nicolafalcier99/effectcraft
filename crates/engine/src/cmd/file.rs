@@ -524,15 +524,16 @@ fn first_match(items: &[(ItemId, &Footage)], src: &Source, page: u32, frames: im
 }
 
 /// Picking a held file again is the user choosing it: its stored path is followed from now on and,
-/// if it was missing, it is looked for again. A file that changed since it was last seen (or was
-/// never stamped) may have been rendered anew: its items are read again (size, length, data text;
-/// the interpretation and the picked frames of a sequence stay) and so are its pixels. None of
-/// this is an undo step.
-fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool) -> Result<()> {
+/// if it was missing, it is looked for again. A file that is not as it was when its items were
+/// probed ([`Session::probed_stamp`]) may have been rendered anew: they are read again (size,
+/// length, data text; the interpretation and the frames of a sequence stay) and so are its pixels.
+/// With `background` or `defer_links` a link file is left to the window's worker where there is
+/// one ([`Session::link_read_queue`]). None of this is an undo step.
+fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool, defer_links: bool) -> Result<()> {
     let mut missing = vec![];
     let mut links: Vec<String> = vec![];
-    let mut sequences = vec![];
-    let mut stamps = vec![];
+    let mut stamps = HashMap::new();
+    let mut purge = false;
     for &(_, id) in held {
         let Some(ItemKind::Footage(f)) = s.project.item(id).map(|it| &it.kind) else { continue };
         let f = f.clone();
@@ -541,52 +542,50 @@ fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool) -> 
         }
         s.stored_paths.allow(&f);
         let now: Vec<_> = std::iter::once(&f.path).chain(&f.sequence).map(|p| (p.clone(), s.services.stamp(p))).collect();
-        if !f.missing && now.iter().all(|(p, now)| now.is_some() && s.footage_stamps.get(p) == now.as_ref()) {
+        if !f.missing && now.iter().all(|(p, now)| now.is_some() && s.probed_stamp(p) == *now) {
             continue;
         }
-        s.forget_decoded(&f);
-        stamps.extend(now);
-        links.push(f.path);
-        if f.kind == FootageKind::Sequence {
-            sequences.push((id, f.sequence));
+        // The pictures kept were made of the file as it was last probed, or else last seen.
+        let moved = f.missing || now.iter().any(|(p, now)| now.is_none() || s.probed_stamp(p).or_else(|| s.footage_stamps.get(p).copied()) != *now);
+        if moved {
+            s.forget_decoded(&f);
+            purge = true;
+        }
+        if (background || defer_links)
+            && craft_link::linkfile::is_link_file(std::path::Path::new(&f.path))
+            && let Some(queue) = &mut s.link_read_queue
+        {
+            queue.insert(f.path);
+        } else {
+            stamps.extend(now.into_iter().filter_map(|(p, stamp)| Some((p, stamp?))));
+            links.push(f.path);
         }
     }
     if !links.is_empty() {
+        let was = s.project.clone();
+        crate::footage_reload::reread(s, &links, &stamps, false)?;
+        // Another size or length now: the pictures kept are of the old file.
+        for item in s.project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind
+                && links.contains(&f.path)
+                && let Some(ItemKind::Footage(old)) = was.item(item.id).map(|it| &it.kind)
+                && old != f
+            {
+                s.forget_decoded(old);
+                purge = true;
+            }
+        }
+        // read now: the watcher leaves them alone until they change again
+        let read: Vec<_> = stamps.into_iter().filter(|(p, stamp)| s.probed_stamp(p) == Some(*stamp)).collect();
+        s.footage_stamps.extend(read);
+    }
+    if purge {
         s.events.push(crate::Event::PurgeCaches);
-        let dirty = s.is_dirty();
-        crate::footage_reload::reload_links(s, &links)?;
-        keep_frames(s, sequences, dirty);
-        // read now: left alone until the file changes again
-        s.footage_stamps.extend(stamps.into_iter().filter_map(|(p, stamp)| Some((p, stamp?))));
     }
     if !missing.is_empty() {
         crate::footage_check::start(s, Some(missing), !background)?;
     }
     Ok(())
-}
-
-/// A reload finds a sequence's whole run again; a held sequence keeps the frames it had, which are
-/// the ones picked (a range of the run, or Force Alphabetical Order). `dirty`: whether the project
-/// was modified before the reload.
-fn keep_frames(s: &mut Session, sequences: Vec<(ItemId, Vec<String>)>, dirty: bool) {
-    let grown: Vec<_> = sequences
-        .into_iter()
-        .filter(|(id, files)| matches!(s.project.item(*id).map(|it| &it.kind), Some(ItemKind::Footage(f)) if f.sequence != *files))
-        .collect();
-    if grown.is_empty() {
-        return;
-    }
-    let project = std::sync::Arc::make_mut(&mut s.project);
-    for (id, files) in grown {
-        if let Some(ItemKind::Footage(f)) = project.item_mut(id).map(|it| &mut it.kind) {
-            f.sequence = files;
-            f.sync_sequence_duration();
-        }
-    }
-    s.bump();
-    if !dirty {
-        s.mark_saved();
-    }
 }
 
 /// Everything probing a file needs, apart from the session (it can run on a background thread).
@@ -615,6 +614,8 @@ struct Probed {
     /// Its alpha is unlabeled and Settings say Ask User: open Interpret Footage.
     ask_alpha: bool,
     warning: Option<String>,
+    /// Its files' stamps, taken before the probe read them.
+    stamps: Vec<(String, Option<crate::footage_reload::Stamp>)>,
 }
 
 impl Prober {
@@ -624,11 +625,16 @@ impl Prober {
         // A Craft Link file shows the linked sequence's name; every other file its file name.
         let name = link_display_name(self.services.as_ref(), path).unwrap_or_else(|| src.name());
         let fail = |e: String| format!("{path}: {e}");
+        let frames: &[String] = match src {
+            Source::Sequence { files, .. } => files,
+            Source::File(_) => &[],
+        };
+        let stamps: Vec<_> = std::iter::once(path).chain(frames.iter().map(String::as_str)).map(|p| (p.to_string(), self.services.stamp(p))).collect();
         // Data files (JSON, CSV, TSV) for data-driven animation: kept as text in the project.
         if let Source::File(_) = src
             && let Some(f) = data_footage(self.services.as_ref(), path)
         {
-            return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None }).map_err(fail);
+            return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None, stamps }).map_err(fail);
         }
         let importer = self.importer.as_ref().ok_or_else(|| fail("media import is not available in this build".into()))?;
         // What the file's own import left out (a model's textures over the limits) is a warning too.
@@ -694,7 +700,7 @@ impl Prober {
                 .ok_or_else(|| fail(format!("no layer {sel}")))?;
             f.layer = Some(effectcraft_project::SourceLayer { index: index as u32, name, layer_size: false, embedded: None, placed: false });
         }
-        Ok(Probed { name, footage: f, ask_alpha, warning })
+        Ok(Probed { name, footage: f, ask_alpha, warning, stamps })
     }
 }
 
@@ -849,7 +855,8 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
             }
         });
     }
-    refresh_held(s, &held, b_p(p, "background").unwrap_or(false))?;
+    // (`deferLinks`: Media Browser and Import Recent, which import before they return)
+    refresh_held(s, &held, b_p(p, "background").unwrap_or(false), b_p(p, "deferLinks").unwrap_or(false))?;
     let prober = Prober {
         importer: s.importer.clone(),
         services: s.services.clone(),
@@ -889,6 +896,7 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
             s.forget_decoded(&f.footage);
             s.stored_paths.allow(&f.footage);
         }
+        s.note_probed(found.iter().flat_map(|(_, f)| f.stamps.iter().cloned()).collect::<Vec<_>>());
         s.edit("Import", None, |proj, st| {
             let mut selection = made;
             for (k, f) in found {
@@ -1094,6 +1102,13 @@ pub(crate) fn data_footage(services: &dyn crate::Services, path: &str) -> Option
         }
         Ok(effectcraft_project::Footage { path: path.to_string(), kind: FootageKind::Data, codec: ext.to_uppercase(), data: Some(text), ..Default::default() })
     })())
+}
+
+impl Session {
+    /// [`data_footage`] read through this session's services (Reload Footage).
+    pub(crate) fn read_data_footage(&self, path: &str) -> Option<std::result::Result<effectcraft_project::Footage, String>> {
+        data_footage(self.services.as_ref(), path)
+    }
 }
 
 fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {

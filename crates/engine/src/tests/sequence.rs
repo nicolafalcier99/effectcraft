@@ -387,6 +387,52 @@ fn a_held_sequence_picked_again_takes_the_new_size_and_keeps_its_frames() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn an_unchanged_held_sequence_picked_again_keeps_the_previews() {
+    let dir = folder(&RUN);
+    let mut s = session();
+    let pick = json!({"paths": [at(&dir, "shot_0001.png")], "sequence": true, "skipImported": true});
+    s.execute("file.import", pick.clone()).unwrap();
+    // the default setting does not watch sequences
+    s.execute("footage.reloadChanged", json!({})).unwrap();
+    s.drain_events();
+    for _ in 0..2 {
+        s.execute("file.import", pick.clone()).unwrap();
+        assert!(!s.drain_events().contains(&crate::Event::PurgeCaches));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two ranges can start at one file: reading that file again, for a pick or because it changed on
+/// disk, leaves each with the frames it names.
+#[test]
+fn a_reload_nobody_asked_for_keeps_the_frames_of_every_range() {
+    let dir = folder(&RUN);
+    let mut s = session();
+    let pick = |names: &[&str]| json!({"paths": names.iter().map(|n| at(&dir, n)).collect::<Vec<_>>(), "sequence": true, "skipImported": true});
+    let short = pick(&["shot_0001.png", "shot_0002.png"]);
+    let a = s.execute("file.import", short.clone()).unwrap()["items"][0].clone();
+    let b = s.execute("file.import", pick(&["shot_0001.png", "shot_0002.png", "shot_0004.png"])).unwrap()["items"][0].clone();
+    let (was_a, was_b) = (footage(&s, &a).1, footage(&s, &b).1);
+    assert_ne!(was_a.sequence, was_b.sequence, "the premise: two ranges");
+
+    std::fs::write(at(&dir, "shot_0001.png"), b"123").unwrap();
+    s.execute("file.import", short).unwrap();
+    assert_eq!(footage(&s, &b).1.sequence, was_b.sequence);
+
+    // Automatically Reload Footage: All Footage, as the Craft Link helper has it
+    s.prefs.import.auto_reload_footage = "all".into();
+    s.execute("footage.reloadChanged", json!({})).unwrap();
+    std::fs::write(at(&dir, "shot_0001.png"), b"123456").unwrap();
+    s.execute("footage.reloadChanged", json!({})).unwrap();
+    for (item, was) in [(&a, &was_a), (&b, &was_b)] {
+        let now = footage(&s, item).1;
+        assert!(now.width > was.width, "read again");
+        assert_eq!((&now.sequence, now.duration), (&was.sequence, was.duration));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_held_sequence_reached_through_a_linked_folder_is_not_imported_again() {
