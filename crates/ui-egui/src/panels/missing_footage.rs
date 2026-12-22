@@ -1,25 +1,84 @@
 //! A project opened while some of its footage cannot be found (a drive left unplugged, Nick 2026-12-16): once the
 //! background footage check of the open is done, a window lists every footage item whose file is missing, with
-//! Reload (`footage.reloadChanged`: look again where the files were), Find in Folder… (`file.relinkFootage`) and
-//! Close. The footage watcher looks again by itself every few seconds, so plugging the drive back in is enough: the
-//! rows of the files found again leave the list, and the window closes when none is left. The window is offered once
-//! per opened project; nothing in the project changes. Proxies that are missing are not listed (the original plays).
+//! Reload (`footage.check` in the background: look again where the files were), Find in Folder…
+//! (`file.relinkFootage`) and Close. The footage watcher looks again by itself every few seconds, so plugging the
+//! drive back in is enough: the rows of the files found again leave the list, and the window closes when none is left.
+//! Nothing in the project changes. Proxies that are missing are not listed (the original plays).
+//!
+//! The window is offered once per opened project, when nothing its user is in the middle of would be cut off. Only
+//! Close and Escape dismiss it: it comes back when something else took its place (a Find in Folder… that leaves files
+//! missing, a cancelled Unsaved Changes prompt). Reading the open project again from its own file (File ▸ Revert, also
+//! after an outside save) does not bring a dismissed one back.
 //!
 //! Automation ids: `dialog.missingFootage.item.<id>`, `dialog.missingFootage.reload`, `dialog.missingFootage.find`,
-//! `dialog.missingFootage.close`.
+//! `dialog.missingFootage.close`, `dialog.missingFootage.looking` (while Reload looks).
 
 use egui::vec2;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::i18n::{tr, tr_args};
 use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp};
 use effectcraft_engine::project::{FootageKind, ItemKind};
 
-/// Which opened project the window was offered for ([`effectcraft_engine::scriptui::ScriptUiState::project_epoch`]).
 #[derive(Clone, Debug, Default)]
 pub struct State {
-    pub offered: Option<u64>,
+    /// The project last seen: its epoch ([`effectcraft_engine::scriptui::ScriptUi::project_epoch`]) and file.
+    project: Option<(u64, Option<String>)>,
+    /// The window is up, or opens as soon as nothing is in its way: neither dismissed nor found to have nothing to list.
+    due: bool,
+    /// Dismissed, and the same file was read since: whether that was a reload is known once its footage check is done.
+    undecided: bool,
+    /// The window was up at the last [`offer`]. Gone since with no other dialog in its place: it was dismissed (Escape
+    /// is handled with the shortcuts, which only clear the dialog).
+    shown: bool,
+    /// The look for the files that Reload started.
+    look: Option<Look>,
+    /// What the panels in OS windows of their own were in the middle of when the dock last drew them.
+    pub(crate) panel_windows: InUse,
+}
+
+/// What a window's user is in the middle of, which a dialog would cut off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InUse {
+    #[default]
+    No,
+    /// A text field has the keyboard.
+    Typing,
+    /// A crosshair or an eyedropper waits for its click in the viewer.
+    Picking,
+    /// A menu or a popup (a list, a colour picker, tool options, the Mini-Flowchart) is open, a mouse button is down or
+    /// was just released, or Escape was just pressed.
+    Holding,
+}
+
+/// What the window of the running pass is in the middle of. Each OS window knows only its own input, focus and menus,
+/// so a panel in one of its own asks this in its pass.
+pub(crate) fn in_use(ctx: &egui::Context) -> InUse {
+    let popup = egui::Popup::is_any_open(ctx)
+        || crate::menu_keys::active(ctx)
+        || crate::widgets::popup_list_drawn(ctx)
+        || crate::widgets::options_popup_drawn(ctx)
+        || crate::color_picker::drawn(ctx)
+        || ctx.data(|d| d.get_temp::<super::OpenPanelMenu>(egui::Id::unique("panel-menu"))).is_some();
+    // An Escape that ended the typing or closed a menu would dismiss the window in the same pass.
+    if popup || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Escape)) {
+        InUse::Holding
+    } else if super::effect_controls::pick_drawn(ctx) {
+        InUse::Picking
+    } else if ctx.text_edit_focused() {
+        InUse::Typing
+    } else {
+        InUse::No
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Look {
+    /// The background job (`None`: it ran at once, where there are no threads).
+    job: Option<String>,
+    /// How many rows were listed when it started.
+    rows: usize,
 }
 
 /// The footage items whose own file is missing: id, name and path, in the project's order.
@@ -38,27 +97,118 @@ fn rows(app: &EffectcraftApp) -> Vec<(u64, String, String)> {
     rows
 }
 
-/// Once per opened project, when its footage check is done and no other dialog is up (an app dialog, a modal framework
-/// or ScriptUI window, a file dialog waiting for its answer): open the window if any footage is missing. A window
-/// offered for a project another one has replaced closes without a word; the new project gets its own offer.
-pub fn offer(app: &mut EffectcraftApp) {
+/// Open the window when it is due and nothing is in its way: its project's footage check, a search for the files or an
+/// import still running (an import can end with a question of its own, which is not asked over a dialog), a command for
+/// the interface that is queued but not run yet (that question, when the import ended later in this pass), another
+/// dialog (an app dialog, a modal framework or ScriptUI window, a file dialog waiting for its answer), or something its
+/// user is in the middle of ([`InUse`]) in the main window or in a panel's own OS window, which takes no input either
+/// while a dialog is up. A window whose project was replaced closes without a word.
+pub fn offer(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let epoch = app.session.script_ui.project_epoch;
-    if app.dialog_state.missing_footage.offered == Some(epoch) {
+    let path = app.session.path.clone();
+    let state = &mut app.dialog_state.missing_footage;
+    // Taken: the dock draws no panel windows while Home is up.
+    let mut panel_windows = std::mem::take(&mut state.panel_windows);
+    let replaced = state.project.as_ref().is_none_or(|(seen, _)| *seen != epoch);
+    if replaced {
+        let same_file = path.is_some() && state.project.as_ref().is_some_and(|(_, seen)| *seen == path);
+        state.undecided = same_file && (state.undecided || !state.due);
+        state.due = true;
+        state.shown = false;
+        state.look = None;
+        if app.dialog == Some(Dialog::MissingFootage) {
+            app.dialog = None;
+        }
+    }
+    // Saved under another name, the project keeps its epoch: keep the name current.
+    state.project = Some((epoch, path));
+    if state.shown && app.dialog.is_none() {
+        state.due = false;
+        state.look = None;
+    }
+    state.shown = app.dialog == Some(Dialog::MissingFootage);
+    if !state.due
+        || super::precomp::modal_open(app)
+        || app.file_dialogs.any()
+        || app.session.tasks.iter().any(|t| matches!(t.kind, "footageCheck" | "relink" | "import"))
+        || app.session.state.text_edit.is_some()
+    {
         return;
     }
-    if app.dialog == Some(Dialog::MissingFootage) {
-        app.dialog = None;
+    if app.dialog_state.missing_footage.undecided {
+        app.dialog_state.missing_footage.undecided = false;
+        // The check of a project read again from its own file says so ([`effectcraft_engine`]'s `footage.check`). The
+        // command journal can't: it records File ▸ Revert as an open.
+        if app.session.job_log.iter().any(|r| r.kind == "footageCheck" && r.result["reread"].as_u64() == Some(epoch)) {
+            app.dialog_state.missing_footage.due = false;
+            return;
+        }
     }
-    let script_modal = app.session.script_ui.windows.iter().any(|w| w.modal);
-    if app.dialog.is_some() || app.framework_dialogs.shows_modal() || script_modal || app.file_dialogs.any() {
+    if app.session.events.iter().any(|e| matches!(e, effectcraft_engine::Event::Frontend { .. })) {
+        // The next pass runs it.
+        ctx.request_repaint();
         return;
     }
-    if app.session.tasks.iter().any(|t| t.kind == "footageCheck") {
-        return;
+    // A field left with the focus in a panel's window is not typed in once the main window has the keyboard.
+    if panel_windows == InUse::Typing && ctx.input(|i| i.viewport().focused == Some(true)) {
+        panel_windows = InUse::No;
     }
-    app.dialog_state.missing_footage.offered = Some(epoch);
-    if !rows(app).is_empty() {
+    match in_use(ctx).max(panel_windows) {
+        InUse::No => {}
+        // The pass that ends the typing or the pick gets past this or asks for a repaint below: none is needed here.
+        InUse::Typing | InUse::Picking => return,
+        InUse::Holding => {
+            // The release, the key or the click that closed the menu may be the last event for a while.
+            ctx.request_repaint();
+            return;
+        }
+    }
+    if rows(app).is_empty() {
+        app.dialog_state.missing_footage.due = false;
+    } else {
         app.dialog = Some(Dialog::MissingFootage);
+        app.dialog_state.missing_footage.shown = true;
+    }
+}
+
+/// Close the window for good (Close, or nothing left to list).
+fn dismiss(app: &mut EffectcraftApp) {
+    app.dialog = None;
+    let state = &mut app.dialog_state.missing_footage;
+    state.due = false;
+    state.shown = false;
+    state.look = None;
+}
+
+/// Reload: look for the listed files again in the background (storage that does not answer must not hold up the
+/// window), or wait for the look that is already running.
+fn look_again(app: &mut EffectcraftApp, items: &[u64]) {
+    let running = app.session.tasks.iter().find(|t| t.kind == "footageCheck").map(|t| format!("task:{}", t.id));
+    let job = match running {
+        Some(job) => Some(job),
+        None => match app.session.execute("footage.check", json!({"items": items})) {
+            Ok(r) => r.get("job").and_then(Value::as_str).map(str::to_string),
+            Err(e) => {
+                app.ui.status = e.to_string();
+                return;
+            }
+        },
+    };
+    app.dialog_state.missing_footage.look = Some(Look { job, rows: items.len() });
+}
+
+/// Once the look Reload started has ended, say so when it found none of the listed files.
+fn look_ended(app: &mut EffectcraftApp, rows: usize) {
+    let Some(look) = &app.dialog_state.missing_footage.look else { return };
+    if look.job.as_ref().is_some_and(|job| app.session.tasks.iter().any(|t| *job == format!("task:{}", t.id))) {
+        return;
+    }
+    // A cancelled look found out nothing.
+    let done = look.job.as_ref().is_none_or(|job| app.session.job_log.iter().any(|r| r.id == *job && r.status == "done"));
+    let found_none = rows == look.rows;
+    app.dialog_state.missing_footage.look = None;
+    if done && found_none {
+        app.ui.status = tr("The missing files are still not where the project names them.").to_string();
     }
 }
 
@@ -72,10 +222,12 @@ enum Answer {
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let rows = rows(app);
     if rows.is_empty() {
-        app.dialog = None;
+        dismiss(app);
         app.ui.status = tr("All footage is online.").to_string();
         return;
     }
+    look_ended(app, rows.len());
+    let looking = app.dialog_state.missing_footage.look.is_some();
     let mut answer = None;
     // As tall as the rows need, up to five; more scroll.
     let list = f32::from(u8::try_from(rows.len().min(5)).unwrap_or(5)) * 38.0;
@@ -97,7 +249,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let r = ui.button(tr("Reload"));
+            let r = ui.add_enabled(!looking, egui::Button::new(tr("Reload")));
             app.auto.add("dialog.missingFootage.reload", r.rect, tr("Reload"));
             if r.clicked() {
                 answer = Some(Answer::Reload);
@@ -106,6 +258,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             app.auto.add("dialog.missingFootage.find", r.rect, tr("Find in Folder..."));
             if r.clicked() {
                 answer = Some(Answer::Find);
+            }
+            if looking {
+                let r = ui.label(egui::RichText::new(tr("Looking for the files...")).color(t.text_dim));
+                app.auto.add("dialog.missingFootage.looking", r.rect, tr("Looking for the files..."));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui.button(tr("Close"));
@@ -120,22 +276,54 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         answer = Some(Answer::Close);
     }
     match answer {
-        Some(Answer::Reload) => match app.session.execute("footage.reloadChanged", json!({})) {
-            Ok(_) if rows_left(app) == rows.len() => app.ui.status = tr("The missing files are still not where the project names them.").to_string(),
-            Ok(_) => {}
-            Err(e) => app.ui.status = e.to_string(),
-        },
+        Some(Answer::Reload) => look_again(app, &rows.iter().map(|r| r.0).collect::<Vec<_>>()),
         Some(Answer::Find) => {
+            // Still due: back once the folder dialog and its search are done, if any file is still missing.
             app.dialog = None;
+            app.dialog_state.missing_footage.shown = false;
             if let Err(e) = crate::menus::invoke(app, ctx, "file.relinkFootage", json!({})) {
                 app.ui.status = e;
             }
         }
-        Some(Answer::Close) => app.dialog = None,
+        Some(Answer::Close) => dismiss(app),
         None => {}
     }
 }
 
-fn rows_left(app: &EffectcraftApp) -> usize {
-    rows(app).len()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_engine::project::Footage;
+    use std::sync::Arc;
+
+    /// The Progress panel applies a finished import while it is drawn, after the pass has handled its events: the import
+    /// is over, its question about unlabeled alpha is not asked yet.
+    #[test]
+    fn the_window_waits_for_a_question_queued_later_in_the_pass() {
+        let mut session = effectcraft_engine::Session { check_footage_on_open: true, ..Default::default() };
+        let project = Arc::make_mut(&mut session.project);
+        let still = |path: &str, missing| {
+            ItemKind::Footage(Footage { path: path.into(), kind: FootageKind::Still, width: 4, height: 4, has_video: true, missing, ..Default::default() })
+        };
+        project.add_item("Lost plate", Default::default(), None, still("/gone.png", true));
+        let matte = project.add_item("Matte", Default::default(), None, still("/matte.tga", false));
+        let mut app = EffectcraftApp::new(session);
+        let ctx = egui::Context::default();
+        app.handle_events(&ctx);
+        assert_eq!(app.dialog, None);
+        assert!(app.session.tasks.is_empty());
+
+        let params = json!({"item": matte.0, "reason": "unlabeledAlpha"});
+        app.session.events.push(effectcraft_engine::Event::Frontend { command: "file.interpretFootage".into(), params });
+        offer(&mut app, &ctx);
+        assert_eq!(app.dialog, None, "the question comes first");
+
+        app.handle_events(&ctx);
+        assert_eq!(app.dialog, Some(Dialog::Form), "the question is asked");
+        offer(&mut app, &ctx);
+        assert_eq!(app.dialog, Some(Dialog::Form));
+        app.dialog = None;
+        offer(&mut app, &ctx);
+        assert_eq!(app.dialog, Some(Dialog::MissingFootage), "answered: the window opens");
+    }
 }
