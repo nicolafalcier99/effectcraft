@@ -36,9 +36,9 @@ was last checked (see [What is in the tree](#what-is-in-the-tree)).
 
 | What | How | Command |
 |---|---|---|
-| Link a sequence | File ▸ Craft Link ▸ Import FilmCraft Sequence…, then pick the `.fcproj`. EffectCraft lists the project's sequences; each one chosen gets a `.craftlink` file in a folder `Craft Link` beside this project's file (beside the FilmCraft project when this project is not saved yet) and comes in as a footage item. Use it in a composition like any footage. In the window, a `.fcproj` picked in File ▸ Import, dropped or pasted opens the same list. | `link.importSequence {project, targets?}` |
+| Link a sequence | File ▸ Craft Link ▸ Import FilmCraft Sequence…, then pick the `.fcproj`. EffectCraft lists the project's sequences; each one chosen gets a `.craftlink` file in a folder `Craft Link` beside this project's file (beside the FilmCraft project when this project is not saved yet) and comes in as a footage item. Use it in a composition like any footage. In the window, a `.fcproj` picked in File ▸ Import, the Media Browser or Import Recent, dropped or pasted opens the same list. | `link.importSequence {project, targets?}` |
 | Import a link file | A `.craftlink` file imports through File ▸ Import like a media file. | `file.import {paths}` |
-| See a change | Save the project in FilmCraft. The desktop app looks at the link file and at the project it points to about once a second (every 3 s while another app is in front) and reloads the item when either changed, with no undo step. A project that has just been opened reads its link items once, so a save made while EffectCraft was closed shows too. | |
+| See a change | Save the project in FilmCraft. The desktop app looks at the link file and at the project it points to about once a second (every 3 s while another app is in front) and reads the saved link's items again when either changed, on a worker, with no undo step; other footage is not reloaded, and Reload Footage Changed on Disk does not govern this. A project that has just been opened reads its link items once, so a save made while EffectCraft was closed shows too. A link that could not be read (also one whose link file was away when the project opened) is tried again, after 6 s at first and then less often, up to once a minute. | |
 | Edit Original in FilmCraft | With a linked footage item or layer selected: opens the sequence's project in FilmCraft. | `link.editOriginal {item?}` |
 | Hand a composition to FilmCraft | File ▸ Craft Link ▸ Export Composition Link… writes a `.craftlink` file for the composition (by default into the folder `Craft Link` beside the project file), which FilmCraft imports as footage. The project must be saved first. | `link.exportLinkFile {comp?, path?}` |
 
@@ -368,11 +368,16 @@ composition or sequence. To change it, open it in its own app (Edit Original) an
 
 - **A change shows at a save, not before.** The helper reads the project file. What is edited but
   not saved in the other app is not in the file, so it is not in the picture.
+- **Footage replaced on disk shows without a save.** For a frame or audio answer the EffectCraft
+  helper looks at the project's footage, at most once a second: a replaced file, or a saved linked
+  FilmCraft project, shows within about a second, without saving the `.ecproj`. The frame's stamp
+  is still the `.ecproj`'s, so frames the other app already keeps are not asked for again.
 - **Nothing is pushed.** The helper only answers. The client learns about a save from the stamp of
   the next answer (or by looking at the file itself), then drops its old frames.
 - **A file caught in the middle of a save.** A project that cannot be read at that moment is tried
   again for up to 2 s. After that the last good project is used and its old stamp is returned, so
-  the next request tries again.
+  the next request tries again. EffectCraft stores neither a picture nor conformed sound of such an
+  answer on disk.
 - **A project file over 1 GiB is not read** by the EffectCraft helper.
 - **One helper, one frame at a time.** Requests to one app are answered in order by one process.
   A slow composition makes every linked item of that app wait, and playback of a heavy composition
@@ -387,14 +392,18 @@ composition or sequence. To change it, open it in its own app (Edit Original) an
   from the saved file. Showing unsaved work is not built and not promised; there is only a design
   note.
 - **Timeouts.** A frame that takes longer than 120 s ends the helper (see the table above). A
-  timeout or a helper failure is not kept as a problem of the footage: a later request asks again,
-  and a render that needed the picture meanwhile fails. A damaged link file, a missing sequence or
-  project, and two applications with different Craft Link versions are shown as the footage's
-  problem.
+  timeout or a helper failure is not a lasting problem of the footage: it is asked again, and what
+  was made without the picture meanwhile is not kept in the layer or disk cache. The preview does
+  not wait. An export waits out the pause and asks once more, for picture and for sound; if that
+  fails too, the item ends as Failed with the helper's reason, also when missing files are allowed
+  (a stopped render stops waiting at once). While a link does not open, the footage says why (FilmCraft was not found, has no
+  Craft Link or refused the project) until an open succeeds. A damaged link file, a missing
+  sequence or project, and two applications with different Craft Link versions are shown as the
+  footage's problem; a linked project that is missing follows the missing-footage rule.
 - **A linked sequence keeps the size, frame rate and length it had when the link was opened** in
   EffectCraft. The item asks for frames under the project file's newest stamp, so its own frames
-  follow a save; a new length or size arrives when the item is reloaded (the reload on save: see
-  "See a change" above, not proven yet).
+  follow a save; a new length or size arrives when the item is read again (on a save: see "See a
+  change" above, not proven with the real applications yet).
   EffectCraft keeps at most 256 MiB of frames per linked sequence.
 - **Both apps must have Craft Link.** A build without it does not answer `hello`.
 - **Paths are local.** The helper opens the path it is given, on the same machine.
