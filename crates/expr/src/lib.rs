@@ -96,6 +96,18 @@ impl ExprHost for Expressions {
         Some(runtime::FAULTS.with(|n| n.get()))
     }
 
+    fn nesting(&self) -> usize {
+        FRAMES.with(|f| f.borrow().len())
+    }
+
+    fn nesting_limit(&self) -> usize {
+        MAX_DEPTH
+    }
+
+    fn swap_deepest_nesting(&self, deepest: usize) -> usize {
+        runtime::DEEPEST.with(|d| d.replace(deepest))
+    }
+
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
         let Some(e) = prop.expr.as_ref().filter(|_| prop.has_expression()) else {
             let v = prop.value_at(layer.layer_time(ctx.time)).components();
@@ -239,6 +251,7 @@ fn run_expression(
         frame.memo.insert(req, r);
     }
     FRAMES.with(|f| f.borrow_mut().push(frame));
+    runtime::DEEPEST.with(|d| d.set(d.get().max(depth + 1)));
     let _guard = FrameGuard;
     for _ in 0..MAX_PASSES {
         budget_left()?;

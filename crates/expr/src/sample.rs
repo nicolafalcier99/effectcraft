@@ -7,7 +7,8 @@
 //! are cached per thread for the frame, so many expressions sampling the same layer at the same
 //! time render it once. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
-//! expressions sample footage lists that footage too (#3184).
+//! expressions sample footage lists that footage too (#3184). A buffer rendered while the footage
+//! was called off, or lacking a picture it needs, is used once and not cached.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -42,6 +43,8 @@ struct Entry {
     /// The nesting depth it was rendered at, when an expression failed or was cut at the depth
     /// limit while rendering it: at another depth it can come out differently.
     cut_at: Option<usize>,
+    /// How many levels of expressions rendering it stacked on the one that sampled.
+    levels: usize,
 }
 
 thread_local! {
@@ -85,11 +88,15 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
             log.note_all(files);
         }
     };
+    let running = crate::runtime::FRAMES.with(|f| f.borrow().len());
+    let deepest = &crate::runtime::DEEPEST;
     if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).filter(|e| e.cut_at.is_none_or(|at| at == depth)).cloned()) {
         note(&hit.files);
         if hit.cut_at.is_some() {
             crate::fault();
         }
+        // A frame memo counts the levels a value needed, buffers from this cache included.
+        deepest.with(|d| d.set(d.get().max(running.saturating_add(hit.levels))));
         return hit.out;
     }
     let faults = || crate::runtime::FAULTS.with(|n| n.get());
@@ -108,6 +115,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     r.expr = ctx.expr;
     r.reads = Some(&log);
     let ectx = r.eval_ctx(comp, Tick::from_seconds_f64(t))?;
+    let outer = deepest.with(|d| d.replace(running));
     let out = if post {
         r.layer_content(&ectx, layer).map(|b| {
             let mapping = if ectx.effects_in_comp(layer) {
@@ -124,15 +132,22 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     } else {
         r.layer_source(&ectx, layer).map(|b| Sampled { img: Arc::new(b.img), offset: b.offset, scale: b.scale, mapping: Mat3::IDENTITY })
     };
+    let reached = deepest.with(|d| d.get());
+    deepest.with(|d| d.set(reached.max(outer)));
     let files = Arc::new(log.into_files());
     note(&files);
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= MAX_CACHE {
-            c.clear();
-        }
-        c.insert(key, Entry { out: out.clone(), files, cut_at: (faults() != before).then_some(depth) });
-    });
+    // Called-off reads come back empty, often with no file noted: the next good render at this
+    // time must not find what was made of them.
+    if !footage.called_off() && !files.is_partial() {
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= MAX_CACHE {
+                c.clear();
+            }
+            let cut_at = (faults() != before).then_some(depth);
+            c.insert(key, Entry { out: out.clone(), files, cut_at, levels: reached.saturating_sub(running) });
+        });
+    }
     out
 }
 

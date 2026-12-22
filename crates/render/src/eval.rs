@@ -29,6 +29,21 @@ pub trait ExprHost: Send + Sync {
     fn faults(&self) -> Option<u64> {
         None
     }
+    /// How many expressions are running one inside another on this thread, for a host that
+    /// limits that ([`Self::nesting_limit`]). A host that wraps another passes this,
+    /// [`Self::nesting_limit`] and [`Self::swap_deepest_nesting`] on.
+    fn nesting(&self) -> usize {
+        0
+    }
+    /// The most expressions that may run one inside another. An expression past it fails.
+    fn nesting_limit(&self) -> usize {
+        usize::MAX
+    }
+    /// Replace the deepest [`Self::nesting`] reached on this thread with `deepest`, returning
+    /// what it was. A frame memo measures with it how many levels a value needed.
+    fn swap_deepest_nesting(&self, _deepest: usize) -> usize {
+        0
+    }
     /// Evaluate a text Expression Selector's Amount expression (on `prop`) for one unit:
     /// `textIndex` (1-based), `textTotal` and `selectorValue` (percent, per dimension) are
     /// defined. Returns the amount in percent per dimension.
