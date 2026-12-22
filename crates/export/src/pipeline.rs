@@ -296,7 +296,10 @@ impl Beside {
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
-    pub vector_failure: std::sync::OnceLock<String>,
+    pub vector_failure: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// The job's footage with its rule for linked footage, which the renders expressions make
+    /// follow too. Its failure is [`Cx::vector_failure`].
+    linked_source: effectcraft_render::RuledFootage<'a>,
     pub job: &'a Job<'a>,
     pub project: Project,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
@@ -445,8 +448,11 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        let vector_failure: std::sync::Arc<std::sync::OnceLock<String>> = Default::default();
+        let linked_source = effectcraft_render::RuledFootage { inner: job.footage, failure: vector_failure.clone(), stop: job.options.stop };
         let cx = Cx {
-            vector_failure: Default::default(),
+            vector_failure,
+            linked_source,
             job,
             project,
             caches,
@@ -599,7 +605,7 @@ impl<'a> Cx<'a> {
 
     /// The job's rule for linked footage, strict or not: its failure is the job's.
     pub(crate) fn linked_reads(&self) -> effectcraft_render::LinkedReads<'_> {
-        effectcraft_render::LinkedReads { failure: &self.vector_failure, stop: self.job.options.stop }
+        self.linked_source.rule()
     }
 
     /// [`Cx::renderer`] on compositor `on`, with that compositor's layer cache.
@@ -629,8 +635,7 @@ impl<'a> Cx<'a> {
             skip_hdr_step: self.job.output.format == effectcraft_project::render_queue::OutputFormat::ExrSequence,
             proxy: s.proxy_use,
         };
-        let mut r = Renderer::new(&self.project, self.job.footage, opts);
-        r.linked = Some(self.linked_reads());
+        let mut r = Renderer::new(&self.project, &self.linked_source, opts);
         if self.job.options.strict_footage {
             r.vector_failure = Some(&self.vector_failure);
         }

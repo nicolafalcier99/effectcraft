@@ -335,6 +335,10 @@ fn deinterleave(buf: &[f32], channels: usize) -> Vec<Vec<f32>> {
 pub(crate) fn mix(cx: &Cx, start: effectcraft_time::Tick, n: usize, sr: u32) -> Result<Vec<f32>> {
     let st = effectcraft_render::audio::try_mix_comp(&cx.project, cx.footage, cx.expr, cx.comp, (start, n), sr, cx.linked_reads())
         .map_err(ExportError::Unsupported)?;
+    // A stopped wait for linked sound leaves silence and no failure: no file is finished of it.
+    if cx.linked_reads().stopped() {
+        return Err(ExportError::Cancelled);
+    }
     Ok(if cx.output.audio_channels == 1 { st.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect() } else { st })
 }
 

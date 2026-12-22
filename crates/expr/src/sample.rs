@@ -5,7 +5,8 @@
 //! `postEffect = true`, the bare source otherwise. Points and radii use layer space. Post-effect
 //! shape queries map to the placed composition pixels. Buffers
 //! are cached per thread for the frame, so many expressions sampling the same layer at the same
-//! time render it once. The source files a sampled render reads are kept with its buffer and
+//! time render it once, until a source forgets a file. An export's rule for linked footage comes
+//! with the footage source. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
 //! expressions sample footage lists that footage too (#3184). A buffer rendered while the footage
 //! was called off, or lacking a picture it needs, is used once and not cached.
@@ -32,7 +33,9 @@ struct Sampled {
     mapping: Mat3,
 }
 
-type Key = (usize, u64, u64, u64, bool, u64);
+/// Project, comp, layer, time, post, the layer's definition, and the footage generation: a save
+/// that changes only pictures leaves the rest as it was.
+type Key = (usize, u64, u64, u64, bool, u64, u64);
 
 /// A sampled buffer (`None`: the layer draws nothing) as the cache keeps it.
 #[derive(Clone)]
@@ -82,7 +85,15 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
         crate::fault();
         return None;
     }
-    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
+    let key: Key = (
+        ctx.project as *const _ as usize,
+        comp.0,
+        layer.id.0,
+        t.to_bits(),
+        post,
+        fingerprint(ctx, comp, layer, post),
+        effectcraft_render::footage_generation(),
+    );
     let note = |files: &ReadFiles| {
         if let Some(log) = ctx.reads {
             log.note_all(files);
@@ -137,8 +148,10 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     let files = Arc::new(log.into_files());
     note(&files);
     // Called-off reads come back empty, often with no file noted: the next good render at this
-    // time must not find what was made of them.
-    if !footage.called_off() && !files.is_partial() {
+    // time must not find what was made of them. So do an export's linked reads once it fails or
+    // is stopped.
+    let lost = footage.linked_reads().is_some_and(|linked| linked.failure.get().is_some() || linked.stopped());
+    if !footage.called_off() && !files.is_partial() && !lost {
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() >= MAX_CACHE {

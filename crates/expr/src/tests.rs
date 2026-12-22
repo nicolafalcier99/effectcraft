@@ -2710,3 +2710,96 @@ fn a_frame_memo_cuts_a_long_chain_of_expressions_where_it_is_cut_without_one() {
         assert_eq!(order.map(opacity), want, "and again, remembered");
     }
 }
+
+/// A project of [`fx`] with a hidden layer "Clip" showing a linked sequence, and A's opacity set
+/// from what `sampleImage` reads of it.
+fn sampled_link() -> Fx {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let footage = effectcraft_project::Footage {
+        path: "/nowhere/cut.craftlink".into(),
+        width: 8,
+        height: 8,
+        has_video: true,
+        frame_rate: FrameRate::FPS_30,
+        ..Default::default()
+    };
+    let item = f.p.add_item("Clip", Label::Aqua, None, ItemKind::Footage(footage));
+    let mut clip = build::layer(&mut f.p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
+    clip.switches.video = false;
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    f.set_expr(f.a, OPA, "thisComp.layer(\"Clip\").sampleImage([4, 4])[0] * 100");
+    f
+}
+
+/// A layer only `sampleImage` reads is read under the job's rule for linked footage: asked again
+/// after one failure, and the job's failure after two.
+#[test]
+fn a_linked_layer_only_sample_image_reads_follows_the_jobs_rule() {
+    use effectcraft_render::reads::ReadLog;
+    use effectcraft_render::{FootageSource, RuledFootage, note_link_failure};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    /// A white picture whose first `.0` reads are not answered.
+    struct Unanswered(AtomicUsize);
+    impl FootageSource for Unanswered {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            if self.0.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                note_link_failure("FilmCraft did not answer", std::time::Duration::from_millis(5));
+                return None;
+            }
+            Some(Arc::new(effectcraft_render::Image::filled(f.width, f.height, [1.0; 4])))
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    let f = sampled_link();
+    let c = f.p.comp(f.cid).unwrap();
+    let layer = c.layer(f.a).unwrap();
+    let opacity = layer.props.prop(OPA).unwrap();
+    // (a time each: sampled buffers are cached per time)
+    for (seconds, unanswered, fails) in [(0.0, 1, false), (1.0, usize::MAX, true)] {
+        let source = Unanswered(unanswered.into());
+        let ruled = RuledFootage { inner: &source, failure: Default::default(), stop: None };
+        let ctx = EvalCtx { expr: Some(&Expressions), footage: Some(&ruled), ..EvalCtx::new(&f.p, f.cid, c, secs(seconds)) };
+        let got = ctx.value(layer, opacity).as_f64();
+        assert_eq!(ruled.failure.get().is_some(), fails, "{:?}", ruled.failure.get());
+        assert!(fails || got > 99.0, "the second answer gives the colour: {got}");
+    }
+}
+
+/// A save that changes only pictures leaves the project as it was: a sample taken before the
+/// source forgot the file is not the answer any more.
+#[test]
+fn sample_image_reads_a_picture_again_after_the_source_forgot_its_file() {
+    use effectcraft_render::reads::ReadLog;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    /// A grey picture at `.0` percent.
+    struct Grey(AtomicU8);
+    impl effectcraft_render::FootageSource for Grey {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            let v = f32::from(self.0.load(SeqCst)) / 100.0;
+            Some(Arc::new(effectcraft_render::Image::filled(f.width, f.height, [v, v, v, 1.0])))
+        }
+        fn forget(&self, _: &str) {
+            effectcraft_render::note_footage_forgotten();
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    use effectcraft_render::FootageSource as _;
+    let f = sampled_link();
+    let c = f.p.comp(f.cid).unwrap();
+    let layer = c.layer(f.a).unwrap();
+    let opacity = layer.props.prop(OPA).unwrap();
+    let source = Grey(AtomicU8::new(100));
+    let ctx = EvalCtx { expr: Some(&Expressions), footage: Some(&source), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let before = ctx.value(layer, opacity).as_f64();
+    source.0.store(0, SeqCst);
+    source.forget("/nowhere/cut.craftlink");
+    let after = ctx.value(layer, opacity).as_f64();
+    assert!(before > 99.0 && after < 1.0, "the new picture is read: {before} then {after}");
+}

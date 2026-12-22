@@ -266,7 +266,7 @@ impl<'a> Renderer<'a> {
             cache: None,
             reads: None,
             vector_failure: None,
-            linked: None,
+            linked: footage.linked_reads(),
             profile: None,
             accel: None,
             depth: 0,

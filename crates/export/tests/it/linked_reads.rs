@@ -2,12 +2,12 @@
 //! one that keeps failing fails the job, also when it may render without missing files.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::*;
-use effectcraft_export::{Job, JobOptions, Sink, export};
+use effectcraft_export::{ExportError, Job, JobOptions, Sink, export};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_raster::Image;
@@ -45,6 +45,12 @@ fn run(source: &Linked, format: OutputFormat, path: &str) -> Result<(), String> 
 
 /// [`run`]; with `spectrum`, a solid above the item draws its sound with Audio Spectrum.
 fn export_comp(source: &Linked, format: OutputFormat, path: &str, spectrum: bool) -> Result<(), String> {
+    let sink: Box<Sink> = Box::new(|_: &str, _: Vec<u8>| {});
+    export_to(source, format, path, spectrum, None, &sink).map_err(|e| e.to_string())
+}
+
+/// [`export_comp`] of any source, with a stop flag and where finished files go.
+fn export_to(source: &dyn FootageSource, format: OutputFormat, path: &str, spectrum: bool, stop: Option<&AtomicBool>, sink: &Sink) -> Result<(), ExportError> {
     let mut p = Project::default();
     let mut comp = Comp::new(16, 16, FrameRate::new(10, 1), Tick::from_seconds_f64(0.5));
     let footage = Footage {
@@ -75,7 +81,6 @@ fn export_comp(source: &Linked, format: OutputFormat, path: &str, spectrum: bool
         comp.layers.insert(0, top);
     }
     let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    let sink: Box<Sink> = Box::new(|_: &str, _: Vec<u8>| {});
     let settings = RenderSettings::default();
     let output = OutputModule { format, ..Default::default() };
     let job = Job {
@@ -87,11 +92,11 @@ fn export_comp(source: &Linked, format: OutputFormat, path: &str, spectrum: bool
         settings: &settings,
         output: &output,
         path,
-        sink: Some(&*sink),
-        options: JobOptions::default(),
+        sink: Some(sink),
+        options: JobOptions { stop, ..Default::default() },
         nested_switches: true,
     };
-    export(&job, &mut |_| true).map(|_| ()).map_err(|e| e.to_string())
+    export(&job, &mut |_| true).map(|_| ())
 }
 
 #[test]
@@ -137,4 +142,31 @@ fn a_stopped_export_does_not_wait_for_a_linked_read() {
     );
     assert!(read.is_none() && failure.get().is_none());
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// Linked sound that is not answered, and the render is stopped while it is waited for.
+struct StoppedOnSound(AtomicBool);
+
+impl FootageSource for StoppedOnSound {
+    fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+        Some(Arc::new(Image::filled(16, 16, [0.0, 1.0, 0.0, 1.0])))
+    }
+
+    fn try_audio(&self, _: ItemId, _: &Footage, _: Tick, _: usize, _: u32) -> Result<Option<Vec<f32>>, String> {
+        self.0.store(true, Ordering::SeqCst);
+        note_link_failure("FilmCraft did not answer", Duration::from_secs(60));
+        Err("I/O error: FilmCraft did not answer".into())
+    }
+}
+
+#[test]
+fn a_movie_stopped_while_it_waits_for_linked_sound_is_not_finished() {
+    let source = StoppedOnSound(AtomicBool::new(false));
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let seen = finished.clone();
+    let sink: Box<Sink> = Box::new(move |name: &str, _: Vec<u8>| seen.lock().unwrap().push(name.to_string()));
+    // (5 frames: the sound is mixed after the last progress call)
+    let out = export_to(&source, OutputFormat::ProRes, "stopped.mov", false, Some(&source.0), &sink);
+    assert!(matches!(out, Err(ExportError::Cancelled)), "{out:?}");
+    assert!(finished.lock().unwrap().is_empty(), "{finished:?}");
 }

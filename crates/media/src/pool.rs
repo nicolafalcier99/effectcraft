@@ -1205,6 +1205,7 @@ impl MediaPool {
         c.forgets = c.forgets.wrapping_add(1);
         drop(c);
         crate::exr_planes::forget(path);
+        effectcraft_render::note_footage_forgotten();
     }
 
     /// Provide the contents of `path` from memory (used instead of the file system; web builds).
@@ -2734,6 +2735,11 @@ fn link_failed(path: &str, why: &str) {
         return;
     }
     reads::note_partial();
+    // A link that contains itself ends at the depth limit every time: nothing to wait for, and
+    // the picture without the innermost copy is the answer.
+    if why.contains("links are nested too deep") {
+        return;
+    }
     let pause = effectcraft_link::watch::project_of(file).and_then(|project| effectcraft_link::footage::pause_left(&project));
     let wait = pause.unwrap_or(std::time::Duration::from_millis(200)).saturating_add(std::time::Duration::from_millis(50));
     effectcraft_render::note_link_failure(why, wait);
@@ -4541,5 +4547,37 @@ mod tests {
             pool.inner.opened(&format!("/clips/{i}.mov").into(), false);
         }
         assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the movie, least recently used, stayed open");
+    }
+
+    #[test]
+    fn forgetting_a_file_changes_the_footage_generation() {
+        let before = effectcraft_render::footage_generation();
+        MediaPool::new().forget("/nowhere/changed.png");
+        assert_ne!(effectcraft_render::footage_generation(), before);
+    }
+
+    /// A link that contains itself ends at the depth limit every time: waiting for it or failing
+    /// every frame would help nobody. A helper that did not answer is waited for and fails.
+    #[test]
+    fn a_link_nested_too_deep_is_not_waited_for_or_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cut.fcproj"), "{}").unwrap();
+        let link = dir.path().join("cut.craftlink");
+        std::fs::write(&link, r#"{"craftLink":1,"app":"filmcraft","project":"cut.fcproj","target":"1","name":"Cut"}"#).unwrap();
+        let path = link.to_str().unwrap();
+        for (why, fails) in [("Craft Link: links are nested too deep (does a link contain itself?)", false), ("FilmCraft did not answer", true)] {
+            let failure = std::sync::OnceLock::new();
+            let rule = effectcraft_render::LinkedReads { failure: &failure, stop: None };
+            let read: Option<()> = rule.read(
+                path,
+                || false,
+                || {
+                    link_failed(path, why);
+                    None
+                },
+            );
+            assert!(read.is_none());
+            assert_eq!(failure.get().is_some(), fails, "{why}");
+        }
     }
 }
