@@ -221,6 +221,10 @@ mod on_unix {
     use std::sync::Once;
     use std::time::{Duration, Instant};
 
+    use craft_link::App;
+    use craft_link::client::{shared, shutdown_all};
+    use craft_link::locate::{env_var, set_override};
+
     use super::{Scratch, TARGET, client_for, fake_helper, note_once, open_target};
 
     static NO_PS: Once = Once::new();
@@ -288,6 +292,44 @@ mod on_unix {
         let second = running(&own).unwrap();
         assert_eq!(second.len(), 1, "one client runs one helper: {second:?}");
         assert_ne!(second, first, "a new process answers");
+    }
+
+    /// What the application does when it quits, with a helper that hangs on a request. (The only
+    /// test here that uses the shared clients: `shutdown_all` retires them for the whole process.)
+    #[test]
+    fn shutting_all_down_ends_a_busy_helper_and_starts_no_other() {
+        let Some(helper) = fake_helper() else { return };
+        // The environment variable wins over the override: never start what it names.
+        if std::env::var_os(env_var(App::Effectcraft)).is_some() {
+            return;
+        }
+        let scratch = Scratch::new("exit");
+        let project = scratch.project("a project");
+        let own = own_copy(&helper, &scratch);
+        // Held to the end: a client looks for its helper again at every start, and without the
+        // override it would start an application installed on this computer.
+        set_override(App::Effectcraft, Some(own.clone()));
+        let client = shared(App::Effectcraft).unwrap();
+        open_target(&client, &project);
+        let Some(live) = running(&own) else { return };
+        assert_eq!(live.len(), 1, "one client runs one helper: {live:?}");
+        // Stopped, the helper takes the request and never answers it.
+        let stopped = Command::new("kill").arg("-STOP").arg(live[0].to_string()).status().unwrap();
+        assert!(stopped.success(), "could not stop the helper");
+        let asking = {
+            let (client, project) = (client.clone(), project.clone());
+            std::thread::spawn(move || client.frame(&project, TARGET, 0, 0, false))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let quitting = Instant::now();
+        shutdown_all();
+        // Far below the time a request may take.
+        assert!(quitting.elapsed() < Duration::from_secs(20), "quitting waited for the request");
+        assert!(asking.join().unwrap().is_err(), "the request cannot have been answered");
+        assert!(ended(&own), "the busy helper outlived the shutdown");
+        assert!(client.hello().is_err(), "a request after the shutdown started a helper again");
+        assert!(running(&own).is_none_or(|pids| pids.is_empty()), "a helper is running after the shutdown");
+        set_override(App::Effectcraft, None);
     }
 
     #[test]

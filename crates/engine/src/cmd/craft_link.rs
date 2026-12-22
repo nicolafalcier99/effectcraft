@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
+use craft_link::proto::OPEN_TARGET_ENV;
 use craft_link::{App, LinkFile, Stamp, TargetInfo};
 use effectcraft_project::{ItemId, ItemKind, LayerSource};
 use serde_json::{Value, json};
@@ -379,16 +380,21 @@ pub(crate) fn selected_link(s: &Session) -> Option<(ItemId, PathBuf)> {
     of_layers.chain(s.state.project_selection.iter().copied()).find_map(|item| link_footage(s, item).map(|path| (item, path)))
 }
 
-/// Open `project` in the application `bundle`. Nothing of a link file reaches the program name:
-/// the bundle comes from [`craft_link::locate::app_bundle`], the project is one argument.
-fn open_in_app(bundle: &Path, project: &Path) -> std::result::Result<(), String> {
-    use std::process::{Command, Stdio};
-    let status = Command::new("/usr/bin/open")
-        .arg("-n")
-        .arg("-a")
-        .arg(bundle)
-        .arg("--args")
-        .arg(project)
+/// The command that opens `project` in the application `bundle` and names the sequence to show,
+/// `target`, in [`OPEN_TARGET_ENV`]. Always set, so that a value this application was itself
+/// started with is not passed on. Nothing of a link file reaches the program name: the bundle
+/// comes from [`craft_link::locate::app_bundle`]; the project and the target are one argument each.
+fn open_command(bundle: &Path, project: &Path, target: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.env(OPEN_TARGET_ENV, target);
+    command.arg("-n").arg("--env").arg(format!("{OPEN_TARGET_ENV}={target}")).arg("-a").arg(bundle).arg("--args").arg(project);
+    command
+}
+
+/// Run [`open_command`].
+fn open_in_app(bundle: &Path, project: &Path, target: &str) -> std::result::Result<(), String> {
+    use std::process::Stdio;
+    let status = open_command(bundle, project, target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -425,7 +431,7 @@ pub(crate) fn edit_original(s: &mut Session, p: &Value) -> Result<Value> {
         let name = app.display_name();
         EngineError::Other(format!("{name} was not found on this computer, so Edit Original cannot open it; open {shown} in {name} yourself"))
     })?;
-    open_in_app(&bundle, &project).map_err(EngineError::Other)?;
+    open_in_app(&bundle, &project, &link.target).map_err(EngineError::Other)?;
     s.toast(format!("Opening {} in {}", file_name(&project), app.display_name()));
     Ok(json!({
         "item": item.0,
@@ -673,7 +679,23 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
+
+    /// Built only, never run: nothing is started.
+    #[test]
+    fn edit_original_names_the_linked_sequence_to_the_other_application() {
+        let project = Path::new("/films/film.fcproj");
+        let command = open_command(Path::new("/Applications/Other.app"), project, "seq-7");
+        let set = command.get_envs().find(|(name, _)| *name == OsStr::new(OPEN_TARGET_ENV)).and_then(|(_, value)| value);
+        assert_eq!(set, Some(OsStr::new("seq-7")), "replaces whatever this application inherited");
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        // Everything after `--args` goes to the application, not to `open`.
+        let rest = args.iter().position(|a| a == "--args").expect("--args");
+        assert!(args[..rest].contains(&format!("{OPEN_TARGET_ENV}=seq-7")), "{args:?}");
+        assert_eq!(args[rest + 1..], [project.to_string_lossy().into_owned()]);
+    }
 
     fn target(id: &str, name: &str) -> TargetInfo {
         TargetInfo {

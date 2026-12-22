@@ -4,7 +4,8 @@
 //!
 //! The host only passes requests on. [`ProjectCache`] holds the open projects and reads a project
 //! again when its file changed, so every request asks the cache first and a save in EffectCraft
-//! shows in the next frame without the client asking for `open`.
+//! shows in the next frame without the client asking for `open`. Frame and audio requests also
+//! have the project's footage looked at ([`crate::project_cache::Loaded::refresh_footage`]).
 
 use std::io::Write;
 use std::path::Path;
@@ -120,10 +121,11 @@ impl LinkHost for EffectCraftHost {
         let started = std::time::Instant::now();
         let project = absolute(project)?;
         let loaded = self.cache.get(project)?;
+        loaded.refresh_footage();
         let project_ms = ms(started.elapsed());
         // No frame cache here (lead, 02:50): FilmCraft keeps the frames it got (512 MiB), and a
-        // comp holding linked FilmCraft footage changes with THAT project's saves, which this
-        // project's stamp does not see.
+        // comp's footage changes with saves this project's stamp does not see. What the session
+        // itself keeps of footage is dropped by `refresh_footage`.
         let answer = frame::frame_timed(loaded, target, frame, max_side, transparent);
         match answer {
             Ok((f, stages)) => {
@@ -143,6 +145,7 @@ impl LinkHost for EffectCraftHost {
 
     fn audio(&mut self, project: &Path, target: &str, start: i64, frames: u32, sample_rate: u32) -> Result<AudioData, LinkError> {
         let loaded = self.cache.get(absolute(project)?)?;
+        loaded.refresh_footage();
         audio::audio(loaded, target, start, frames, sample_rate)
     }
 
@@ -154,6 +157,13 @@ impl LinkHost for EffectCraftHost {
     fn close(&mut self, project: &Path) {
         self.cache.close(project);
     }
+}
+
+/// End the helpers this process started to show links (FilmCraft, for a linked sequence), at the
+/// exit of the application: it does not wait for a request in progress, and no helper is started
+/// afterwards. A helper that does not end in time is killed.
+pub fn stop_link_helpers() {
+    craft_link::client::shutdown_all();
 }
 
 /// Serve link requests on standard input and output until the client says `quit` or closes the
@@ -169,7 +179,7 @@ pub fn serve() -> std::io::Result<()> {
     drop(host);
     // What this process started must not outlive it: the helpers of links inside the served
     // projects (a FilmCraft sequence in a composition), and external effect helpers.
-    craft_link::client::shutdown_all();
+    stop_link_helpers();
     effectcraft_host::stop_helpers();
     match served {
         // The client went away without `quit` (it was closed or it stopped this helper): the

@@ -11,19 +11,28 @@
 //! when it changed, so a save in EffectCraft shows without the client asking for `open` again. A
 //! file that cannot be read at that moment (it is being written, or it is briefly not there) is
 //! tried again for up to [`RETRY_FOR`]; after that the last good load is kept, with its old stamp.
+//!
+//! The files a project reads change without the project being saved: a picture replaced, a movie
+//! exported again, a linked FilmCraft project saved. [`Loaded::refresh_footage`] looks at them, at
+//! most once every [`FOOTAGE_CHECK_EVERY`], and lets go of what was made from a changed one.
+//! Nothing is written, and the stamp of the answers stays the project file's.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use craft_link::linkfile::stamp_of;
-use craft_link::{LinkError, Stamp};
+use craft_link::linkfile::{is_link_file, stamp_of};
+use craft_link::{App, LinkError, LinkFile, Stamp};
 use effectcraft_engine::Session;
+use effectcraft_engine::project::ItemKind;
 use serde_json::json;
 
 /// How many projects stay loaded. One more drops the project used longest ago.
 pub const MAX_PROJECTS: usize = 4;
 /// How long a project file that cannot be read is tried again before giving up.
 pub const RETRY_FOR: Duration = Duration::from_secs(2);
+/// How often, at most, the files a loaded project reads are looked at.
+pub const FOOTAGE_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// A larger file is not read: no project is this large, and the helper reads whatever path a
 /// request names.
 pub const MAX_PROJECT_BYTES: u64 = 1 << 30;
@@ -38,6 +47,96 @@ pub struct Loaded {
     /// The session holding the project: the same kind the command line tool renders with
     /// (`effectcraft_host::headless_session`, what `Backend::headless` takes).
     pub session: Session,
+    /// What was last seen of the files the engine's own footage check leaves out.
+    seen: Seen,
+}
+
+/// The last look at a loaded project's files. The engine keeps the stamps of the footage files
+/// itself ([`Session::footage_stamps`]).
+#[derive(Default)]
+struct Seen {
+    at: Option<Instant>,
+    /// By link file: the stamp of the FilmCraft project it shows.
+    links: HashMap<String, Option<Stamp>>,
+    /// By file of an enabled proxy.
+    proxies: HashMap<String, Option<(u64, u128)>>,
+}
+
+/// Remember `now` as the stamp of `path` and say whether it is another one than before. A file
+/// seen for the first time is only remembered; one that is away for a moment keeps its stamp.
+fn moved<T: Copy + PartialEq>(seen: &mut HashMap<String, Option<T>>, path: &str, now: Option<T>) -> bool {
+    let old = seen.get(path).copied();
+    if old.is_none() || now.is_some() {
+        seen.insert(path.to_string(), now);
+    }
+    old.is_some_and(|old| now.is_some() && now != old)
+}
+
+/// The stamp of the FilmCraft project the link file at `link_file` shows; `None` when there is
+/// none to look at (only a regular file named as a project is one, as the showing side decides).
+fn linked_project_stamp(link_file: &Path) -> Option<Stamp> {
+    let link = LinkFile::read(link_file).ok()?;
+    if link.app != App::Filmcraft {
+        return None;
+    }
+    let project = link.project_path(link_file);
+    let named = project.extension().is_some_and(|x| x.eq_ignore_ascii_case(App::Filmcraft.project_extension()));
+    if named && project.is_file() { stamp_of(&project) } else { None }
+}
+
+impl Loaded {
+    /// Look at the files the project reads, unless that was done less than
+    /// [`FOOTAGE_CHECK_EVERY`] ago: footage that changed is read again, and what was decoded and
+    /// drawn from it is dropped, so the next render shows the files as they are now.
+    pub fn refresh_footage(&mut self) {
+        if self.seen.at.is_none_or(|at| at.elapsed() >= FOOTAGE_CHECK_EVERY) {
+            self.look();
+        }
+    }
+
+    /// The look of [`Loaded::refresh_footage`]. The first one of a file only remembers it.
+    fn look(&mut self) {
+        let session = &mut self.session;
+        // Footage files (and ones that went away or came back): the engine's own check.
+        let has_footage = session.project.items.values().any(|i| i.proxy.is_some() || matches!(i.kind, ItemKind::Footage(_)));
+        if has_footage && let Err(e) = session.execute_checked("footage.reloadChanged", json!({})) {
+            log::warn!("Craft Link: the footage could not be checked: {e}");
+        }
+
+        // What that check does not look at: the project behind a link file, and proxies.
+        let mut links = Vec::new();
+        let mut proxies = Vec::new();
+        for item in session.project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind
+                && !f.missing
+                && is_link_file(Path::new(&f.path))
+            {
+                links.push(f.path.clone());
+            }
+            if let Some(p) = item.proxy.as_deref().filter(|p| p.enabled && !p.footage.missing) {
+                proxies.push(p.footage.path.clone());
+            }
+        }
+        links.retain(|path| moved(&mut self.seen.links, path, linked_project_stamp(Path::new(path))));
+        proxies.retain(|path| moved(&mut self.seen.proxies, path, session.services.stamp(path)));
+        if !links.is_empty() {
+            // Size and length of the sequence may be other ones now.
+            if let Err(e) = effectcraft_engine::footage_reload::reload_links(session, &links) {
+                log::warn!("Craft Link: a linked sequence could not be read again: {e}");
+            }
+        }
+        if !links.is_empty() || !proxies.is_empty() {
+            // Also for an item that could not be read now: its old pictures are of another save.
+            for path in links.iter().chain(&proxies) {
+                session.footage.forget(path);
+            }
+            session.layer_cache.clear();
+        }
+        // Nobody shows this session's notices or replays its commands.
+        session.drain_events();
+        session.journal.clear();
+        self.seen.at = Some(Instant::now());
+    }
 }
 
 /// What is done to every new session before its project is read (attach the GPU compositor).
@@ -215,7 +314,10 @@ impl ProjectCache {
             match attempt(&mut session, project) {
                 Ok(stamp) => {
                     self.refused = None;
-                    return Ok(Entry { path: project.to_path_buf(), loaded: Loaded { stamp, session }, gave_up: None });
+                    let mut loaded = Loaded { stamp, session, seen: Seen::default() };
+                    // The files as they are when the project is loaded.
+                    loaded.look();
+                    return Ok(Entry { path: project.to_path_buf(), loaded, gave_up: None });
                 }
                 Err(failed) => {
                     // With nothing loaded to show meanwhile, a file that is gone is not waited for.
@@ -245,6 +347,8 @@ impl ProjectCache {
         // and it starts no footage check of its own.
         s.config = None;
         s.check_footage_on_open = false;
+        // A sequence exported again counts as changed footage too (`Loaded::refresh_footage`).
+        s.prefs.import.auto_reload_footage = "all".into();
         s
     }
 }
@@ -302,6 +406,8 @@ fn reload(entry: &mut Entry, wait: Duration) {
             Ok(stamp) => {
                 entry.loaded.stamp = stamp;
                 entry.gave_up = None;
+                // The files the new save names.
+                entry.loaded.look();
                 return;
             }
             Err(failed) => {

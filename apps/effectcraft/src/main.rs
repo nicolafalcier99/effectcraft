@@ -894,6 +894,8 @@ impl eframe::App for Desktop {
             let shown = self.unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed);
             nightly_session::finish_once(&self.nightly_session, shown);
             effectcraft_host::stop_helpers();
+            // And the FilmCraft helper of linked sequences: it lives in a static, never dropped.
+            effectcraft_link_host::host::stop_link_helpers();
             if let Some((file, token)) = &self.control_token_file {
                 craft_control::auth::remove_token_file(file, token);
             }

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -92,6 +92,8 @@ pub struct LinkClient {
     child: Mutex<Option<Child>>,
     /// Counts shutdowns: a request that sees it change does not start the helper again.
     stops: AtomicU64,
+    /// Set by [`shutdown_all`]: the process is ending, no helper is started again.
+    retired: AtomicBool,
 }
 
 impl LinkClient {
@@ -107,7 +109,7 @@ impl LinkClient {
     }
 
     fn build(app: App, helper: Option<Helper>) -> Self {
-        Self { app, helper, turn: Mutex::new(Turn::default()), child: Mutex::new(None), stops: AtomicU64::new(0) }
+        Self { app, helper, turn: Mutex::new(Turn::default()), child: Mutex::new(None), stops: AtomicU64::new(0), retired: AtomicBool::new(false) }
     }
 
     /// The application this client asks (the one that serves the projects).
@@ -300,6 +302,9 @@ impl LinkClient {
     /// Start the helper process and its two threads, and check its `hello`.
     fn start(&self, hello_id: u64, stops: u64) -> Result<Conn, LinkError> {
         let name = self.app.display_name();
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(shut_down());
+        }
         let depth = link_depth();
         if depth >= MAX_DEPTH {
             return Err(LinkError::Remote("Craft Link: links are nested too deep (does a link contain itself?)".into()));
@@ -399,12 +404,16 @@ pub fn shared(app: App) -> Result<Arc<LinkClient>, LinkError> {
     Ok(client)
 }
 
-/// End every shared client's helper. Call at application exit, and in a helper after its serve
-/// loop ends (it may have started a helper of its own).
+/// End every shared client's helper, and let none of those clients start one again. Call at
+/// application exit, and in a helper after its serve loop ends (it may have started a helper of
+/// its own). Does not wait for a request in progress: the helper is killed under it. An idle one
+/// is asked to quit and killed when it has not ended within a moment.
 pub fn shutdown_all() {
     let Some(map) = SHARED.get() else { return };
     let clients: Vec<Arc<LinkClient>> = lock(map).values().cloned().collect();
     for client in clients {
+        // First: a request waiting for its turn must not start the helper that is ended here.
+        client.retired.store(true, Ordering::SeqCst);
         client.shutdown();
     }
 }
