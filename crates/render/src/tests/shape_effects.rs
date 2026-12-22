@@ -457,14 +457,7 @@ fn paired_sample_count(project: &Project, comp_id: ItemId, time: Tick) -> usize 
     let collapsed = renderer.collapsed(&ctx, precomp).unwrap();
     let (nested, at) = renderer.collapse_into(&ctx, precomp, &collapsed, 1.0).unwrap();
     assert!(nested.paired_effect_motion(&at, &at.comp.layers[0]));
-    let mut count = 0;
-    nested
-        .sample_paired_effect_motion(&at, &at.comp.layers[0], |_, _, _| {
-            count += 1;
-            Some(())
-        })
-        .unwrap();
-    count
+    nested.paired_motion(&at, &at.comp.layers[0]).unwrap().samples()
 }
 
 /// A two-sample preference is a minimum, not permission to omit the fast child's interior trail.
@@ -670,5 +663,31 @@ fn shape_effect_key_geometry_matches_the_built_motion_blur_window() {
         let planned = renderer.effect_source_times(&ctx, layer).unwrap();
         assert_eq!(planned, actual, "paint geometry and built source must select identical shutter times, animated size={animated_size}");
         assert_eq!(crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.replace(0)), 0);
+    }
+}
+
+/// Past the sample limit the pictures of a paired move land apart; they are spread along the net
+/// move into one streak, in a mode that composites over and in one that reads what is below.
+#[test]
+fn collapsed_shape_effect_motion_past_the_sample_limit_is_one_smear() {
+    for mode in [effectcraft_color::BlendMode::Normal, effectcraft_color::BlendMode::Add] {
+        let (mut project, comp_id, time) = paired_motion_scene(1.0);
+        let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+        let half = Tick::from_seconds_f64(0.5 / 30.0);
+        let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+        let inner = project.comp_mut(inner_id).unwrap();
+        inner.motion_blur_samples = 2;
+        let shape = &mut inner.layers[0];
+        shape.blend_mode = mode;
+        shape.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([5.0, 100.0, 100.0]);
+        shape.props.prop_mut("transform/position").unwrap().keys = keys(20.0, 180.0, 50.0);
+        let outer = project.comp_mut(comp_id).unwrap();
+        outer.motion_blur_samples = 2;
+        outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(4.0, -4.0, 0.0);
+        let image = render_frame(&project, comp_id, time, 1.0);
+        for x in 30..170 {
+            assert!(image.get(x, 50)[3] > 0.005, "{mode:?}: separate copies, a hole at {x}");
+        }
+        assert!((0..200).all(|x| image.get(x, 5)[3] < 1e-4), "{mode:?}: nothing off the path");
     }
 }

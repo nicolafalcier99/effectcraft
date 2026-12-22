@@ -33,9 +33,19 @@ struct Sampled {
 
 type Key = (usize, u64, u64, u64, bool, u64);
 
+/// A sampled buffer (`None`: the layer draws nothing) as the cache keeps it.
+#[derive(Clone)]
+struct Entry {
+    out: Option<Sampled>,
+    /// The source files it was made of.
+    files: Arc<ReadFiles>,
+    /// The nesting depth it was rendered at, when an expression failed or was cut at the depth
+    /// limit while rendering it: at another depth it can come out differently.
+    cut_at: Option<usize>,
+}
+
 thread_local! {
-    /// The sampled buffers and the source files each was made of.
-    static CACHE: RefCell<HashMap<Key, (Option<Sampled>, Arc<ReadFiles>)>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<Key, Entry>> = RefCell::new(HashMap::new());
     /// Nested sampleImage renders (a sampled layer whose expressions sample again).
     static DEPTH: RefCell<usize> = const { RefCell::new(0) };
 }
@@ -61,10 +71,12 @@ fn fingerprint(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool) -> u64 {
 }
 
 /// Renders `layer` of `comp` at time `t` for an expression sample, before or after effects as `post` says.
-/// Returns `None` once the nesting depth limit is reached.
+/// Returns `None` once the nesting depth limit is reached, counted as a failure
+/// (`ExprHost::faults`): what reads the transparent stand-in is not the same for every reader.
 fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Option<Sampled> {
     let depth = DEPTH.with(|d| *d.borrow());
     if depth >= MAX_DEPTH {
+        crate::fault();
         return None;
     }
     let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
@@ -73,10 +85,15 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
             log.note_all(files);
         }
     };
-    if let Some((hit, files)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        note(&files);
-        return hit;
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).filter(|e| e.cut_at.is_none_or(|at| at == depth)).cloned()) {
+        note(&hit.files);
+        if hit.cut_at.is_some() {
+            crate::fault();
+        }
+        return hit.out;
     }
+    let faults = || crate::runtime::FAULTS.with(|n| n.get());
+    let before = faults();
     DEPTH.with(|d| *d.borrow_mut() += 1);
     struct Pop;
     impl Drop for Pop {
@@ -114,7 +131,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
         if c.len() >= MAX_CACHE {
             c.clear();
         }
-        c.insert(key, (out.clone(), files));
+        c.insert(key, Entry { out: out.clone(), files, cut_at: (faults() != before).then_some(depth) });
     });
     out
 }

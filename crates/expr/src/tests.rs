@@ -2597,3 +2597,38 @@ fn a_camera_whose_focus_reads_its_own_to_world_is_still_remembered() {
     assert_eq!(faults(), at, "the second read ran no expression: nothing was cut again");
     assert_eq!(again.dof.map(|d| d.focus), Some(focus));
 }
+
+/// Four layers, each read by the one before through `sampleImage`: asked from the first, the read
+/// of the last is past the nesting limit and stands in as transparent. A frame memo must not keep
+/// what was worked out from that, nor a sampled buffer holding it: asked for directly, the two
+/// middle layers have the last one's colour.
+#[test]
+fn a_frame_memo_does_not_keep_a_sample_cut_at_the_depth_limit() {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let mut middle = Vec::new();
+    for (name, below) in [("S1", "S2"), ("S2", "S3")] {
+        let mut layer = solid(&mut f.p, &comp, name, [1.0, 0.0, 0.0], 20, 20);
+        let spec = effectcraft_effects::find("ec.generate.fill").unwrap();
+        let mut fill = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, spec.name, [20.0, 20.0]));
+        fill.prop_mut("color").unwrap().expr = Some(Expression { text: format!("thisComp.layer(\"{below}\").sampleImage([10, 10])"), enabled: true });
+        layer.props.sub_mut("effects").unwrap().children.push(fill.into());
+        middle.push(layer.id);
+        f.p.comp_mut(f.cid).unwrap().layers.push(layer);
+    }
+    let last = solid(&mut f.p, &comp, "S3", [0.0, 1.0, 0.0], 20, 20);
+    f.p.comp_mut(f.cid).unwrap().layers.push(last);
+    f.set_expr(f.a, OPA, "thisComp.layer(\"S1\").sampleImage([10, 10])[3] * 100");
+    let c = f.p.comp(f.cid).unwrap();
+    // Reads as a frame's renderer makes them, so that they meet the ones made while sampling.
+    let log = effectcraft_render::reads::ReadLog::new();
+    let ctx = EvalCtx { expr: Some(&Expressions), footage: Some(&NoFootage), reads: Some(&log), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let _memo = effectcraft_render::three_d::CameraMemo::scope(&f.p);
+    let first = c.layer(f.a).unwrap();
+    let _ = ctx.value(first, first.props.prop(OPA).unwrap());
+    for id in middle.into_iter().rev() {
+        let layer = c.layer(id).unwrap();
+        let color = ctx.value(layer, layer.props.prop("effects/#1/color").unwrap()).as_color();
+        assert!(color[1] > 0.99 && color[3] > 0.99, "{}: {color:?}", layer.name);
+    }
+}

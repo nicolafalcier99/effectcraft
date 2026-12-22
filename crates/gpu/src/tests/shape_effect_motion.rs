@@ -188,3 +188,34 @@ fn paired_shape_effect_density_covers_fast_child_on_resident_gpu() {
     }
     same(&cpu, &device);
 }
+
+/// Past the sample limit a paired move is one streak, the same on both backends.
+#[test]
+fn paired_shape_effect_motion_past_the_sample_limit_is_one_smear_on_both_backends() {
+    let Some(gpu) = gpu() else { return };
+    let (mut s, time) = scene(false, 0.0);
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner_id = s.cid;
+    let inner = s.p.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 16;
+    set(&mut inner.layers[0], "transform/scale", Value::Vec3([5.0, 100.0, 100.0]));
+    inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(-11.5, 108.5, 30.5);
+    let mut outer = inner.clone();
+    let mut precomp = build::layer(&mut s.p, &outer, "Capped precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+    precomp.switches.collapse = true;
+    precomp.switches.motion_blur = true;
+    set(&mut precomp, "transform/anchor", Value::Vec3([0.0; 3]));
+    precomp.props.prop_mut("transform/position").unwrap().keys = keys(4.0, -4.0, 0.0);
+    outer.layers = vec![precomp].into();
+    s.cid = s.p.add_item("Capped paired motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts::default()).comp_frame_cpu(s.cid, time);
+    let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+    renderer.accel = Some(gpu);
+    let device = gpu.render(&renderer, s.cid, time).expect("resident capped frame");
+    for x in 10..87 {
+        assert!(cpu.get(x, 30)[3] > 0.005 && device.get(x, 30)[3] > 0.005, "a hole at {x}: CPU {:?}, GPU {:?}", cpu.get(x, 30), device.get(x, 30));
+    }
+    same(&cpu, &device);
+}

@@ -37,6 +37,14 @@ const SMEAR_GAP: f64 = 1.0;
 /// neighbouring pictures still touch and that average has no gaps.
 const STACK_SMEAR_GAP: f64 = 2.0;
 
+/// [`SMEAR_GAP`] for a paired shape and precomp move ([`PairedMotion`]): pictures up to this far
+/// apart stay the plain average of sharp frames.
+const PAIRED_SMEAR_GAP: f64 = 6.0;
+
+/// The most a move between two samples may point away from the move its run is spread along, as
+/// the sine of the angle between them ([`smear_runs`]).
+const SMEAR_TURN: f64 = 0.25;
+
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
 
@@ -51,6 +59,54 @@ struct SourceWindow {
 impl SourceWindow {
     fn of(buf: &Buf) -> Self {
         Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
+    }
+}
+
+/// The samples of a shape whose child and collapsed-precomp motion are drawn together
+/// ([`Renderer::paired_motion`]): one masked source, and how the sample pictures that land apart
+/// are spread.
+pub struct PairedMotion {
+    source: Buf,
+    samples: usize,
+    smear: Vec<SmearRun>,
+    /// Sample pictures to be spread can be drawn on a clear canvas and their average composited
+    /// once (the layer's mode does not depend on what is below it).
+    normal: bool,
+}
+
+impl PairedMotion {
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
+
+    /// Whether the average is composited over the backdrop instead of replacing it: then each
+    /// sample is drawn on a clear canvas, so spreading it leaves the backdrop sharp. Otherwise a
+    /// sample is drawn on the backdrop, and what it changed there is what gets spread.
+    pub fn over(&self) -> bool {
+        self.normal && !self.smear.is_empty()
+    }
+
+    /// The runs of samples, each with the move its pictures are spread along, if any.
+    pub fn runs(&self) -> Vec<(Option<Mat3>, std::ops::Range<usize>)> {
+        if self.smear.is_empty() {
+            return vec![(None, 0..self.samples)];
+        }
+        let mut first = 0;
+        self.smear
+            .iter()
+            .map(|run| {
+                let range = first..(first + run.samples).min(self.samples);
+                first = range.end;
+                (run.step, range)
+            })
+            .collect()
+    }
+
+    /// Where the runs are spread on a `w` x `h` canvas: over the canvas itself, whose edges stand
+    /// for what lies past them.
+    pub fn smear_area(&self, (w, h): (u32, u32)) -> SmearArea {
+        let (reach, prefilters) = smear_reach(&self.smear, [0.0, 0.0, w as f64, h as f64]);
+        SmearArea { origin: (0, 0), width: w, height: h, prefilters, reach }
     }
 }
 
@@ -389,31 +445,98 @@ impl<'a> Renderer<'a> {
         child_moves && outer_moves
     }
 
-    /// Streams correlated effect/placement samples, keeping only one masked source and one result at a time.
-    /// Source/content and mask blur retain their original policy; only the baked transform and outer placement
-    /// advance together. The caller averages complete layer composites, including their blend and opacity.
-    pub fn sample_paired_effect_motion(
-        &self,
-        ctx: &EvalCtx,
-        layer: &Layer,
-        mut draw: impl FnMut(&Renderer<'_>, &EvalCtx<'_>, f32) -> Option<()>,
-    ) -> Option<()> {
+    /// The samples of a paired move (see [`Self::paired_effect_motion`]). Where the net move of
+    /// ancestor and child puts two sample pictures over [`PAIRED_SMEAR_GAP`] apart (past the
+    /// Adaptive Sample Limit), they are spread along it; moves that cancel need none.
+    pub fn paired_motion(&self, ctx: &EvalCtx, layer: &Layer) -> Option<PairedMotion> {
         let source = self.masked_source(ctx, layer)?;
         let shutter = self.shutter(ctx);
         let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), shutter.samples, shutter.limit) };
-        for i in 0..samples {
-            let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
-            let sample = Renderer {
-                outer,
-                through: [None; super::opts::MAX_THROUGH],
-                through_lost: false,
-                // These pixels also depend on the original masked source's context. Do not store them under
-                // an ordinary instantaneous-layer key or replace the unchanged renderer's cached buffers.
-                cache: None,
-                paired_effect_source: Some((ctx.comp_id, layer.id.0, time, &source)),
-                ..*self
+        let smear = if self.opts.draft || samples < 2 {
+            Vec::new()
+        } else {
+            let window = SourceWindow::of(&source);
+            let at = |dt: f64| {
+                let (outer, time) = self.outer_at(ctx, dt);
+                self.place_matrix(outer.unwrap_or(Mat3::IDENTITY) * ctx.at(time).layer_to_comp(layer).0, window)
             };
-            draw(&sample, &ctx.at(time), 1.0 / samples as f32)?;
+            let matrices: Vec<Mat3> = (0..samples).map(|i| at(shutter.offset(i, samples))).collect();
+            let mid = |i: usize| at((shutter.offset(i, samples) + shutter.offset(i + 1, samples)) * 0.5);
+            smear_runs(&matrices, mid, (source.img.width as f64, source.img.height as f64), PAIRED_SMEAR_GAP)
+        };
+        let normal = layer.blend_mode == BlendMode::Normal && !layer.preserve_transparency && !styles::active(ctx, layer);
+        Some(PairedMotion { source, samples, smear, normal })
+    }
+
+    /// Draw sample `i` of `motion`, keeping only one masked source and one result at a time.
+    /// Source/content and mask blur retain their original policy; only the baked transform and outer placement
+    /// advance together. The caller averages complete layer composites, including their blend and opacity.
+    pub fn paired_sample(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        motion: &PairedMotion,
+        i: usize,
+        draw: impl FnOnce(&Renderer<'_>, &EvalCtx<'_>) -> Option<()>,
+    ) -> Option<()> {
+        let (outer, time) = self.outer_at(ctx, self.shutter(ctx).offset(i, motion.samples));
+        let sample = Renderer {
+            outer,
+            through: [None; super::opts::MAX_THROUGH],
+            through_lost: false,
+            // These pixels also depend on the original masked source's context. Do not store them under
+            // an ordinary instantaneous-layer key or replace the unchanged renderer's cached buffers.
+            cache: None,
+            paired_effect_source: Some((ctx.comp_id, layer.id.0, time, &motion.source)),
+            ..*self
+        };
+        draw(&sample, &ctx.at(time))
+    }
+
+    /// The CPU's paired motion blur of `layer` onto `canvas`.
+    fn draw_paired_motion(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool) -> Option<()> {
+        let motion = self.paired_motion(ctx, layer)?;
+        let (w, h) = (canvas.width, canvas.height);
+        let over = motion.over();
+        let base = if over { Image::new(w, h) } else { canvas.clone() };
+        let area = motion.smear_area((w, h));
+        let weight = 1.0 / motion.samples as f32;
+        let add = |sum: &mut Image, image: &Image, weight: f32| {
+            for (dst, src) in sum.data.iter_mut().zip(&image.data) {
+                for channel in 0..4 {
+                    dst[channel] += src[channel] * weight;
+                }
+            }
+        };
+        let mut accumulated = Image::new(w, h);
+        let mut sample_canvas = base.clone();
+        for (step, range) in motion.runs() {
+            let mut batch = step.map(|_| Image::new(w, h));
+            for i in range {
+                self.paired_sample(ctx, layer, &motion, i, |sample, at| {
+                    sample_canvas.data.clone_from(&base.data);
+                    sample.draw_layer(at, layer, &mut sample_canvas, blank || over);
+                    Some(())
+                })?;
+                match &mut batch {
+                    Some(batch) => {
+                        add(batch, &sample_canvas, weight);
+                        if !over {
+                            add(batch, &base, -weight);
+                            add(&mut accumulated, &base, weight);
+                        }
+                    }
+                    None => add(&mut accumulated, &sample_canvas, weight),
+                }
+            }
+            if let Some((step, batch)) = step.zip(batch) {
+                effectcraft_raster::accumulate_smear(&mut accumulated, &batch, area.origin, &step, MAX_SMEAR_TAPS, area.prefilters);
+            }
+        }
+        if over {
+            canvas.blend_from(&accumulated, BlendMode::Normal, 1.0, 0);
+        } else {
+            *canvas = accumulated;
         }
         Some(())
     }
@@ -740,22 +863,8 @@ impl<'a> Renderer<'a> {
             return Region::Full;
         }
         if self.paired_effect_motion(ctx, layer) {
-            let backdrop = canvas.clone();
-            let mut accumulated = Image::new(canvas.width, canvas.height);
-            let mut sample_canvas = backdrop.clone();
-            let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
-                sample_canvas.data.clone_from(&backdrop.data);
-                sample.draw_layer(at, layer, &mut sample_canvas, blank);
-                for (dst, src) in accumulated.data.iter_mut().zip(&sample_canvas.data) {
-                    for channel in 0..4 {
-                        dst[channel] += src[channel] * weight;
-                    }
-                }
-                Some(())
-            });
-            if sampled.is_some() {
-                *canvas = accumulated;
-            }
+            // A layer with no source leaves the canvas as it is.
+            let _ = self.draw_paired_motion(ctx, layer, canvas, blank);
             return Region::Full;
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
@@ -1092,7 +1201,9 @@ fn accumulate_run(
 /// Each sample needs a spread as long as the longer move along a path to its neighbours. A run
 /// takes up to [`SMEAR_BATCH`] samples in a row whose needs are all over that, at most
 /// [`SMEAR_SPREAD`] apart, and is spread along the move of its neediest sample, so a layer that
-/// speeds up leaves no gaps; samples that need no spread are drawn as they are.
+/// speeds up leaves no gaps; samples that need no spread are drawn as they are. A run ends where
+/// the path turns ([`SMEAR_TURN`]), so no sample is spread across its own path; a path that goes
+/// back along itself can stay in one run.
 fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64), gap: f64) -> Vec<SmearRun> {
     let points = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w * 0.5, h * 0.5)].map(|(x, y)| vec2(x, y));
     let moved = |a: &Mat3, b: &Mat3| points.iter().map(|&p| (b.apply(p) - a.apply(p)).length()).fold(0.0, f64::max);
@@ -1116,6 +1227,20 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
         before.into_iter().chain(after).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, 0))
     };
     let step = |j: usize| matrices[j].inverse().map(|inv| matrices[j + 1] * inv);
+    // whether the move from sample `j` follows the line of the step of pair `k` where it is
+    let along = |j: usize, k: usize| {
+        j == k
+            || step(k).is_some_and(|s| {
+                points.iter().all(|&p| {
+                    let from = matrices[j].apply(p);
+                    let (a, b) = (matrices[j + 1].apply(p) - from, s.apply(from) - from);
+                    if b.length() <= 1e-9 {
+                        return a.length() <= 1.0;
+                    }
+                    (a.x * b.y - a.y * b.x).abs() <= b.length() * (SMEAR_TURN * a.length()).max(1.0)
+                })
+            })
+    };
     let mut runs: Vec<SmearRun> = Vec::new();
     // the open run: its length, least and most need, and the pair of samples of the most
     let mut open: Option<(usize, f64, f64, usize)> = None;
@@ -1123,7 +1248,7 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
     for i in 0..matrices.len() {
         let (d, pair) = need(i);
         if let Some((n, least, most, p)) = open {
-            let joins = if most > 1.0 { d > 1.0 && n < SMEAR_BATCH && d.max(most) <= SMEAR_SPREAD * d.min(least) } else { d <= 1.0 };
+            let joins = if most > 1.0 { d > 1.0 && n < SMEAR_BATCH && d.max(most) <= SMEAR_SPREAD * d.min(least) && along(pair, p) } else { d <= 1.0 };
             if joins {
                 open = Some(if d > most { (n + 1, least.min(d), d, pair) } else { (n + 1, least.min(d), most, p) });
                 continue;

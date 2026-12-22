@@ -202,3 +202,44 @@ fn a_small_jump_at_a_hold_key_with_two_samples_is_not_smeared() {
     assert!(alpha[480] > 0.4 && alpha[482] > 0.4, "both places show: {} and {}", alpha[480], alpha[482]);
     assert!(alpha[481] < 1e-6, "pixel 481 between them is lit: {}", alpha[481]);
 }
+
+/// A 4 px square through `points` (its centre at the shutter's start, middle and end) under a
+/// limit of 21 samples, which then land 32 px apart. The turn is on sample 10, inside a batch.
+fn path_frame(points: [(f64, f64); 3]) -> Image {
+    let (mut p, cid) = scene_with(1, &[], 21, 21);
+    let comp = p.comp_mut(cid).unwrap();
+    comp.height = 400;
+    let comp = comp.clone();
+    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 4, 4);
+    l.switches.motion_blur = true;
+    let straight = |at: f64, (x, y): (f64, f64)| {
+        let mut k = Keyframe::new(frame(at), Value::Vec3([x, y, 0.0]));
+        k.spatial_auto = false;
+        k
+    };
+    l.props.prop_mut("transform/position").unwrap().keys = [0.75, 1.0, 1.25].into_iter().zip(points).map(|(at, to)| straight(at, to)).collect();
+    p.comp_mut(cid).unwrap().layers = vec![l].into();
+    render(&p, cid, frame(1.0))
+}
+
+#[test]
+fn a_move_round_a_corner_is_smeared_along_each_leg() {
+    let img = path_frame([(42.0, 42.0), (362.0, 42.0), (362.0, 362.0)]);
+    let lit = |x: i64, y: i64| img.get(x, y)[3] > 1e-4;
+    // both legs, but for half a step next to the corner: the corner's own sample follows one leg
+    assert!((42..340).all(|x| lit(x, 42)), "a gap on the first leg");
+    assert!((60..=362).all(|y| lit(362, y)), "a gap on the second leg");
+    // below the corner sample's reach there is only the second leg
+    for y in 64..400 {
+        for x in 0..450 {
+            assert!((356..368).contains(&x) || !lit(x, y), "light off the path at {x}, {y}");
+        }
+    }
+}
+
+#[test]
+fn a_move_there_and_back_stays_one_smear_on_its_line() {
+    let img = path_frame([(42.0, 42.0), (362.0, 42.0), (42.0, 42.0)]);
+    assert!((42..=362).all(|x| img.get(x, 42)[3] > 1e-4), "a gap on the path");
+    assert!((0..450).all(|x| img.get(x, 30)[3] < 1e-4 && img.get(x, 54)[3] < 1e-4), "light off the path");
+}

@@ -251,6 +251,46 @@ fn draw_collapsed<'a>(
     composite_iso(e, r, ctx, layer, iso, canvas, opacity)
 }
 
+/// The CPU's `draw_paired_motion`.
+fn draw_paired_motion(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
+    let motion = r.paired_motion(ctx, layer)?;
+    let (w, h) = (canvas.width, canvas.height);
+    let over = motion.over();
+    let base = if over { e.zeros(w, h) } else { canvas.clone() };
+    let area = motion.smear_area((w, h));
+    let weight = 1.0 / motion.samples() as f32;
+    let add = |e: &mut Enc, sum: &GpuImage, image: &GpuImage, weight: f32| {
+        let opts = ops::WarpOptions { sampling: Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        ops::warp(e, sum, image, &Mat3::IDENTITY, opts, Some(weight))
+    };
+    let mut accumulated = e.zeros(w, h);
+    for (step, range) in motion.runs() {
+        let mut batch = step.map(|_| e.zeros(w, h));
+        for i in range {
+            r.paired_sample(ctx, layer, &motion, i, |sample, at| {
+                let mut image = base.clone();
+                draw_layer(e, sample, at, layer, &mut image)?;
+                match &mut batch {
+                    Some(batch) => {
+                        *batch = add(e, batch, &image, weight);
+                        if !over {
+                            *batch = add(e, batch, &base, -weight);
+                            accumulated = add(e, &accumulated, &base, weight);
+                        }
+                    }
+                    None => accumulated = add(e, &accumulated, &image, weight),
+                }
+                Some(())
+            })?;
+        }
+        if let Some((step, batch)) = step.zip(batch) {
+            accumulated = ops::smear(e, &accumulated, &batch, area.origin, &step, effectcraft_render::MAX_SMEAR_TAPS, area.prefilters);
+        }
+    }
+    *canvas = if over { ops::blend_full(e, canvas, &accumulated, BlendMode::Normal, 1.0, 0, None) } else { accumulated };
+    Some(())
+}
+
 fn draw_layer(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let out = draw_layer_on(e, r, ctx, layer, canvas);
     e.mem_gate();
@@ -274,23 +314,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         return Some(());
     }
     if r.paired_effect_motion(ctx, layer) {
-        let backdrop = canvas.clone();
-        let mut accumulated = e.zeros(canvas.width, canvas.height);
-        r.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
-            let mut image = backdrop.clone();
-            draw_layer(e, sample, at, layer, &mut image)?;
-            accumulated = ops::warp(
-                e,
-                &accumulated,
-                &image,
-                &Mat3::IDENTITY,
-                ops::WarpOptions { sampling: Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 },
-                Some(weight),
-            );
-            Some(())
-        })?;
-        *canvas = accumulated;
-        return Some(());
+        return draw_paired_motion(e, r, ctx, layer, canvas);
     }
     if let Some(done) = draw_precomp(e, r, ctx, layer, canvas, opacity) {
         return done;
