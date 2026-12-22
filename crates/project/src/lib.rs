@@ -55,13 +55,17 @@ pub use layer::{
 pub use layers::Layers;
 pub use reach::{ExprReach, PixelReach, expression_reach};
 pub use settings::{
-    APP_VERSION, BitDepth, ColorEngine, CuePoint, HdrMode, Marker, ProjectError, ProjectSettings, SCHEMA_EFFECT_SPACE, SCHEMA_VERSION, SavedView,
-    TimeDisplayStyle, is_newer_version, saved_by, saved_view,
+    APP_VERSION, BitDepth, ColorEngine, CuePoint, HdrMode, Marker, PICTURE_RULES, ProjectError, ProjectSettings, SCHEMA_EFFECT_SPACE, SCHEMA_VERSION,
+    SavedView, TimeDisplayStyle, is_newer_version, saved_by, saved_view,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub schema: u32,
+    /// The [`PICTURE_RULES`] its values were set under; 0, or absent from the file, for a project
+    /// from before there were any.
+    #[serde(default)]
+    pub picture_rules: u32,
     pub settings: ProjectSettings,
     pub items: BTreeMap<ItemId, Item>,
     pub next_id: u64,

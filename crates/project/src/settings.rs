@@ -9,6 +9,21 @@ pub use craft_ecproj_format::SCHEMA_VERSION;
 /// The first schema in which effect positions are in effect space (see [`SCHEMA_VERSION`]).
 pub const SCHEMA_EFFECT_SPACE: u32 = 2;
 
+/// How the values of a project are drawn ([`crate::Project::picture_rules`]), where the renderer
+/// changed what the same values mean. The schema is the file's form and stays the same. 1: effects
+/// on a 2D shape layer are drawn in the composition, text runs inside a closed path of either
+/// winding, and the Composite of shape paints takes effect. A project from before keeps the picture
+/// it had: the engine sets what is needed for that when it opens one.
+pub const PICTURE_RULES: u32 = 1;
+
+/// The first EffectCraft version that draws by [`PICTURE_RULES`] 1. It did not say so in the file.
+const PICTURE_RULES_1_VERSION: &str = "0.27.0";
+
+/// The [`PICTURE_RULES`] of a project file that doesn't name them, by the version that wrote it.
+pub(crate) fn unnamed_picture_rules(text: &str) -> u32 {
+    u32::from(saved_by(text).is_some_and(|v| !is_newer_version(PICTURE_RULES_1_VERSION, &v)))
+}
+
 /// The EffectCraft version, written into project files as `savedBy`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 

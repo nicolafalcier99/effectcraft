@@ -5,7 +5,8 @@ use super::{Arc, Comp, Image, ItemId, LayerId, Project, RenderOpts, Renderer, Se
 
 mod comps;
 mod dispatch;
+mod earlier_look;
 mod edit;
 mod render;
 
-pub use edit::upgrade_effects;
+pub use edit::{Upgraded, upgrade_effects};

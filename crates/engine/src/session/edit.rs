@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
+use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, earlier_look, roto, warp};
 
 impl Session {
     /// Apply an undoable edit. `merge`: consecutive edits with the same key fold into one step.
@@ -316,7 +316,7 @@ impl Session {
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
-        let lost = upgrade_effects(&mut p);
+        let upgraded = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
         // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so
         // none outlives the replacement.
@@ -385,9 +385,13 @@ impl Session {
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it
         // keeps its first value; said once, not as an error)
+        let lost = &upgraded.static_channels;
         if !lost.is_empty() {
             log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
             self.toast(format!("Channel selection can't be animated: kept the first value of {}", lost.join(", ")));
+        }
+        for message in upgraded.look_messages(self.prefs.general.switches_affect_nested_comps) {
+            self.toast(format!("{message}."));
         }
         // The viewers' RAM preview shows the closed project's frames, whose comp ids can collide
         // with the new project's.
@@ -399,6 +403,24 @@ impl Session {
     }
 }
 
+/// What [`upgrade_effects`] has to tell the person.
+#[derive(Debug, Default)]
+#[must_use = "what changed is reported to the user"]
+pub struct Upgraded {
+    /// Channel-selection parameters that lost their animation (`Layer: Effect: Parameter`).
+    pub static_channels: Vec<String>,
+    look: earlier_look::EarlierLook,
+}
+
+impl Upgraded {
+    /// What draws differently than in the version that saved the project, or was set so that it
+    /// doesn't, one sentence each without its full stop. `nested_switches`: Settings ▸ General ▸
+    /// Switches Affect Nested Comps.
+    pub fn look_messages(&self, nested_switches: bool) -> Vec<String> {
+        self.look.messages(nested_switches)
+    }
+}
+
 /// Bring effect instances saved by earlier versions up to date with the effect registry
 /// (renamed / regrouped / added parameters, reordered popups; see
 /// [`effectcraft_effects::migrate`]), and a project from before
@@ -406,10 +428,10 @@ impl Session {
 /// ([`effectcraft_effects::migrate::to_effect_space`]). Shape path operations get the
 /// properties added since ([`effectcraft_project::build::upgrade_shape_contents`]). Stamps the
 /// current schema. Channel-selection parameters are made static
-/// ([`effectcraft_effects::migrate::static_channel_params`]); returns what lost its animation
-/// (`Layer: Effect: Parameter`).
-#[must_use = "what lost its animation is reported to the user"]
-pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
+/// ([`effectcraft_effects::migrate::static_channel_params`]). A project from before
+/// [`effectcraft_project::PICTURE_RULES`] keeps its picture ([`earlier_look`]).
+pub fn upgrade_effects(p: &mut Project) -> Upgraded {
+    let look = earlier_look::keep_earlier_look(p);
     let mut lost = vec![];
     let to_effect_space = p.schema < effectcraft_project::SCHEMA_EFFECT_SPACE;
     // Schema-1 points used the source domain. Keep that historical origin independent of
@@ -454,7 +476,7 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     }
     p.next_id = next;
     p.schema = effectcraft_project::SCHEMA_VERSION;
-    lost
+    Upgraded { static_channels: lost, look }
 }
 
 /// Whether `g` is an instance of a registered plug-in effect (an id that doesn't start with `ec.`).

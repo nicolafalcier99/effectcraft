@@ -359,6 +359,7 @@ pub fn checked(s: &Session, command: &str, params: &Value) -> Option<bool> {
                 "adjustment" => sw.adjustment,
                 "threeD" => sw.three_d,
                 "guide" => sw.guide,
+                "layerSpaceEffects" => sw.layer_space_effects,
                 "preserveTransparency" => l.preserve_transparency,
                 _ => return None,
             })
@@ -878,6 +879,7 @@ Layer
     Video | layer.setSwitch {"switch":"video"}
     Solo | layer.setSwitch {"switch":"solo"}
     Effect | layer.setSwitch {"switch":"fx"}
+    Effects in Layer Space | layer.setSwitch {"switch":"layerSpaceEffects"}
     Collapse | layer.setSwitch {"switch":"collapse"}
     Motion Blur | layer.setSwitch {"switch":"motionBlur"}
     Adjustment Layer | layer.setSwitch {"switch":"adjustment"}

@@ -483,10 +483,13 @@ pub fn source_effect_bounds(project: &Project, comp: &Comp, layer: &Layer) -> ([
     effect_bounds_of(comp, source_size(project, layer))
 }
 
+/// Whether a layer's effects are drawn in composition space, after its transform: those of a 2D
+/// shape layer, unless it keeps them in its own space ([`effectcraft_project::Switches::layer_space_effects`]).
 fn comp_space_effects(layer: &Layer) -> bool {
     matches!(layer.source, LayerSource::Shape)
         && !layer.is_3d()
         && !layer.switches.adjustment
+        && !layer.switches.layer_space_effects
         && layer.effects().is_some_and(|effects| effects.groups().next().is_some())
 }
 

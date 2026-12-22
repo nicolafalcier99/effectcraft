@@ -159,6 +159,11 @@ pub struct Switches {
     pub adjustment: bool,
     pub three_d: bool,
     pub guide: bool,
+    /// Effects of a 2D shape layer are drawn in the layer's own space and move, turn and scale with
+    /// it, as in projects from before [`crate::PICTURE_RULES`]; off, they are drawn in the
+    /// composition, after the layer's transform. No effect on other layers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub layer_space_effects: bool,
 }
 
 impl Default for Switches {
@@ -178,6 +183,7 @@ impl Default for Switches {
             adjustment: false,
             three_d: false,
             guide: false,
+            layer_space_effects: false,
         }
     }
 }

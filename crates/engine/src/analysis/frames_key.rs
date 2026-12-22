@@ -835,8 +835,28 @@ impl Text {
     fn switches(&mut self, s: &Switches) {
         // Lock and Shy only protect and hide the layer in the Timeline. Audio is written (as are
         // the Audio group and audio effects, in the property tree): a waveform effect can draw it.
-        let Switches { video, audio, solo, locked: _, shy: _, collapse, quality, sampling, effects, frame_blend, motion_blur, adjustment, three_d, guide } = s;
+        let Switches {
+            video,
+            audio,
+            solo,
+            locked: _,
+            shy: _,
+            collapse,
+            quality,
+            sampling,
+            effects,
+            frame_blend,
+            motion_blur,
+            adjustment,
+            three_d,
+            guide,
+            layer_space_effects,
+        } = s;
         self.field("switches", format_args!("{video}/{audio}/{solo}/{collapse}/{effects}/{motion_blur}/{adjustment}/{three_d}/{guide}"));
+        // (named only when on: the keys of analyses made before the switch stay as they are)
+        if *layer_space_effects {
+            self.field("layerSpaceEffects", layer_space_effects);
+        }
         self.form("quality", quality);
         self.form("sampling", sampling);
         self.form("frameBlend", frame_blend);

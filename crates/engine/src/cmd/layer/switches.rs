@@ -1,12 +1,16 @@
 use super::{
-    BlendMode, EngineError, FrameBlend, ItemId, KV, Layer, LayerId, MatteKind, Quality, Result, Session, TrackMatte, Value, b_p, bad, int_p, json, layer_mut,
-    layer_p, layers_p, merge_p, resolve_layer, str_p, unlocked,
+    BlendMode, EngineError, FrameBlend, ItemId, KV, Layer, LayerId, LayerSource, MatteKind, Quality, Result, Session, TrackMatte, Value, b_p, bad, int_p, json,
+    layer_mut, layer_p, layers_p, merge_p, resolve_layer, str_p, unlocked,
 };
 
 pub(super) fn set_switch(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let name = str_p(p, "switch").ok_or_else(|| bad("layer.setSwitch", "missing `switch`"))?.to_string();
     let v = b_p(p, "value");
+    let shape = |l: &Layer| ids.contains(&l.id) && matches!(l.source, LayerSource::Shape);
+    if name == "layerSpaceEffects" && !s.project.comp(cid).is_some_and(|c| c.layers.iter().any(shape)) {
+        return Err(bad("layer.setSwitch", "Effects in Layer Space is a switch of shape layers"));
+    }
     let label = format!("Layer Switch ({name})");
     if b_p(p, "others") == Some(true) {
         return set_switch_others(s, cid, &ids, &name, v, &label);
@@ -80,6 +84,7 @@ fn switch_value(l: &Layer, name: &str) -> Option<bool> {
         "adjustment" => sw.adjustment,
         "threeD" | "3d" | "3D" => sw.three_d,
         "guide" => sw.guide,
+        "layerSpaceEffects" => sw.layer_space_effects,
         "preserveTransparency" => l.preserve_transparency,
         _ => return None,
     })
@@ -106,6 +111,7 @@ fn set_switch_value(l: &mut Layer, name: &str, v: bool) {
             l.switches.three_d = v;
         }
         "guide" => sw.guide = v,
+        "layerSpaceEffects" if matches!(l.source, LayerSource::Shape) => sw.layer_space_effects = v,
         "preserveTransparency" => l.preserve_transparency = v,
         _ => {}
     }

@@ -124,6 +124,15 @@ their bottom-right quarter. Tracking data of effects that analyse footage (Warp 
 Camera Tracker, Tracked Shape Matte) is left as it is: footage has a source rectangle, whose effect space
 did not change.
 
+`picture_rules` (`effectcraft_project::PICTURE_RULES`) says how the renderer reads values whose
+picture changed while the file's form did not. A file without it was written before there were any
+rules, or by a version from 0.27.0 on that did not say so yet, which `savedBy` tells. Opening a
+project from before rule 1 keeps its picture (`session::earlier_look`): its shape layers with effects
+get the switch Effects in Layer Space (`layerSpaceEffects`, Layer ▸ Switches), Reverse Path is turned over for text
+on a closed clockwise mask, and the Composite of fills and strokes, which had no effect, is set to
+Below. What can't be kept is told when the project opens: a Reverse Path expression, and motion blur
+in nested comps, which now follows the containing comp's switch.
+
 Cineon Converter has a hidden Version parameter (`version`). In version 2, Log to Linear raises
 the exposure to `1 / gamma` before subtracting the black offset and normalizing at the white
 point. Highlight Rolloff then limits highlights. Linear to Log reverses those operations. Log to
@@ -180,7 +189,8 @@ masks, other layers' pixels for layer parameters (each in its own effect space),
 frames at other times (`Renderer::layer_input`, also what Puppet, Roto Brush and the Layer panel
 read) and the comp camera. Effect point handles, Puppet pins and the Layer panel map effect space
 to the comp with `EvalCtx::effect_to_comp`. Adjustment layers run their effects on the comp below
-as it is.
+as it is. The effects of a 2D shape layer run after its transform, in the comp's rectangle, unless
+the layer's Effects in Layer Space switch is on.
 
 Runs of 3D layers are composited per pixel through the
 active camera, with lights, shadows and depth of field (Classic 3D), or rasterised as meshes by

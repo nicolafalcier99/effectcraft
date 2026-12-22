@@ -1,7 +1,7 @@
 use super::comp::Comp;
 use super::footage::{Footage, FootageKind, Proxy, Solid};
 use super::layer::LayerSource;
-use super::settings::{APP_VERSION, ProjectError, ProjectSettings, SCHEMA_VERSION, SavedView};
+use super::settings::{APP_VERSION, PICTURE_RULES, ProjectError, ProjectSettings, SCHEMA_VERSION, SavedView, unnamed_picture_rules};
 use super::{Arc, BTreeMap, Deserialize, FrameRate, Label, Project, Serialize, Tick, file_check, limits};
 
 /// `base` numbered with the lowest counter from 2 for which `taken` is false: a copy of an item or
@@ -118,6 +118,7 @@ impl Default for Project {
     fn default() -> Self {
         Project {
             schema: SCHEMA_VERSION,
+            picture_rules: PICTURE_RULES,
             settings: ProjectSettings::default(),
             items: BTreeMap::new(),
             next_id: 1,
@@ -361,6 +362,7 @@ impl Project {
             kind && a.id == b.id && a.name == b.name && a.label == b.label && a.comment == b.comment && a.parent == b.parent && a.proxy == b.proxy
         };
         self.schema == other.schema
+            && self.picture_rules == other.picture_rules
             && self.next_id == other.next_id
             && self.settings == other.settings
             && self.items.len() == other.items.len()
@@ -441,6 +443,9 @@ impl Project {
     fn read_json(s: &str, file_open: bool) -> Result<(Project, Vec<String>), ProjectError> {
         let mut p: Project = serde_json::from_str(s).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         craft_ecproj_format::check_schema(p.schema).map_err(|e| ProjectError::Invalid(e.to_string()))?;
+        if p.picture_rules == 0 {
+            p.picture_rules = unnamed_picture_rules(s);
+        }
         p.fix_next_id();
         if file_open && p.next_id > limits::MAX_NEXT_ID {
             return Err(ProjectError::Invalid(format!(

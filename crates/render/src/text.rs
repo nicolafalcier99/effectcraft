@@ -786,6 +786,12 @@ fn runs_clockwise(path: &BezPath) -> bool {
     kurbo::Shape::area(path) > bounds.area() * 1e-9
 }
 
+/// Whether text runs along `path` against the way it was drawn: a closed path that encloses its
+/// area clockwise, inside which text sits when it is travelled the other way.
+pub fn is_clockwise_loop(path: &effectcraft_keyframe::ShapePath) -> bool {
+    path.closed && runs_clockwise(&effectcraft_path::to_kurbo(path))
+}
+
 /// The mask path chosen in Path Options (layer space), measured.
 fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeasure, bool, bool, f64, f64)> {
     let po = text.sub("pathOptions")?;
@@ -796,8 +802,7 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
     let mask = layer.masks()?.groups().nth(k - 1)?;
     let Some(Value::Path(sp)) = ctx.group_value(layer, mask, "path") else { return None };
     let bp = effectcraft_path::to_kurbo(&sp);
-    let clockwise_loop = sp.closed && runs_clockwise(&bp);
-    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath") != clockwise_loop);
+    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath") != is_clockwise_loop(&sp));
     if pm.is_empty() {
         return None;
     }

@@ -64,7 +64,7 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ecproj)"))?.to_string();
     let (mut sub, saved_by, document) = read_project(s, &path)?;
     // (channel selection can't be animated, as in After Effects: said with the import's warnings)
-    let lost = crate::upgrade_effects(&mut sub);
+    let upgraded = crate::upgrade_effects(&mut sub);
     // Refuse before anything of the session changes (its stored footage paths included). The file
     // itself loaded, so its counter is in range: it is the open project that has no room left.
     let base = s.project.next_id;
@@ -108,10 +108,12 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let primary = if let [one] = roots.as_slice() { Some(one.0) } else { None };
     let mut warnings = vec![];
+    let lost = &upgraded.static_channels;
     if !lost.is_empty() {
         log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
         warnings.push(format!("channel selection can't be animated: kept the first value of {}", lost.join(", ")));
     }
+    warnings.extend(upgraded.look_messages(s.prefs.general.switches_affect_nested_comps));
     if let Some(v) = saved_by.as_deref().filter(|v| effectcraft_project::is_newer_version(v, effectcraft_project::APP_VERSION)) {
         warnings.push(format!("saved by EffectCraft {v}, newer than this version ({})", effectcraft_project::APP_VERSION));
     }
