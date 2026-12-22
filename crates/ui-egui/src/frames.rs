@@ -356,7 +356,7 @@ struct Cache {
     /// For each position, the frame that stands in while the frame it asked for renders, with its
     /// job's place in the order of requests: the newest earlier revision of that frame that has
     /// landed (a drag in the active pane, `Frames::get_for_viewer`), or the newest frame of an
-    /// earlier angle the pane asked for itself (the pane is navigated, `Frames::pane_stand_in`).
+    /// earlier angle the pane asked for (the pane is navigated, `Frames::pane_stand_in`).
     landed: [Option<(FrameKey, u64)>; 4],
     /// For each position, the frames its side pane asked for since its view was last switched or
     /// it drew the frame it waited for (at most [`MAX_ASKS`], the newest last): only these
@@ -407,15 +407,16 @@ impl Cache {
         }
         // A frame that can stand in for the one a side pane waits for: an earlier revision of it
         // (it asked for the next one meanwhile, a drag in the active pane), whoever asked for it,
-        // or a frame of the same time at an earlier angle the pane asked for itself (it is
-        // navigated: another view on every pass). The newest by revision, then by request, so a
-        // frame landing out of order never takes the place of a newer one.
-        for (pos, ((wanted, landed), asked)) in self.panes.iter().zip(self.landed.iter_mut()).zip(&self.asked).enumerate() {
+        // or a frame of the same time at an earlier angle the pane asked for (it is navigated:
+        // another view on every pass). Its own list decides, not whose job rendered it: panes on
+        // the same view share one job, and the viewer can claim it. The newest by revision, then
+        // by request, so a frame landing out of order never takes the place of a newer one.
+        for ((wanted, landed), asked) in self.panes.iter().zip(self.landed.iter_mut()).zip(&self.asked) {
             if let Some(w) = wanted
                 && k != *w
                 && k.revision <= w.revision
                 && k.same_time(w)
-                && ((k.view == w.view && k.revision < w.revision) || (from.is_some_and(|p| usize::from(p) == pos) && asked.contains(&k)))
+                && ((k.view == w.view && k.revision < w.revision) || asked.contains(&k))
                 && landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (k.revision, seq))
             {
                 *landed = Some((k, seq));
