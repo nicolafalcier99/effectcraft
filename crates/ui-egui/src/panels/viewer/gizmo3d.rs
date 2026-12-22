@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::{
     EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, anchor_in_comp, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor,
-    rotate_value, selected_others, three_d, turn_delta,
+    rotate_value, selected_others, stored_value, three_d, turn_delta,
 };
 
 /// The axes' colours: X red, Y green, Z blue.
@@ -83,40 +83,32 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
     let axes = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)];
     axes.into_iter()
+        .zip(own_axes(ectx, l, len))
         .zip(COLORS)
         .zip(NAMES)
         .enumerate()
-        .filter_map(|(axis_index, ((axis, color), name))| {
-            // The segment's ends and the arrow's direction in world space. The world arrows are as
-            // long as the layer's own, so a scaled layer's gizmo keeps its size either way.
+        .filter_map(|(axis_index, (((axis, unscaled), color), name))| {
+            // `along`: the arrow's direction in world space, `len` long; `scaled`: as long as the
+            // layer's Scale makes it. The world arrows are as long as the layer's own, so a scaled
+            // layer's gizmo keeps its size either way.
             let own = w.apply_vec(axis);
-            let (pc, from, to, world_dir) =
-                if object { (proj * w, a3, a3 + axis, own) } else { (proj, wp, wp + axis * (own.length() / len), axis * (own.length() / len)) };
+            let (along, scaled) = if object { (unscaled, own) } else { (axis, axis * (own.length() / len)) };
             let points = |v: [f64; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt() * zoom;
             let stub = [24.0 / zoom, -24.0 / zoom];
-            // `shown`: the arrow as drawn; `s` and `world_dir`: the step a drag along it takes.
-            let (o, s, shown, world_dir) = if object {
-                let [o, e] = project_segment(&pc, from, to)?;
-                let mut s = [e[0] - o[0], e[1] - o[1]];
-                if points(s) < 12.0 {
-                    s = stub;
-                }
-                (o, s, s, world_dir)
+            // Whether an axis points at the camera is a matter of the axis itself, not of the
+            // layer's Scale: a small one shortens the arrow, down to a length that still tells the
+            // three apart and can be grabbed.
+            let [o, e] = project_segment(&proj, wp, wp + along)?;
+            let full = [e[0] - o[0], e[1] - o[1]];
+            // `shown`: the arrow as drawn; `s`: the step on screen a drag along it takes.
+            let (s, shown) = if points(full) < 12.0 {
+                (stub, stub)
             } else {
-                // Whether a world axis points at the camera is a matter of the axis itself, not of
-                // the layer's Scale: a small one shortens the arrow, down to a length that still
-                // tells the three apart and can be grabbed.
-                let [o, e] = project_segment(&pc, wp, wp + axis)?;
-                let full = [e[0] - o[0], e[1] - o[1]];
-                if points(full) < 12.0 {
-                    (o, stub, stub, axis)
-                } else {
-                    let scaled = project_segment(&pc, from, to).map_or(0.0, |[a, b]| points([b[0] - a[0], b[1] - a[1]]));
-                    let k = scaled.max(points(full).min(LEAST_ARROW)) / points(full);
-                    (o, full, [full[0] * k, full[1] * k], axis)
-                }
+                let drawn = project_segment(&proj, wp, wp + scaled).map_or(0.0, |[a, b]| points([b[0] - a[0], b[1] - a[1]]));
+                let k = drawn.max(points(full).min(LEAST_ARROW)) / points(full);
+                (full, [full[0] * k, full[1] * k])
             };
-            let dir = pinv.apply_vec(world_dir);
+            let dir = pinv.apply_vec(along);
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + shown[0], o[1] + shown[1]]));
             Some(Arrow { axis: axis_index, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
@@ -203,7 +195,9 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
         let own = if object { None } else { Some(axis_arrows(ectx, l, a, map, true, size)) };
         let handles = own.as_ref().unwrap_or(&arrows);
         let dirs = axis_dirs(ectx, l, a, map, size);
-        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g, dirs.get(g.axis).copied().flatten())).map(|p| clear_of_arrows(p, &arrows)));
+        // (only arrows a press can take are in a handle's way)
+        let grabbed: &[Arrow] = if matches!(mode, Mode::Move | Mode::All) { &arrows } else { &[] };
+        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g, dirs.get(g.axis).copied().flatten())).map(|p| clear_of_arrows(p, grabbed)));
         parts.extend(rings(ectx, l, a, map, size));
     }
     parts.retain(|p| match p.kind {
@@ -237,9 +231,10 @@ pub(super) fn size_for_distance(ectx: &EvalCtx, l: &Layer, a: [f64; 3], zoom: f6
     if longest.is_finite() && longest > 1e-6 && longest < least { (least / longest).min(1e4) } else { 1.0 }
 }
 
-/// The scale handle beyond arrow `g` of layer `layer`: 72 points along the axis where the arrow
+/// The scale handle of arrow `g` of layer `layer`: 72 points along the axis where the arrow
 /// reaches 60, and never nearer the tip than the arrow's reach and its own together, so a press
-/// on it is the handle's even where the axis is foreshortened. `axis` is the layer's own axis on
+/// on it is the handle's even where the axis is foreshortened. Never farther than 72 points,
+/// however long a Scale makes the arrow, so it stays in the pane. `axis` is the layer's own axis on
 /// screen ([`axis_dirs`]): an arrow made short by a small Scale, or none at all at 0, shows as a
 /// stub, and the handle stays on the axis all the same. Without it the arrow's direction is taken.
 fn scale_handle(layer: LayerId, g: &Arrow, axis: Option<Vec2>) -> Option<Part> {
@@ -250,28 +245,47 @@ fn scale_handle(layer: LayerId, g: &Arrow, axis: Option<Vec2>) -> Option<Part> {
     }
     let dir = axis.unwrap_or(along / len);
     let gap = (len * (SCALE_AT / ARROW - 1.0) as f32).max(ARROW_GRAB + SCALE_GRAB);
-    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tail + dir * (len + gap), dir } })
+    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tail + dir * (len + gap).min(SCALE_AT as f32), dir } })
+}
+
+/// Layer `l`'s own X, Y and Z axes in world space, each `len` long whatever its Scale and its
+/// parents' (the other way where its own Scale is negative, as its picture is). Zero where a
+/// parent's Scale leaves an axis no direction.
+pub(super) fn own_axes(ectx: &EvalCtx, l: &Layer, len: f64) -> [Vec3; 3] {
+    let units = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
+    let turned = if l.is_camera() || l.is_light() { None } else { l.transform().zip(rotation_frames(ectx, l)) };
+    let axes = match turned {
+        Some((tr, [_, _, frame])) => {
+            let turned = frame * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
+            let way = ectx.v3(l, tr, "scale", [100.0; 3]).map(|s| if s < 0.0 { -1.0 } else { 1.0 });
+            let parent = ectx.parents_matrix(l);
+            let [x, y, z] = units;
+            [x * way[0], y * way[1], z * way[2]].map(|u| parent.apply_vec(turned.apply_vec(u)))
+        }
+        None => {
+            let w = ectx.world_matrix(l);
+            units.map(|u| w.apply_vec(u))
+        }
+    };
+    axes.map(|v| {
+        let n = v.length();
+        if n > 1e-12 { v * (len / n) } else { v }
+    })
 }
 
 /// The unit direction on screen of each of 3D layer `l`'s own axes, out from its anchor point `a`,
-/// whatever its Scale (the other way where the Scale is negative, as its arrow points). None for an
-/// axis that points at the camera or nearly (under 12 of the arrows' 60 points), and for cameras
-/// and lights, which have no Scale.
+/// whatever its Scale (see [`own_axes`]). None for an axis that points at the camera or nearly
+/// (under 12 of the arrows' 60 points), and for cameras and lights, which have no Scale.
 fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> [Option<Vec2>; 3] {
     let mut out = [None; 3];
     if l.is_camera() || l.is_light() {
         return out;
     }
-    let (Some(tr), Some([_, _, frame])) = (l.transform(), rotation_frames(ectx, l)) else { return out };
-    let turned = frame * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
-    let way = ectx.v3(l, tr, "scale", [100.0; 3]).map(|s| if s < 0.0 { -1.0 } else { 1.0 });
     let r = ARROW / (map.zoom as f64).max(1e-6) * size;
     let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
     let centre = ectx.world_matrix(l).apply(Vec3::from(a));
-    let parent = ectx.parents_matrix(l);
-    let units = [vec3(way[0] * r, 0.0, 0.0), vec3(0.0, way[1] * r, 0.0), vec3(0.0, 0.0, way[2] * r)];
-    for (dir, unit) in out.iter_mut().zip(units) {
-        let Some([o, e]) = project_segment(&pc, centre, centre + parent.apply_vec(turned.apply_vec(unit))) else { continue };
+    for (dir, axis) in out.iter_mut().zip(own_axes(ectx, l, r)) {
+        let Some([o, e]) = project_segment(&pc, centre, centre + axis) else { continue };
         let along = map.to_screen(e) - map.to_screen(o);
         if along.length() >= 12.0 {
             *dir = Some(along.normalized());
@@ -336,6 +350,13 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> 
         // the first toward the second.
         let radius = |k: usize| parent.apply_vec(frame.apply_vec(unit[(axis + k) % 3] * r));
         let (u, v) = (radius(1), radius(2));
+        // The parents' Scale sizes no ring. One factor for both radii keeps the ring's shape and
+        // direction, so the layer still turns as far as the pointer goes along it.
+        let longest = u.length().max(v.length());
+        if longest.is_nan() || longest <= 1e-12 {
+            continue;
+        }
+        let (u, v) = (u * (r / longest), v * (r / longest));
         let at = |i: usize| {
             let t = TAU * (i % RING_SEGMENTS) as f64 / RING_SEGMENTS as f64;
             centre + u * t.cos() + v * t.sin()
@@ -550,9 +571,8 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
         ids = alt_copies(app, ui, &ids).filter(|copies| copies.len() == n).unwrap_or(ids);
     }
     // A drag writes the value before the expression, so it starts from that one.
-    let keyed = |o: &Layer, name: &str| o.transform().and_then(|tr| tr.get(name)).map(|p| p.value_at(o.layer_time(ectx.time)));
-    let turned_from = |o: &Layer| keyed(o, rotation).map_or(0.0, |v| v.as_f64());
-    let scaled_from = |o: &Layer| keyed(o, "scale").map_or([100.0; 3], |v| v.as_vec3());
+    let turned_from = |o: &Layer| stored_value(ectx, o, rotation).map_or(0.0, |v| v.as_f64());
+    let scaled_from = |o: &Layer| stored_value(ectx, o, "scale").map_or([100.0; 3], |v| v.as_vec3());
     let layer = LayerId(*ids.first()?);
     let rest = ids.iter().skip(1).map(|id| LayerId(*id)).zip(others);
     Some(match &part.kind {

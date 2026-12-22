@@ -1,3 +1,5 @@
+use effectcraft_engine::keyframe::Value;
+
 use super::ov::parent_to_comp;
 use super::{CameraState, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, VIEW_CAM, gv2, three_d, vec2};
 
@@ -62,6 +64,41 @@ pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -
     }
     let d = [b[0] / b[2] - a[0] / a[2], b[1] / b[2] - a[1] / a[2]];
     d.iter().all(|v| v.is_finite()).then_some(d)
+}
+
+/// How small the determinant of a layer's own two axes on screen may be beside their size before
+/// the layer counts as seen edge-on (a quarter turn leaves about 1e-17 of it, not zero).
+const EDGE_ON: f64 = 1e-9;
+
+/// The inverse of `m` (layer → comp) for a drag of mask points: none where there is none, or where
+/// the layer is seen edge-on, so that a small step of the pointer would throw the points very far.
+pub(crate) fn drag_inverse(m: &Mat3) -> Option<Mat3> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = m.0;
+    if i != 0.0 {
+        // The two axes at the layer's origin, wherever on screen that is.
+        let (x, y) = (c / i, f / i);
+        let (a, b, d, e) = (a - g * x, b - h * x, d - g * y, e - h * y);
+        let det = a * e - b * d;
+        if det.is_nan() || det.abs() <= EDGE_ON * (a * a + b * b + d * d + e * e) {
+            return None;
+        }
+    }
+    m.inverse()
+}
+
+/// The value layer `l` stores in `transform/{name}` at the context time, before any expression: a
+/// drag writes that value, so it starts from it.
+pub(super) fn stored_value(ctx: &EvalCtx, l: &Layer, name: &str) -> Option<Value> {
+    l.transform()?.get(name).map(|p| p.value_at(l.layer_time(ctx.time)))
+}
+
+/// [`stored_value`] of the Position of `l` (its X, Y and Z Position with separated dimensions).
+pub(super) fn stored_position(ctx: &EvalCtx, l: &Layer) -> [f64; 3] {
+    let one = |name: &str| stored_value(ctx, l, name).map(|v| v.as_f64());
+    match one("positionX") {
+        Some(x) => [x, one("positionY").unwrap_or(0.0), one("positionZ").unwrap_or(0.0)],
+        None => stored_value(ctx, l, "position").map_or([0.0; 3], |v| v.as_vec3()),
+    }
 }
 
 /// The closed polygon `poly` (layer pixels) through `m`, clipped to the part in front of the

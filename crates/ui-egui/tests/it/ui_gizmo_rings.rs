@@ -822,7 +822,57 @@ fn a_ring_over_a_mask_outline_takes_the_press() {
         l.masks().unwrap().groups().find(|g| g.uid == mask).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
     };
     let before = points(&h);
+    // A double-click there is the ring's too: the mask gets no Free Transform box.
+    h.event(egui::Event::PointerMoved(ring));
+    h.step();
+    for pressed in [true, false, true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: ring, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the double-click took no mask points");
+    settle(&mut h);
     drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
     assert_eq!(points(&h), before, "the mask stays");
     assert!(rot(&mut h, solid, "rotation").abs() > 20.0, "the ring turned the layer");
+}
+
+/// How far (points) the gizmo part `part` of `layer` lies from its anchor point.
+fn reach(h: &Harness<'_, EffectcraftApp>, layer: u64, part: &str) -> f32 {
+    centre(h, &format!("viewer.gizmo.{layer}.{part}")).distance(centre(h, &format!("viewer.anchor.{layer}")))
+}
+
+/// The scale handles of a strongly enlarged layer stay by its anchor point, not ten arrows out.
+#[test]
+fn the_scale_handles_of_an_enlarged_layer_stay_in_reach() {
+    let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [1000.0, 1000.0, 1000.0]})).unwrap();
+    settle(&mut h);
+    for part in ["scale.x", "scale.y", "scale.z"] {
+        let d = reach(&h, solid, part);
+        assert!(d < 100.0, "{part} is {d} points out");
+    }
+}
+
+/// A parent's Scale sizes neither the rings nor the scale handles of its child.
+#[test]
+fn a_scaled_parent_leaves_the_rings_and_scale_handles_readable() {
+    for scale in [1000.0, 3.0] {
+        let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+        let s = &mut h.state_mut().session;
+        let rig = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": rig, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": rig, "path": "transform/position", "value": [320.0, 180.0, 0.0]})).unwrap();
+        s.execute("layer.setParent", json!({"layers": [solid], "parent": rig, "compensate": true})).unwrap();
+        s.execute("prop.set", json!({"layer": rig, "path": "transform/scale", "value": [scale, scale, scale]})).unwrap();
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        s.execute("view.3d.custom1", json!({})).unwrap();
+        for (mode, part) in [("rotate", "ring.z"), ("scale", "scale.x")] {
+            h.state_mut().session.execute("view.gizmoMode", json!({"value": mode})).unwrap();
+            settle(&mut h);
+            let d = reach(&h, solid, part);
+            assert!(d > 10.0 && d < 100.0, "parent at {scale}%: {part} is {d} points out");
+        }
+    }
 }

@@ -3,6 +3,7 @@ use crate::support::settle;
 use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::View3D;
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::state::Tool;
 use egui_kittest::Harness;
 use serde_json::json;
 
@@ -627,11 +628,18 @@ fn an_arrow_drag_leaves_a_child_of_a_flattened_parent() {
     assert_eq!(transform(&mut h, child, "position"), c0, "the child is left alone");
 }
 
-/// World arrows of a layer scaled to 15% stay apart, and a drag on one moves a 100% layer selected
-/// with it by the same amount, about as far as the pointer goes.
+/// World or Object arrows of a layer scaled to 15% stay apart, and a drag on one moves a 100%
+/// layer selected with it by the same amount, about as far as the pointer goes.
 #[test]
 fn the_arrows_of_a_small_layer_stay_apart_and_move_the_others_alike() {
+    for space in ["world", "object"] {
+        small_and_large_arrows(space);
+    }
+}
+
+fn small_and_large_arrows(space: &str) {
     let mut s = Session::default();
+    s.execute("view.axisSpace", json!({"value": space})).unwrap();
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let mut solid = |x: f64, scale: f64| {
         let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
@@ -644,7 +652,7 @@ fn the_arrows_of_a_small_layer_stay_apart_and_move_the_others_alike() {
     s.execute("layer.select", json!({"layers": [small, large]})).unwrap();
     let mut h = run_app(s);
     let [x, y, z] = ["x", "y", "z"].map(|a| centre(&h, &format!("viewer.gizmo.{small}.{a}")));
-    assert!(x.distance(y) > 10.0 && x.distance(z) > 5.0 && y.distance(z) > 5.0, "three arrows: {x:?} {y:?} {z:?}");
+    assert!(x.distance(y) > 10.0 && x.distance(z) > 5.0 && y.distance(z) > 5.0, "{space}: three arrows: {x:?} {y:?} {z:?}");
     let px = |h: &Harness<'_, EffectcraftApp>, x: f32| effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [x, 0.0]).unwrap().x;
     let zoom = f64::from((px(&h, 100.0) - px(&h, 0.0)) / 100.0);
     let (a0, b0) = (transform(&mut h, small, "position"), transform(&mut h, large, "position"));
@@ -715,4 +723,113 @@ fn a_ring_on_a_property_with_an_expression_does_not_jump() {
     drag(&mut h, ring, a + egui::vec2(v.x * c - v.y * s, v.x * s + v.y * c));
     let r = stored_rotation(&h, solid);
     assert!(r.abs() > 2.0 && r.abs() < 30.0, "turned about 10 degrees from 0, not from 90: {r}");
+}
+
+/// The value stored in `transform/position` of `layer`, before any expression.
+fn stored_position(h: &Harness<'_, EffectcraftApp>, layer: u64) -> [f64; 3] {
+    let comp = h.state().session.active_comp().unwrap();
+    comp.layer(effectcraft_engine::project::LayerId(layer)).unwrap().props.prop("transform/position").unwrap().value.as_vec3()
+}
+
+/// Screen points per comp pixel.
+fn points_per_pixel(h: &Harness<'_, EffectcraftApp>) -> f64 {
+    let x = |x: f32| effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [x, 0.0]).unwrap().x;
+    f64::from((x(100.0) - x(0.0)) / 100.0)
+}
+
+/// An arrow moves no camera that is selected as well and that the view looks through: it used to
+/// get a keyframe at the current time.
+#[test]
+fn a_gizmo_arrow_keys_no_camera_the_view_looks_through() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    let cam = s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": cam, "path": "transform/position"})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid, cam]})).unwrap();
+    settle(&mut h);
+    let keys = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(effectcraft_engine::project::LayerId(cam)).unwrap().props.prop("transform/position").unwrap().keys.len()
+    };
+    let before = keys(&h);
+    for (axis, by) in [("x", egui::vec2(40.0, 0.0)), ("z", egui::vec2(30.0, -30.0))] {
+        let p0 = transform(&mut h, solid, "position");
+        let at = centre(&h, &format!("viewer.gizmo.{solid}.{axis}"));
+        drag(&mut h, at, at + by);
+        assert_ne!(transform(&mut h, solid, "position"), p0, "{axis}: the solid moved");
+        assert_eq!(keys(&h), before, "{axis}: the camera got no key");
+        settle(&mut h);
+    }
+}
+
+/// An arrow or free drag of a Position with an expression starts from the value the drag writes,
+/// not from what the expression makes of it: the stored x grows by the pointer's travel only.
+#[test]
+fn a_drag_of_a_position_with_an_expression_does_not_jump() {
+    // (a session that evaluates expressions)
+    let (mut h, solid) = gizmo_harness_in(effectcraft_host::session(), 200, 200);
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": solid, "path": "transform/position", "expression": "value + [100,0,0]"})).unwrap();
+    settle(&mut h);
+    let zoom = points_per_pixel(&h);
+    for id in [format!("viewer.gizmo.{solid}.x"), format!("viewer.anchor.{solid}")] {
+        let x0 = stored_position(&h, solid)[0];
+        let at = centre(&h, &id);
+        drag(&mut h, at, at + egui::vec2(40.0, 0.0));
+        let moved = stored_position(&h, solid)[0] - x0;
+        assert!((moved - 40.0 / zoom).abs() < 15.0 / zoom, "{id}: the pointer went {} comp pixels, the stored x {moved}", 40.0 / zoom);
+        settle(&mut h);
+    }
+    // Pan Behind too: the stored Anchor Point and Position each grow by the pointer's travel.
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": solid, "path": "transform/anchor", "expression": "value + [40,0,0]"})).unwrap();
+    h.state_mut().ui.tool = Tool::PanBehind;
+    settle(&mut h);
+    let stored = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let layer = comp.layer(effectcraft_engine::project::LayerId(solid)).unwrap();
+        [layer.props.prop("transform/anchor").unwrap().value.as_vec3()[0], stored_position(h, solid)[0]]
+    };
+    let before = stored(&h);
+    let at = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag(&mut h, at, at + egui::vec2(40.0, 0.0));
+    for (name, (now, was)) in ["anchor", "position"].into_iter().zip(stored(&h).into_iter().zip(before)) {
+        let moved = now - was;
+        assert!((moved - 40.0 / zoom).abs() < 15.0 / zoom, "{name}: the pointer went {} comp pixels, the stored x {moved}", 40.0 / zoom);
+    }
+}
+
+/// A layer turned a quarter turn is seen edge-on: its mask outline is not dragged, where a step of
+/// the pointer used to throw the points very far away.
+#[test]
+fn a_mask_outline_of_a_layer_seen_edge_on_is_not_dragged() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": 90.0})).unwrap();
+    h.state_mut().session.execute("view.3d.front", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let top = centre(&h, &format!("viewer.handle.{solid}.4"));
+    let vertices = [[100.0, 20.0], [160.0, 20.0], [160.0, 180.0], [100.0, 180.0]];
+    let s = &mut h.state_mut().session;
+    let mask = s.execute("mask.new", json!({"layer": solid, "vertices": vertices, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    let points = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layer(effectcraft_engine::project::LayerId(solid)).unwrap();
+        l.masks().unwrap().groups().find(|g| g.uid == mask).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
+    };
+    let before = points(&h);
+    // Halfway up to the top edge: on the collapsed outline, clear of its points and the handles.
+    let at = a + (top - a) * 0.5;
+    drag(&mut h, at, at);
+    assert_eq!(h.state().session.state.selected_vertices.len(), 4, "the press is on the outline");
+    settle(&mut h);
+    drag(&mut h, at, at + egui::vec2(40.0, 0.0));
+    assert_eq!(points(&h), before, "the mask stays");
+    // Nor do the arrow keys move the selected points of it.
+    settle(&mut h);
+    h.key_press(egui::Key::ArrowRight);
+    h.step();
+    assert_eq!(points(&h), before, "the mask stays under the arrow keys");
 }

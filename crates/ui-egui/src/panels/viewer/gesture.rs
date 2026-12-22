@@ -125,8 +125,11 @@ pub(super) enum Gesture {
     },
     Anchor {
         layer: LayerId,
+        /// The Anchor Point and Position the layer stores as the drag began: what the drag writes.
         start_anchor: [f64; 3],
         start_pos: [f64; 3],
+        /// Where the anchor point shows (layer pixels): what snaps, expressions included.
+        shown_anchor: [f64; 2],
         start: [f64; 2],
         inv: Mat3,
         l2p: Mat3,

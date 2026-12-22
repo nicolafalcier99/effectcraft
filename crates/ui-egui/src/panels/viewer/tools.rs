@@ -1,6 +1,6 @@
 use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, HANDLE, pen_id};
-use super::gizmo3d::{ARROW_GRAB, segment_distance, size_for_distance};
+use super::gizmo3d::{ARROW_GRAB, own_axes, segment_distance, size_for_distance};
 use super::pen::PenAction;
 use super::{
     CameraState, Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov, three_d, vec2, vt,
@@ -100,9 +100,9 @@ pub(super) fn axis_lead(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32, objec
     let unit = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)][axis.min(2)];
     let m = ectx.world_matrix(l);
     let wp = m.apply(anchor.into());
-    // The axis as a vector in world space: the layer's own axis turned by its world matrix, as the
-    // move arrows draw it, or the world axis itself.
-    let unit = if object { m.apply_vec(unit) } else { unit };
+    // The axis as a vector in world space: the layer's own axis without its Scale, as the move
+    // arrows decide it, or the world axis itself.
+    let unit = if object { own_axes(ectx, l, len)[axis.min(2)] } else { unit };
     let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
     let [o, e] = project_segment(&pc, wp, wp + unit)?;
     let mut s = [e[0] - o[0], e[1] - o[1]];
@@ -134,7 +134,7 @@ pub(super) fn axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, lead: Option<
     let m = ectx.world_matrix(l);
     let wp = m.apply(anchor.into());
     let unit = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)][axis.min(2)];
-    let unit = if object { m.apply_vec(unit) } else { unit };
+    let unit = if object { own_axes(ectx, l, 1.0)[axis.min(2)] } else { unit };
     let len = unit.length();
     let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
     if len.is_nan() || len <= 1e-12 || project_segment(&pc, wp, wp + unit * (lead.step / len)).is_none() {
