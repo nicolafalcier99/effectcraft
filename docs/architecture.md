@@ -135,7 +135,8 @@ on a closed clockwise mask, and the Composite of fills and strokes, which had no
 Below. What can't be kept is told when the project opens or is imported, and when a template is used:
 a Reverse Path expression, and motion blur in nested comps, which now follows the outermost comp's
 switch. It is one `Event::Notice`, which the window shows until it is dismissed or another project
-opens, and it is written to the log.
+opens. It names the first three layers or comps of a kind; the log and the `warnings` of
+`file.importProject` name all.
 
 Cineon Converter has a hidden Version parameter (`version`). In version 2, Log to Linear raises
 the exposure to `1 / gamma` before subtracting the black offset and normalizing at the white

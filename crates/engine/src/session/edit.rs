@@ -394,19 +394,28 @@ impl Session {
     }
 
     /// Tell the person, once and all together, what bringing a project up to date changed or
-    /// could not keep ([`Event::Notice`]); the log has it too.
+    /// could not keep ([`Event::Notice`]). A long list is shortened there; the log has it in full.
     pub(crate) fn tell_upgraded(&mut self, upgraded: &Upgraded) {
         let mut told = vec![];
+        let mut shortened = false;
         // (channel selection can't be animated, as in After Effects: a document that animated it
         // keeps its first value)
         let lost = &upgraded.static_channels;
         if !lost.is_empty() {
             log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
-            told.push(format!("Channel selection can't be animated: kept the first value of {}.", earlier_look::names(lost)));
+            let first = earlier_look::first_names(lost);
+            shortened |= first != earlier_look::all_names(lost);
+            told.push(format!("Channel selection can't be animated: kept the first value of {first}."));
         }
-        for message in upgraded.look_messages(self.prefs.general.switches_affect_nested_comps) {
-            log::warn!("{message}");
-            told.push(format!("{message}."));
+        let nested_switches = self.prefs.general.switches_affect_nested_comps;
+        let short = upgraded.look.messages(nested_switches, earlier_look::first_names);
+        for (short, full) in short.into_iter().zip(upgraded.look_messages(nested_switches)) {
+            log::warn!("{full}");
+            shortened |= short != full;
+            told.push(format!("{short}."));
+        }
+        if shortened {
+            told.push("The log has the full list: Help ▸ Reveal Logging File.".into());
         }
         if !told.is_empty() {
             self.events.push(Event::Notice { message: told.join("\n") });
@@ -425,10 +434,10 @@ pub struct Upgraded {
 
 impl Upgraded {
     /// What draws differently than in the version that saved the project, or was set so that it
-    /// doesn't, one sentence each without its full stop. `nested_switches`: Settings ▸ General ▸
-    /// Switches Affect Nested Comps.
+    /// doesn't, one sentence each without its full stop, with every name. `nested_switches`:
+    /// Settings ▸ General ▸ Switches Affect Nested Comps.
     pub fn look_messages(&self, nested_switches: bool) -> Vec<String> {
-        self.look.messages(nested_switches)
+        self.look.messages(nested_switches, earlier_look::all_names)
     }
 }
 

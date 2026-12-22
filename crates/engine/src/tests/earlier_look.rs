@@ -331,6 +331,40 @@ fn nested_motion_blur_of_hidden_layers_and_masks_is_told() {
     }
 }
 
+/// The notice is said once, so what it leaves out must be somewhere.
+#[test]
+fn every_changed_comp_is_named_in_the_log_and_by_the_import() {
+    crate::logging::install();
+    let mut s = nested(&[(true, true), (false, true)]);
+    let inner = s.active_comp().unwrap().layers[0].source.item().unwrap();
+    let mut comps = vec!["Outer".to_owned()];
+    for k in 2..7 {
+        let name = format!("Full List {k}");
+        s.execute("comp.new", json!({"name": name, "width": 100, "height": 100, "frameRate": 30, "duration": 2})).unwrap();
+        let cid = s.active_comp_id().unwrap();
+        add(&mut s, cid, LayerSource::Comp { item: inner }, |_, l| l.switches.motion_blur = true);
+        project(&mut s).comp_mut(cid).unwrap().enable_motion_blur = true;
+        comps.push(name);
+    }
+    let names_all = |text: &str| comps.iter().all(|name| text.contains(name));
+    let text = saved_by(&s, "0.26.0");
+    let (_, told) = open("full-list", &text);
+    let logged = crate::logging::recent();
+    assert!(logged.iter().any(|line| line.contains("Motion blur") && names_all(line)), "{logged:?}");
+    assert!(
+        told.iter().any(|m| m.contains("Motion blur") && !names_all(m) && m.contains("Reveal Logging File")),
+        "short, and says where the rest is: {told:?}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("ec-earlier-look-{}-import-list", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Old.ecproj");
+    std::fs::write(&path, text).unwrap();
+    let r = Session::default().execute("file.importProject", json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| names_all(w.as_str().unwrap())), "{r}");
+}
+
 /// A template is a project too, saved without the version that wrote it.
 #[test]
 fn a_template_of_an_older_version_tells_what_changed_when_it_is_used() {

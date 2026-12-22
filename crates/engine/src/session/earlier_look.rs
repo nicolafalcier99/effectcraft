@@ -21,8 +21,9 @@ pub(super) struct EarlierLook {
 
 impl EarlierLook {
     /// What to tell the person. `nested_switches`: Switches Affect Nested Comps is on; without it
-    /// a nested comp's motion blur is its own, as before.
-    pub(super) fn messages(&self, nested_switches: bool) -> Vec<String> {
+    /// a nested comp's motion blur is its own, as before. `names` writes a list of them:
+    /// [`first_names`] or [`all_names`].
+    pub(super) fn messages(&self, nested_switches: bool, names: fn(&[String]) -> String) -> Vec<String> {
         let mut out = vec![];
         if nested_switches && !self.nested_blur.is_empty() {
             out.push(format!(
@@ -47,10 +48,14 @@ impl EarlierLook {
 }
 
 /// The first names of `v`, and how many more there are.
-pub(super) fn names(v: &[String]) -> String {
+pub(super) fn first_names(v: &[String]) -> String {
     let more = v.len().saturating_sub(3);
     let shown = v.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{shown} and {more} more") } else { shown }
+}
+
+pub(super) fn all_names(v: &[String]) -> String {
+    v.join(", ")
 }
 
 /// Make a project from before [`effectcraft_project::PICTURE_RULES`] draw as it did, and stamp it.
