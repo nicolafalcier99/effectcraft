@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use super::frames::adaptive_samples;
@@ -68,10 +69,9 @@ impl SourceWindow {
 pub struct PairedMotion {
     source: Buf,
     samples: usize,
+    /// Empty when the samples are only averaged: a move within the sample limit, or a layer whose
+    /// samples each have to be composited on what is below ([`Renderer::paired_motion`]).
     smear: Vec<SmearRun>,
-    /// Sample pictures to be spread can be drawn on a clear canvas and their average composited
-    /// once (the layer's mode does not depend on what is below it).
-    normal: bool,
 }
 
 impl PairedMotion {
@@ -79,11 +79,22 @@ impl PairedMotion {
         self.samples
     }
 
-    /// Whether the average is composited over the backdrop instead of replacing it: then each
-    /// sample is drawn on a clear canvas, so spreading it leaves the backdrop sharp. Otherwise a
-    /// sample is drawn on the backdrop, and what it changed there is what gets spread.
+    /// Whether samples are spread: then each is drawn in Normal on a clear canvas
+    /// ([`Self::sample_layer`]) and the finished average is composited once, in the layer's mode,
+    /// so the backdrop stays sharp. Otherwise a sample is drawn on the backdrop and the average
+    /// replaces it.
     pub fn over(&self) -> bool {
-        self.normal && !self.smear.is_empty()
+        !self.smear.is_empty()
+    }
+
+    /// The layer each sample draws: `layer`, in Normal when [`Self::over`].
+    pub fn sample_layer<'l>(&self, layer: &'l Layer) -> Cow<'l, Layer> {
+        if !self.over() || layer.blend_mode == BlendMode::Normal {
+            return Cow::Borrowed(layer);
+        }
+        let mut normal = layer.clone();
+        normal.blend_mode = BlendMode::Normal;
+        Cow::Owned(normal)
     }
 
     /// The runs of samples, each with the move its pictures are spread along, if any.
@@ -100,13 +111,6 @@ impl PairedMotion {
                 (run.step, range)
             })
             .collect()
-    }
-
-    /// Where the runs are spread on a `w` x `h` canvas: over the canvas itself, whose edges stand
-    /// for what lies past them.
-    pub fn smear_area(&self, (w, h): (u32, u32)) -> SmearArea {
-        let (reach, prefilters) = smear_reach(&self.smear, [0.0, 0.0, w as f64, h as f64]);
-        SmearArea { origin: (0, 0), width: w, height: h, prefilters, reach }
     }
 }
 
@@ -447,12 +451,15 @@ impl<'a> Renderer<'a> {
 
     /// The samples of a paired move (see [`Self::paired_effect_motion`]). Where the net move of
     /// ancestor and child puts two sample pictures over [`PAIRED_SMEAR_GAP`] apart (past the
-    /// Adaptive Sample Limit), they are spread along it; moves that cancel need none.
+    /// Adaptive Sample Limit), they are spread along it; moves that cancel need none. A layer
+    /// with a track matte, layer styles, Preserve Transparency or a stencil or silhouette mode is
+    /// only averaged: spreading its finished pictures would blur the matte's edge or the backdrop.
     pub fn paired_motion(&self, ctx: &EvalCtx, layer: &Layer) -> Option<PairedMotion> {
         let source = self.masked_source(ctx, layer)?;
         let shutter = self.shutter(ctx);
         let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), shutter.samples, shutter.limit) };
-        let smear = if self.opts.draft || samples < 2 {
+        let spreads = !layer.blend_mode.is_stencil() && !layer.preserve_transparency && !styles::active(ctx, layer) && self.track_matte(ctx, layer).is_none();
+        let smear = if self.opts.draft || samples < 2 || !spreads {
             Vec::new()
         } else {
             let window = SourceWindow::of(&source);
@@ -464,23 +471,35 @@ impl<'a> Renderer<'a> {
             let mid = |i: usize| at((shutter.offset(i, samples) + shutter.offset(i + 1, samples)) * 0.5);
             smear_runs(&matrices, mid, (source.img.width as f64, source.img.height as f64), PAIRED_SMEAR_GAP)
         };
-        let normal = layer.blend_mode == BlendMode::Normal && !layer.preserve_transparency && !styles::active(ctx, layer);
-        Some(PairedMotion { source, samples, smear, normal })
+        Some(PairedMotion { source, samples, smear })
     }
 
     /// Draw sample `i` of `motion`, keeping only one masked source and one result at a time.
     /// Source/content and mask blur retain their original policy; only the baked transform and outer placement
     /// advance together. The caller averages complete layer composites, including their blend and opacity.
+    /// With `area` (spread samples, [`Self::paired_smear_area`]) the sample is drawn on a canvas of
+    /// that size, whose pixel `origin` is the target's pixel (0, 0).
     pub fn paired_sample(
         &self,
         ctx: &EvalCtx,
         layer: &Layer,
         motion: &PairedMotion,
         i: usize,
+        area: Option<SmearArea>,
         draw: impl FnOnce(&Renderer<'_>, &EvalCtx<'_>) -> Option<()>,
     ) -> Option<()> {
         let (outer, time) = self.outer_at(ctx, self.shutter(ctx).offset(i, motion.samples));
+        let (mut opts, mut top) = (self.opts, self.top);
+        if let Some(area) = area {
+            // The grown canvas is a region of interest reaching past the target.
+            let (x, y) = self.out_offset();
+            let s = opts.scale;
+            opts.roi = Some([(x - area.origin.0 as f64) / s, (y - area.origin.1 as f64) / s, f64::from(area.width) / s, f64::from(area.height) / s]);
+            top = true;
+        }
         let sample = Renderer {
+            opts,
+            top,
             outer,
             through: [None; super::opts::MAX_THROUGH],
             through_lost: false,
@@ -498,43 +517,47 @@ impl<'a> Renderer<'a> {
         let motion = self.paired_motion(ctx, layer)?;
         let (w, h) = (canvas.width, canvas.height);
         let over = motion.over();
-        let base = if over { Image::new(w, h) } else { canvas.clone() };
-        let area = motion.smear_area((w, h));
+        // Spread samples are drawn with a margin, so what lands just outside is spread inside.
+        let area = over.then(|| self.paired_smear_area(ctx, &motion, (w, h)));
+        let base = match area {
+            Some(area) => Image::new(area.width, area.height),
+            None => canvas.clone(),
+        };
+        let origin = area.map_or((0, 0), |a| (a.origin.0 as usize, a.origin.1 as usize));
+        let drawn = motion.sample_layer(layer);
         let weight = 1.0 / motion.samples as f32;
-        let add = |sum: &mut Image, image: &Image, weight: f32| {
-            for (dst, src) in sum.data.iter_mut().zip(&image.data) {
-                for channel in 0..4 {
-                    dst[channel] += src[channel] * weight;
+        // `sum`'s pixel (0, 0) is `image`'s pixel `(x, y)`.
+        let add = |sum: &mut Image, image: &Image, (x, y): (usize, usize)| {
+            let (row, stride) = (sum.width as usize, image.width as usize);
+            for (j, out) in sum.data.chunks_mut(row.max(1)).enumerate() {
+                for (dst, src) in out.iter_mut().zip(image.data.iter().skip((j + y) * stride + x)) {
+                    for channel in 0..4 {
+                        dst[channel] += src[channel] * weight;
+                    }
                 }
             }
         };
         let mut accumulated = Image::new(w, h);
         let mut sample_canvas = base.clone();
         for (step, range) in motion.runs() {
-            let mut batch = step.map(|_| Image::new(w, h));
+            let mut batch = step.map(|_| Image::new(base.width, base.height));
             for i in range {
-                self.paired_sample(ctx, layer, &motion, i, |sample, at| {
+                self.paired_sample(ctx, layer, &motion, i, area, |sample, at| {
                     sample_canvas.data.clone_from(&base.data);
-                    sample.draw_layer(at, layer, &mut sample_canvas, blank || over);
+                    sample.draw_layer(at, &drawn, &mut sample_canvas, blank || over);
                     Some(())
                 })?;
                 match &mut batch {
-                    Some(batch) => {
-                        add(batch, &sample_canvas, weight);
-                        if !over {
-                            add(batch, &base, -weight);
-                            add(&mut accumulated, &base, weight);
-                        }
-                    }
-                    None => add(&mut accumulated, &sample_canvas, weight),
+                    Some(batch) => add(batch, &sample_canvas, (0, 0)),
+                    None => add(&mut accumulated, &sample_canvas, origin),
                 }
             }
-            if let Some((step, batch)) = step.zip(batch) {
+            if let Some(((step, batch), area)) = step.zip(batch).zip(area) {
                 effectcraft_raster::accumulate_smear(&mut accumulated, &batch, area.origin, &step, MAX_SMEAR_TAPS, area.prefilters);
             }
         }
         if over {
-            canvas.blend_from(&accumulated, BlendMode::Normal, 1.0, 0);
+            canvas.blend_from(&accumulated, layer.blend_mode, 1.0, layer.id.0 as u32);
         } else {
             *canvas = accumulated;
         }
@@ -808,7 +831,16 @@ impl<'a> Renderer<'a> {
     /// as far around it as the smear reads, within the comp frame (or the region of interest
     /// reaching past it) and [`SMEAR_MARGIN`] around that. A region of interest then reads what
     /// the whole frame would, so it shows the same pixels.
-    pub fn smear_area(&self, ctx: &EvalCtx, pl: &Placement, (w, h): (u32, u32)) -> SmearArea {
+    pub fn smear_area(&self, ctx: &EvalCtx, pl: &Placement, size: (u32, u32)) -> SmearArea {
+        self.smear_area_of(ctx, &pl.smear, size)
+    }
+
+    /// [`Self::smear_area`] for the runs of a paired move.
+    pub fn paired_smear_area(&self, ctx: &EvalCtx, motion: &PairedMotion, size: (u32, u32)) -> SmearArea {
+        self.smear_area_of(ctx, &motion.smear, size)
+    }
+
+    fn smear_area_of(&self, ctx: &EvalCtx, smear: &[SmearRun], (w, h): (u32, u32)) -> SmearArea {
         let (tw, th) = (w as f64, h as f64);
         let mut bounds = [0.0, 0.0, tw, th];
         if let Some((ox, oy, rw, rh)) = self.roi_offset()
@@ -818,7 +850,7 @@ impl<'a> Renderer<'a> {
             let (fw, fh) = super::frame_size(top.width, top.height, self.opts.scale);
             bounds = [bounds[0].min(-ox), bounds[1].min(-oy), bounds[2].max(fw as f64 - ox), bounds[3].max(fh as f64 - oy)];
         }
-        let (reach, prefilters) = smear_reach(&pl.smear, bounds);
+        let (reach, prefilters) = smear_reach(smear, bounds);
         let margin = reach.min(SMEAR_MARGIN);
         let x0 = (-reach).max(bounds[0] - margin).floor();
         let y0 = (-reach).max(bounds[1] - margin).floor();

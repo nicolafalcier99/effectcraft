@@ -256,38 +256,39 @@ fn draw_paired_motion(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, c
     let motion = r.paired_motion(ctx, layer)?;
     let (w, h) = (canvas.width, canvas.height);
     let over = motion.over();
-    let base = if over { e.zeros(w, h) } else { canvas.clone() };
-    let area = motion.smear_area((w, h));
+    let area = over.then(|| r.paired_smear_area(ctx, &motion, (w, h)));
+    let base = match area {
+        Some(area) if !e.g.fits(area.width, area.height) => return None,
+        Some(area) => e.zeros(area.width, area.height),
+        None => canvas.clone(),
+    };
+    let origin = area.map_or((0, 0), |a| a.origin);
+    let crop = Mat3::translate(vec2(-(origin.0 as f64), -(origin.1 as f64)));
+    let drawn = motion.sample_layer(layer);
     let weight = 1.0 / motion.samples() as f32;
-    let add = |e: &mut Enc, sum: &GpuImage, image: &GpuImage, weight: f32| {
+    let add = |e: &mut Enc, sum: &GpuImage, image: &GpuImage, at: &Mat3| {
         let opts = ops::WarpOptions { sampling: Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
-        ops::warp(e, sum, image, &Mat3::IDENTITY, opts, Some(weight))
+        ops::warp(e, sum, image, at, opts, Some(weight))
     };
     let mut accumulated = e.zeros(w, h);
     for (step, range) in motion.runs() {
-        let mut batch = step.map(|_| e.zeros(w, h));
+        let mut batch = step.map(|_| e.zeros(base.width, base.height));
         for i in range {
-            r.paired_sample(ctx, layer, &motion, i, |sample, at| {
+            r.paired_sample(ctx, layer, &motion, i, area, |sample, at| {
                 let mut image = base.clone();
-                draw_layer(e, sample, at, layer, &mut image)?;
+                draw_layer(e, sample, at, &drawn, &mut image)?;
                 match &mut batch {
-                    Some(batch) => {
-                        *batch = add(e, batch, &image, weight);
-                        if !over {
-                            *batch = add(e, batch, &base, -weight);
-                            accumulated = add(e, &accumulated, &base, weight);
-                        }
-                    }
-                    None => accumulated = add(e, &accumulated, &image, weight),
+                    Some(batch) => *batch = add(e, batch, &image, &Mat3::IDENTITY),
+                    None => accumulated = add(e, &accumulated, &image, &crop),
                 }
                 Some(())
             })?;
         }
-        if let Some((step, batch)) = step.zip(batch) {
+        if let Some(((step, batch), area)) = step.zip(batch).zip(area) {
             accumulated = ops::smear(e, &accumulated, &batch, area.origin, &step, effectcraft_render::MAX_SMEAR_TAPS, area.prefilters);
         }
     }
-    *canvas = if over { ops::blend_full(e, canvas, &accumulated, BlendMode::Normal, 1.0, 0, None) } else { accumulated };
+    *canvas = if over { ops::blend_full(e, canvas, &accumulated, layer.blend_mode, 1.0, layer.id.0 as u32, None) } else { accumulated };
     Some(())
 }
 
