@@ -263,6 +263,8 @@ impl Tokens {
                 expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
                 // Lighter than Dark's: names and values with an expression show on a selected row too.
                 expr_text: Color32::from_rgb(0xf0, 0x8f, 0x72),
+                // Lighter than Dark's, for the same reason (Failed and Needs Output).
+                danger: Color32::from_rgb(0xff, 0x87, 0x7a),
                 ..dark
             },
             ThemeKind::Light => Tokens {

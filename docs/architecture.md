@@ -53,7 +53,8 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 
 Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`, `track → project` (the tracker options),
 `media / expr / export / gpu → render`, `export → media`, `lottie → format`, `host → engine, script`,
-`script → engine`.
+`script → engine`, `cli → effectcraft`, and `media → link` (`media` opens a `.craftlink` file as footage, and the
+frames of that footage come through the `link` crate).
 
 The frontend uses `craft-ui::docking` for atomic layout transactions and pointer drop targets,
 and `craft-ui::layout` for bounded split geometry and resize interactions. A small adapter

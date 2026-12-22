@@ -543,6 +543,8 @@ pub fn has_nextest() -> bool {
     Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success())
 }
 
+const CRAFT_LINK: &str = "craft-link";
+
 /// The tests a gate runs: the whole workspace's, or (`--affected`) only those of `packages`.
 ///
 /// With nextest the build is always the whole workspace's, as on main: Cargo unifies features
@@ -661,6 +663,19 @@ impl TestPlan {
         format!("({}) & {NOT_GPU}", any.join(" | "))
     }
 
+    /// The build of the example helper that craft-link's process tests start: a test run that names
+    /// its targets builds no examples. None when craft-link's tests are not selected.
+    pub fn helper_command(&self, record: bool) -> Option<Command> {
+        self.includes(CRAFT_LINK).then(|| {
+            let mut c = Command::new(env!("CARGO"));
+            c.args(["build", "-p", CRAFT_LINK, "--examples"]);
+            if record {
+                c.args(["--message-format", JSON_MESSAGES]);
+            }
+            c
+        })
+    }
+
     /// Lib, bin and integration tests. `record` asks Cargo for the JSON messages a unit record keeps.
     pub fn test_command(&self, record: bool) -> Command {
         let mut c = Command::new(env!("CARGO"));
@@ -680,6 +695,10 @@ impl TestPlan {
             c.arg("--lib");
         }
         c.args(["--bins", "--tests", "--no-fail-fast"]);
+        if self.includes(CRAFT_LINK) {
+            // Its helper-process tests return early, checking nothing, when the helper is missing.
+            c.env("CRAFT_LINK_REQUIRE_HELPER", "1");
+        }
         if record {
             c.args(if self.nextest { ["--cargo-message-format", JSON_MESSAGES] } else { ["--message-format", JSON_MESSAGES] });
         }
@@ -713,6 +732,7 @@ impl TestPlan {
         self.check_shard()?;
         let mut v = vec![];
         if self.nextest_share().is_some() {
+            v.extend(self.helper_command(false).iter().map(shown));
             v.push(shown(&self.test_command(false)));
         }
         if !self.runs_rest() {
@@ -757,6 +777,9 @@ impl TestPlan {
         let record = record.as_deref();
         let mut runs = vec![];
         if self.nextest_share().is_some() {
+            if let Some(mut helper) = self.helper_command(record.is_some()) {
+                runs.push(run_recorded(&mut helper, record));
+            }
             runs.push(run_recorded(&mut self.test_command(record.is_some()), record));
         }
         if self.runs_rest() {

@@ -53,6 +53,7 @@ fn shown(h: &Harness<'_, EffectcraftApp>, l: u64) -> Option<bool> {
 /// Timeline then lists the Background group under Text.
 #[test]
 fn timeline_animate_menu_turns_the_background_on_and_lists_its_rows() {
+    let _device = crate::gpu_test::lock();
     let (s, l) = session();
     let text = s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().uid;
     let mut h = harness(s);
@@ -88,6 +89,7 @@ fn timeline_animate_menu_turns_the_background_on_and_lists_its_rows() {
 /// click and off by Space; the value rows show only while it is on.
 #[test]
 fn properties_background_check_box_turns_the_box_on_and_off() {
+    let _device = crate::gpu_test::lock();
     let (mut s, l) = session();
     s.execute("layer.select", json!({"layers": [l]})).unwrap();
     let mut h = harness(s);
@@ -127,6 +129,7 @@ fn properties_background_check_box_turns_the_box_on_and_off() {
 /// four number rows are named after their property. (Two lines, one box per line, round corners.)
 #[test]
 fn properties_background_controls_are_named_for_screen_readers() {
+    let _device = crate::gpu_test::lock();
     let (mut s, l) = session();
     s.execute("layer.setText", json!({"layer": l, "text": "Two lines\nof text"})).unwrap();
     s.execute("layer.setTextBackground", json!({"layer": l})).unwrap();
@@ -173,6 +176,7 @@ fn properties_background_controls_are_named_for_screen_readers() {
 /// the colour picker; a hex code typed there sets the box's colour, keeping its alpha.
 #[test]
 fn properties_background_color_swatch_sets_the_box_colour() {
+    let _device = crate::gpu_test::lock();
     let (mut s, l) = session();
     s.execute("layer.setTextBackground", json!({"layer": l})).unwrap();
     s.execute("layer.select", json!({"layers": [l]})).unwrap();
@@ -216,6 +220,7 @@ fn properties_background_color_swatch_sets_the_box_colour() {
 /// of both, as its number rows do.
 #[test]
 fn properties_background_fit_and_color_reach_every_selected_layer() {
+    let _device = crate::gpu_test::lock();
     let (mut s, a) = session();
     let b = s.execute("layer.newText", json!({"text": "Second", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
     for l in [a, b] {
@@ -249,4 +254,22 @@ fn properties_background_fit_and_color_reach_every_selected_layer() {
         let c = prop(&h, l, "text/background/color").as_color();
         assert!(c[0] > 0.99 && c[1] < 0.01 && c[2] < 0.01, "layer {l}: {c:?}");
     }
+}
+
+/// With two text layers selected, the check box turns the Background on for both, in one undo
+/// step.
+#[test]
+fn properties_background_check_box_reaches_every_selected_layer() {
+    let _device = crate::gpu_test::lock();
+    let (mut s, a) = session();
+    let b = s.execute("layer.newText", json!({"text": "Second", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let steps = s.history.undo.len();
+    let mut h = harness(s);
+    h.state_mut().show_panel(PanelKind::Properties);
+    h.run_steps(4);
+    let at = center(&h, "properties.textBackground.show");
+    click_at(&mut h, at);
+    assert_eq!((shown(&h, a), shown(&h, b)), (Some(true), Some(true)));
+    assert_eq!(h.state().session.history.undo.len(), steps + 1);
 }

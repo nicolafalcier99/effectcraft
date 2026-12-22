@@ -392,6 +392,27 @@ fn opening_a_formatting_tab_keeps_the_text_selection() {
     assert!(doc.style_at(1).faux_bold && !doc.style_at(7).faux_bold, "only \"Hello\" is bold");
 }
 
+/// #831, the press on a tab itself: with the floating window widened so that the Properties tab is
+/// on its strip, clicking it keeps the edit and its selected characters.
+#[test]
+fn pressing_a_visible_formatting_tab_keeps_the_text_selection() {
+    let (mut h, lid) = editing_beside_a_full_group();
+    let wide = effectcraft_ui_egui::dock_command::rect_of([700.0, 430.0, 800.0, 360.0]);
+    h.state_mut().apply_dock(craft_behavior::dock::Action::move_floating(PanelKind::EffectsPresets, wide)).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find("properties.text.style").is_none(), "Properties is behind Effects & Presets");
+    let tab = rect(&h, "panel.tab.Properties").center();
+    click(&mut h, tab, Modifiers::NONE);
+    assert!(h.state().auto.find("properties.text.style").is_some(), "the tab opened Properties");
+    assert_eq!(edited(&h), (lid, "Hello world".into(), 0, 5), "the edit and its selection are kept");
+    h.state_mut().show_panel(PanelKind::Character);
+    h.run_steps(3);
+    let bold = rect(&h, "character.fauxBold").center();
+    click(&mut h, bold, Modifiers::NONE);
+    let doc = layer_doc(&h.state().session, LayerId(lid)).unwrap();
+    assert!(doc.style_at(1).faux_bold && !doc.style_at(7).faux_bold, "only \"Hello\" is bold");
+}
+
 #[test]
 fn keys_after_a_click_away_skip_the_text() {
     let mut s = Session::default();

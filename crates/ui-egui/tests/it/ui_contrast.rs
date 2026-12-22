@@ -56,7 +56,6 @@ const KNOWN_BELOW: &[(&str, &str, f64)] = &[
     ("darker", "white on accent (primary button)", 3.46),
     ("darker", "danger text on panel", 4.37),
     ("darker", "field border on panel", 1.55),
-    ("charcoal", "danger text on panel", 4.28),
     ("light", "faint text on panel", 4.46),
     ("light", "white on accent (primary button)", 3.46),
     ("light", "danger text on panel", 3.23),
@@ -90,4 +89,12 @@ fn print_and_hold_the_theme_contrast() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Charcoal's red status text (Failed, Needs Output) also reads on a selected Render Queue row.
+#[test]
+fn charcoal_danger_text_reads_on_a_selected_row() {
+    let t = Tokens::for_kind(ThemeKind::Charcoal);
+    let r = ratio(t.danger, t.row_selected);
+    assert!(r >= 4.5, "{r:.2}:1");
 }

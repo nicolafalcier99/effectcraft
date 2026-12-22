@@ -1018,6 +1018,20 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         }
     }
 
+    #[test]
+    fn craft_link_tests_run_with_their_helper_built_and_required() {
+        let required = |plan: &crate::TestPlan| plan.test_command(false).get_envs().any(|(k, v)| k == "CRAFT_LINK_REQUIRE_HELPER" && v.is_some());
+        for packages in [vec![], vec!["craft-link"]] {
+            let plan = test_plan(&packages, &[], true, true);
+            assert!(required(&plan));
+            let shows = plan.describe().unwrap().join("\n");
+            let (build, run) = (shows.find("build -p craft-link --examples"), shows.find("nextest run"));
+            assert!(build.is_some() && build < run, "{shows}");
+        }
+        let other = test_plan(&["effectcraft-time"], &[], true, true);
+        assert!(!required(&other) && other.helper_command(false).is_none());
+    }
+
     fn labels(s: &[Step]) -> Vec<String> {
         s.iter().map(|s| s.label.clone()).collect()
     }

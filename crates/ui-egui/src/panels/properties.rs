@@ -146,7 +146,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         divider(&p, x0, w, y - 4.0, &t);
         y = paragraph_section(app, ui, &p, &layer, &doc, x0, w, y + 4.0, &mut actions);
         divider(&p, x0, w, y - 4.0, &t);
-        y = background_section(app, ui, &p, &layer, &ectx, x0, w, y + 4.0, &mut actions);
+        let cx = SectionCx { p: &p, layer: &layer, ectx: &ectx, x0, w };
+        y = background_section(app, ui, &cx, y + 4.0, &mut actions);
         divider(&p, x0, w, y - 4.0, &t);
         section_header(app, &p, x0, w, y + 4.0, "Text Animation", "properties.textAnimation");
         y += ROW_H + 10.0;
@@ -205,21 +206,20 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     watch.end(app, &ctx);
 }
 
+/// What a section of the panel is drawn for, and where across the panel.
+struct SectionCx<'a, 'e> {
+    p: &'a egui::Painter,
+    layer: &'a Layer,
+    ectx: &'a EvalCtx<'e>,
+    x0: f32,
+    w: f32,
+}
+
 /// Background section of a text layer (a box behind the text that follows the text's size): a
 /// check box that turns it on and off, a line that says why it is not drawn when it can't be,
 /// and, while it is on, its Fit To choice and its numbers. Returns the y below it.
-#[allow(clippy::too_many_arguments)]
-fn background_section(
-    app: &mut EffectcraftApp,
-    ui: &mut egui::Ui,
-    p: &egui::Painter,
-    layer: &Layer,
-    ectx: &EvalCtx,
-    x0: f32,
-    w: f32,
-    mut y: f32,
-    actions: &mut Actions,
-) -> f32 {
+fn background_section(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &SectionCx, mut y: f32, actions: &mut Actions) -> f32 {
+    let &SectionCx { p, layer, ectx, x0, w } = cx;
     let t = app.tokens;
     let group = layer.props.group("text/background");
     let on = group.is_some_and(|g| g.get("enabled").is_none_or(|q| q.value.as_bool()));
@@ -230,7 +230,7 @@ fn background_section(
     let resp = widgets::checkbox(ui, cr, on, &t, egui::Id::unique("props-text-background"));
     crate::a11y::check_box(&resp, title, on, true);
     if resp.changed() {
-        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on})));
+        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on, "selected": true})));
     }
     app.auto.add("properties.textBackground.show", cr, title);
     p.text(pos2(cr.max.x + 8.0, y + ROW_H / 2.0), Align2::LEFT_CENTER, title, Tokens::semibold(12.0), t.text);
