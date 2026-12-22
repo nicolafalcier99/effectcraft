@@ -31,7 +31,10 @@ const SMEAR_MARGIN: f64 = 128.0;
 pub const MAX_SMEAR_TAPS: usize = 64;
 
 /// The move between two samples (pixels) past which a plain layer's samples are spread along it.
-const SMEAR_GAP: f64 = 1.0;
+/// A little over a pixel: within the Adaptive Sample Limit a steady move gets about one sample a
+/// pixel, `n` samples over `n - 1` steps, so with 16 or more they land up to 16/15 px apart and
+/// need no spread.
+const SMEAR_GAP: f64 = 1.1;
 
 /// [`SMEAR_GAP`] for a styled layer's stack and for a shape placed before its effects. These are
 /// the average of whole sub-sample pictures; a bilinear sample is two pixels wide, so up to here
@@ -1131,8 +1134,8 @@ pub struct Placement {
     pub sampling: effectcraft_raster::Sampling,
     /// Dissolve noise seed.
     pub seed: u32,
-    /// Where the sub-samples land over a pixel apart (the layer moves further in the shutter
-    /// than the Adaptive Sample Limit has samples for): runs of them, in order, each with the
+    /// Where the sub-samples land clearly over a pixel apart (mostly a layer that moves further
+    /// in the shutter than the Adaptive Sample Limit has samples for): runs of them, in order, each with the
     /// move from one sample to the next (output pixel → output pixel) it is spread along
     /// ([`effectcraft_raster::accumulate_smear`]), or none for a run drawn as it is. Empty when
     /// every sample is drawn as it is.

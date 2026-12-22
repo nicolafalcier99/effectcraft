@@ -243,3 +243,20 @@ fn a_move_there_and_back_stays_one_smear_on_its_line() {
     assert!((42..=362).all(|x| img.get(x, 42)[3] > 1e-4), "a gap on the path");
     assert!((0..450).all(|x| img.get(x, 30)[3] < 1e-4 && img.get(x, 54)[3] < 1e-4), "light off the path");
 }
+
+#[test]
+fn only_a_move_past_the_sample_limit_gets_a_smear() {
+    // the smeared runs of a column moving `px` a frame (half of it in the shutter) under a limit
+    // of 128 samples
+    let smear = |px: f64| {
+        let (p, cid) = scene_with(1, &[(0.0, 960.5 - px, false), (2.0, 960.5 + px, false)], 128, 16);
+        let r = Renderer::new(&p, &Stripes, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.eval_ctx(cid, frame(1.0)).unwrap();
+        let layer = &p.comp(cid).unwrap().layers[0];
+        r.placement(&ctx, layer, &r.content_buf(&ctx, layer).unwrap()).smear
+    };
+    // 99.5 px in the shutter: 100 samples, a little over a pixel apart
+    assert!(smear(199.0).is_empty(), "a move the samples cover is only averaged");
+    // 200 px: the 128 samples land over one and a half pixels apart
+    assert!(!smear(400.0).is_empty(), "a move past the limit is smeared");
+}
