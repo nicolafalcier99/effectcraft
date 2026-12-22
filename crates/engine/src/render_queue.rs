@@ -251,6 +251,36 @@ pub enum ItemUpdate {
 }
 
 impl ItemUpdate {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Started { id, .. } | Self::Finished { id, .. } => *id,
+        }
+    }
+
+    /// Put what happened on the queue item it happened to.
+    fn apply(&self, item: &mut RenderQueueItem) {
+        match self {
+            Self::Started { unix, .. } => {
+                item.status = RenderStatus::Rendering;
+                item.started = Some(*unix);
+                item.render_time = None;
+                item.last_timing = None;
+            }
+            Self::Finished { status, seconds, output, timing, .. } => {
+                item.status = status.clone();
+                // A rendered item is done: untick Render so the next Render does not take it again.
+                if matches!(status, RenderStatus::Done) {
+                    item.render = false;
+                }
+                item.render_time = Some(*seconds);
+                if output.is_some() {
+                    item.last_output = output.clone();
+                }
+                item.last_timing = timing.clone();
+            }
+        }
+    }
+
     fn outcome(&self) -> Option<LastRenderItem> {
         match self {
             Self::Finished { id, status, seconds, .. } => Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds }),
@@ -428,6 +458,13 @@ impl JobShared {
         lock(&self.state).clone()
     }
 
+    /// The first path this run holds for `item`'s output `module`, else for the item.
+    fn held_output(&self, item: u64, module: &OutputModule) -> Option<String> {
+        let q = lock(&self.waiting);
+        let entry = q.current.iter().chain(q.queue.iter()).find(|e| e.id() == Some(item))?;
+        entry.modules.iter().find(|(m, _)| m.output == *module).or_else(|| entry.modules.first()).map(|(_, path)| path.clone())
+    }
+
     /// Where `item` is in this run; `None`: not in it (never was, or finished).
     fn place(&self, item: u64) -> Option<RunPlace> {
         let q = lock(&self.waiting);
@@ -542,8 +579,13 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
 /// web app's downloads) since the session started, of every output module and every item, also
 /// one removed from the queue since. With no folder to read, Version Number counts these, so no
 /// render is handed a name an earlier one had ([`Session::versioned_output`]).
+///
+/// It also records how each item's last render here ended, for the open project only.
 #[derive(Default)]
 pub struct HandedOn {
+    /// By item id: the item as it was at its Render press, with that run's updates on it. Undo
+    /// and redo read it for an item that was not in the list when its render ended.
+    pub(crate) results: HashMap<u64, RenderQueueItem>,
     /// Of items whose render started.
     taken: Vec<String>,
     /// Of the running render's items that have not started yet, by item.
@@ -1248,13 +1290,35 @@ impl Session {
     }
 
     /// No new queue item may have an id at or below this: the highest id in the render job that
-    /// is not polled yet (`0` when there is none). An item can leave the list while it renders
-    /// (undo of its add, deleting its composition); a new item with its id would show that
-    /// render's progress, be locked, and end with its status.
+    /// is not polled yet, or rendered since the project was opened (`0` when there is none). An
+    /// item can leave the list while it renders (undo of its add, deleting its composition); a
+    /// new item with its id would show that render's progress, be locked, and end with its
+    /// status.
     pub(crate) fn queue_id_floor(&self) -> u64 {
-        let Some(job) = &self.render_job else { return 0 };
+        let rendered = self.handed_on.results.keys().copied().max().unwrap_or(0);
+        let Some(job) = &self.render_job else { return rendered };
         let remote = job.remote.as_ref().and_then(|r| r.ids.iter().copied().max()).unwrap_or(0);
-        lock(&job.shared.waiting).top.max(remote)
+        lock(&job.shared.waiting).top.max(remote).max(rendered)
+    }
+
+    /// The file an item's Output To stands for now. With the automatic Version Number, an item
+    /// in the running render names the file that render holds for it (counting the folder again
+    /// would name the next one); otherwise [`Session::resolve_output`].
+    pub fn current_output(&self, item: &RenderQueueItem) -> Option<String> {
+        if item.output.output.contains(VERSION_TOKEN)
+            && let Some(job) = self.render_job.as_ref().filter(|j| j.remote.is_none() && !j.is_finished())
+            && let Some(path) = job.shared.held_output(item.id, &item.output)
+        {
+            return Some(path);
+        }
+        self.resolve_output(item)
+    }
+
+    /// Note the queue items `ids` as they are at their Render press ([`HandedOn::results`]).
+    fn record_run_items(&mut self, ids: &[u64]) {
+        for item in self.project.render_queue.iter().filter(|i| ids.contains(&i.id)) {
+            self.handed_on.results.insert(item.id, item.clone());
+        }
     }
 
     /// Whether the running render can be paused (`pause`) or resumed now, and why not.
@@ -1516,6 +1580,7 @@ impl Session {
             q.push(&self.project, !allow_missing, self.prefs.general.switches_affect_nested_comps, items);
             lock(&shared.state).items_total += ids.len();
         }
+        self.record_run_items(&ids);
         self.mark_not_rendered(problems, &refused);
         if ids.is_empty() {
             return Err(match refused.as_slice() {
@@ -1619,6 +1684,7 @@ impl Session {
             });
         }
         let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
+        self.record_run_items(&ids);
         // Files that are handed on are taken from now: the next number is above them also while
         // this render runs ([`HandedOn`]).
         if !self.outputs_on_disk() {
@@ -1755,40 +1821,21 @@ impl Session {
                     ItemUpdate::Started { id, .. } => self.handed_on.start(*id),
                     ItemUpdate::Finished { id, .. } => self.handed_on.finish(*id),
                 }
+                if let Some(item) = self.handed_on.results.get_mut(&u.id()) {
+                    u.apply(item);
+                }
             }
             if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
                 self.last_render_item = Some(last);
             }
             self.edit_without_undo(|p| {
                 for u in &updates {
-                    match u {
-                        ItemUpdate::Started { id, unix } => {
-                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                i.status = RenderStatus::Rendering;
-                                i.started = Some(*unix);
-                                i.render_time = None;
-                                i.last_timing = None;
-                            }
-                        }
-                        ItemUpdate::Finished { id, status, seconds, output, timing } => {
-                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                i.status = status.clone();
-                                // A rendered item is done: untick Render so the next Render does not take it again.
-                                if matches!(status, RenderStatus::Done) {
-                                    i.render = false;
-                                }
-                                i.render_time = Some(*seconds);
-                                if output.is_some() {
-                                    i.last_output = output.clone();
-                                }
-                                i.last_timing = timing.clone();
-                                if let (RenderStatus::Done, Some(o)) = (status, output)
-                                    && !i.post_render.is_none()
-                                {
-                                    post.push((*id, o.clone()));
-                                }
-                            }
-                        }
+                    let Some(i) = p.render_queue.iter_mut().find(|i| i.id == u.id()) else { continue };
+                    u.apply(i);
+                    if let ItemUpdate::Finished { status: RenderStatus::Done, output: Some(o), .. } = u
+                        && !i.post_render.is_none()
+                    {
+                        post.push((i.id, o.clone()));
                     }
                 }
             });

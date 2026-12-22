@@ -577,17 +577,17 @@ fn output_calls(it: &RenderQueueItem, params: &Value, picked: &[u64], queue: &[R
 
 /// The file name the Output To line shows. For an item on the automatic version number the
 /// engine reads the output folder to find the next number, so the text is kept for up to a
-/// second (while the project and the name template stay as they are) instead of asked on every
-/// frame. Panel state only: a render always asks the engine again.
+/// second (while the project, the name template and the item's place in the running render stay
+/// as they are) instead of asked on every frame. Panel state only: a render always asks the engine again.
 fn shown_output(app: &EffectcraftApp, ui: &egui::Ui, it: &RenderQueueItem) -> String {
-    let resolve = || app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into());
+    let resolve = || app.session.current_output(it).unwrap_or_else(|| "Not yet specified".into());
     if !it.output.output.contains(VERSION_TOKEN) {
         return resolve();
     }
     let id = egui::Id::unique(("rq-shown", it.id));
     let now = ui.input(|i| i.time);
-    let key = (app.session.revision, it.output.output.clone());
-    if let Some((at, kept, shown)) = ui.ctx().data(|d| d.get_temp::<(f64, (u64, String), String)>(id))
+    let key = (app.session.revision, it.output.output.clone(), app.session.run_place(it.id));
+    if let Some((at, kept, shown)) = ui.ctx().data(|d| d.get_temp::<(f64, (u64, String, Option<RunPlace>), String)>(id))
         && kept == key
         && (now - at).abs() < 1.0
     {

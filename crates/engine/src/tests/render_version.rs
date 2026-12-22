@@ -474,3 +474,47 @@ fn a_render_that_fails_after_handing_on_a_file_keeps_that_name_taken() {
     unique.dedup();
     assert_eq!(unique.len(), handed.len(), "the retry reused the name of a file the failed render handed on: {handed:?}");
 }
+
+/// An exporter that creates its file and then waits to be let go: a render caught in the middle.
+struct Gated(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl crate::Exporter for Gated {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        std::fs::write(job.path, EARLIER).map_err(|e| e.to_string())?;
+        // (an error once the test drops the sender: the worker never stays behind)
+        let _ = self.0.lock().unwrap().recv();
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// While an item renders, its listing names the file being written, not the one after it.
+#[test]
+fn the_item_that_renders_names_the_file_it_writes() {
+    let mut f = Fixture::new("version-while-rendering");
+    f.comp("Comp");
+    let (release, gate) = std::sync::mpsc::channel();
+    f.s.exporter = Some(std::sync::Arc::new(Gated(std::sync::Mutex::new(gate))));
+    f.s.execute("renderQueue.add", json!({"output": AUTOMATIC, "log": "plusSettings"})).unwrap();
+    f.s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    let written = f.path("Comp_r1.mp4");
+    let started = std::time::Instant::now();
+    while !written.is_file() {
+        assert!(started.elapsed().as_secs() < 20, "the render never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let list = f.s.execute("renderQueue.list", json!({})).unwrap();
+    let item = &list["items"][0];
+    assert_eq!(item["outputPath"], list["progress"]["output"], "{list}");
+    assert_eq!(path_of(&item["outputPath"]), written, "{list}");
+    assert_eq!(item["versionNumber"], json!(1), "{list}");
+    assert_eq!(item["logPath"], json!(effectcraft_project::render_queue::log_path(&written.to_string_lossy())), "{list}");
+    drop(release);
+    while f.s.is_rendering() {
+        assert!(started.elapsed().as_secs() < 40, "the render never ended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    f.s.poll_render();
+}

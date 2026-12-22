@@ -179,16 +179,35 @@ impl Session {
         });
     }
 
-    /// An older state can hold a queue item as Rendering. One that the running render does not
-    /// hold takes its status and results from `from`: nothing else would ever end it.
+    /// An older state can hold a queue item from before a render of it ended. How a render ended
+    /// is no undo step, so an item that the running render does not hold takes its status and
+    /// results from `from`, the project before the restore, or, when `from` lacks it (its add was
+    /// undone during the render), from what this session's renders recorded.
+    ///
+    /// An item restored as Rendering always takes them (without either it becomes User Stopped:
+    /// nothing else would ever end it). Any other one only takes a render that ended after the
+    /// restored state (another start time) of an unchanged item: one ticked again on purpose has
+    /// the same start time and stays as it is.
     fn keep_render_results(&mut self, from: &Project) {
+        let has_ended = |i: &&RenderQueueItem| matches!(i.status, RenderStatus::Done | RenderStatus::UserStopped | RenderStatus::Failed(_));
         let ended: Vec<RenderQueueItem> = self
             .project
             .render_queue
             .iter()
-            .filter(|i| i.status == RenderStatus::Rendering && self.run_place(i.id).is_none())
-            .filter_map(|i| from.render_queue.iter().find(|f| f.id == i.id && f.comp == i.comp))
-            .cloned()
+            .filter(|i| self.run_place(i.id).is_none())
+            .filter_map(|i| {
+                let same = |f: &&RenderQueueItem| f.id == i.id && f.comp == i.comp;
+                let held = from.render_queue.iter().find(same);
+                let recorded = self.handed_on.results.get(&i.id).filter(same);
+                if i.status == RenderStatus::Rendering {
+                    let stopped = || RenderQueueItem { status: RenderStatus::UserStopped, ..i.clone() };
+                    return Some(held.or_else(|| recorded.filter(has_ended)).cloned().unwrap_or_else(stopped));
+                }
+                held.or(recorded)
+                    .filter(has_ended)
+                    .filter(|was| was.started != i.started && was.settings == i.settings && was.output == i.output && was.extra_outputs == i.extra_outputs)
+                    .cloned()
+            })
             .collect();
         if ended.is_empty() {
             return;
@@ -335,6 +354,7 @@ impl Session {
         }
         self.render_job = None;
         self.last_render_item = None;
+        self.handed_on.results.clear();
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;
@@ -352,6 +372,12 @@ impl Session {
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
+        // No render of this project runs here. A project saved (or auto-saved) during a render or
+        // its pause holds that item as Rendering, which nothing would ever end.
+        for i in p.render_queue.iter_mut().filter(|i| i.status == RenderStatus::Rendering) {
+            i.status = if i.render { RenderStatus::Queued } else { RenderStatus::Unqueued };
+            i.started = None;
+        }
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
         // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so
