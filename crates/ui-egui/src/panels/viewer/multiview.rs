@@ -453,7 +453,7 @@ pub(crate) fn lock_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usiz
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let p = ui.painter();
     p.rect_filled(r, 3.0, Color32::from_black_alpha(if resp.hovered() { 170 } else { 110 }));
-    let ink = if locked { t.accent } else { Color32::from_white_alpha(220) };
+    let ink = if locked { t.accent_text } else { Color32::from_white_alpha(220) };
     let stroke = Stroke::new(1.5, ink);
     let c = r.center();
     let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(8.0, 6.0));

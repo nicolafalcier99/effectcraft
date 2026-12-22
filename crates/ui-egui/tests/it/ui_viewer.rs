@@ -1049,6 +1049,36 @@ fn shape_drag_ghost_normalises_the_same_way_as_the_release() {
     }
 }
 
+/// Charcoal's accent is a dark fill blue, too weak for text: without a tool Stroke the ghost's
+/// caption takes a colour that reads, while the outline keeps the accent.
+#[test]
+fn shape_drag_ghost_caption_is_readable_in_charcoal() {
+    use egui::epaint::Shape;
+    fn caption_colors(s: &Shape, out: &mut Vec<egui::Color32>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| caption_colors(s, out)),
+            Shape::Text(t) if t.galley.text() == "New shape layer" => out.extend(t.galley.job.sections.iter().map(|s| s.format.color)),
+            _ => {}
+        }
+    }
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().set_theme(&ctx, effectcraft_ui_egui::theme::ThemeKind::Charcoal);
+    h.state_mut().session.state.shape_tool.stroke_width = 0.0;
+    h.state_mut().ui.tool = Tool::Rectangle;
+    h.run_steps(3);
+    let (a, b) = (screen(&h, [140.0, 100.0]), screen(&h, [400.0, 300.0]));
+    drag_while_pressed(&mut h, a, b, egui::Modifiers::default());
+    let mut colors = vec![];
+    for c in &h.output().shapes {
+        caption_colors(&c.shape, &mut colors);
+    }
+    let background = h.state().tokens.pasteboard;
+    assert!(!colors.is_empty(), "the caption is drawn");
+    assert!(colors.iter().all(|c| effectcraft_ui_egui::theme::contrast_ratio(*c, background) >= 4.5), "{colors:?} on {background:?}");
+    release(&mut h, b, egui::Modifiers::default());
+}
+
 #[test]
 fn shape_drag_ghost_shows_where_the_shape_will_land() {
     let (from, to) = ([140.0, 100.0], [400.0, 300.0]);

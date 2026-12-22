@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, Icon};
-use crate::theme::{ThemeKind, Tokens};
+use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
 mod marquee;
@@ -4315,8 +4315,8 @@ fn layer_bar_paint(g: &Rw, rc: &RowCtx<'_>) -> (Rect, Color32) {
     let lc = t.label(layer.label);
     let fill = bar_color(lc, is_sel);
     gp.rect_filled(bar, 0.0, fill);
-    if t.kind == ThemeKind::Charcoal {
-        gp.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_white_alpha(40)), StrokeKind::Inside);
+    if t.layer_bar_edge.a() > 0 {
+        gp.rect_stroke(bar, 0.0, Stroke::new(1.0, t.layer_bar_edge), StrokeKind::Inside);
     }
     if is_sel {
         gp.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_white_alpha(90)), StrokeKind::Inside);
@@ -5153,6 +5153,14 @@ fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
     if let Some([prev, mid, next]) = keys {
         let lt = layer.layer_time(time);
         let at_key = effectcraft_engine::keyframe::key_at(&prop.keys, lt).is_some();
+        // Made in the order they show, so Tab walks them from left to right.
+        let name = |action: &str| format!("{}: {} ({})", tr(action), shown_name(prop), layer.name);
+        let prev_r = ui.interact(prev, egui::Id::unique(("kprev", uid)), Sense::click());
+        crate::a11y::button(&prev_r, &name("Previous keyframe"), true);
+        let mid_r = ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click());
+        crate::a11y::toggle_button(&mid_r, &name("Add or remove keyframe"), at_key);
+        let next_r = ui.interact(next, egui::Id::unique(("knext", uid)), Sense::click());
+        crate::a11y::button(&next_r, &name("Next keyframe"), true);
         let hover = |r: Rect| ui.rect_contains_pointer(r);
         super::properties::triangle(&lp, prev.center(), true, if hover(prev) { t.text } else { t.text_dim });
         super::properties::triangle(&lp, next.center(), false, if hover(next) { t.text } else { t.text_dim });
@@ -5163,20 +5171,29 @@ fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
             kc,
             Stroke::new(1.0, if hover(mid) { t.text } else { t.text_dim }),
         ));
-        if ui.interact(prev, egui::Id::unique(("kprev", uid)), Sense::click()).clicked()
+        // The focus outline is cut where the outline columns are, like the arrows themselves.
+        let clip = ui.clip_rect();
+        ui.set_clip_rect(clip.intersect(lp.clip_rect()));
+        for r in [&prev_r, &mid_r, &next_r] {
+            widgets::focus_outline(ui, r, &t);
+        }
+        ui.set_clip_rect(clip);
+        if prev_r.clicked()
             && let Some(k) = prop.keys.iter().rev().find(|k| layer.comp_time(k.time).0 < time.0 - fr.frame_duration().0 / 2)
         {
             ui_actions.push(UiAct::SetTime(layer.comp_time(k.time)));
         }
-        if ui.interact(next, egui::Id::unique(("knext", uid)), Sense::click()).clicked()
+        if next_r.clicked()
             && let Some(k) = prop.keys.iter().find(|k| layer.comp_time(k.time).0 > time.0 + fr.frame_duration().0 / 2)
         {
             ui_actions.push(UiAct::SetTime(layer.comp_time(k.time)));
         }
-        if ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click()).clicked() {
+        if mid_r.clicked() {
             actions.push(("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid})));
         }
+        app.auto.add(&format!("timeline.prop.{uid}.prevKey"), prev, "Previous keyframe");
         app.auto.add(&format!("timeline.prop.{uid}.addKey"), mid, "Add or remove keyframe");
+        app.auto.add(&format!("timeline.prop.{uid}.nextKey"), next, "Next keyframe");
     }
 }
 
@@ -7271,7 +7288,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
         let label = if levels { "Link Channels" } else { "Constrain Proportions" };
         let resp = ui.interact(lr, egui::Id::unique(("tl-link", uid)), Sense::click()).on_hover_text(crate::i18n::tr(label));
-        icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
+        icons::paint(p, lr, Icon::Link, if linked { t.accent_text } else { t.text_faint });
         app.auto.add(&format!("timeline.prop.{uid}.link"), lr, label);
         if resp.clicked() {
             app.ui.timeline.toggle_link(uid, !size);
