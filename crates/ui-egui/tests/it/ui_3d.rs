@@ -268,7 +268,10 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2) {
 
 /// A selected 3D solid (`w` x `h`) in an empty 640x360 comp seen by the default camera.
 fn gizmo_harness(w: u32, h: u32) -> (Harness<'static, EffectcraftApp>, u64) {
-    let mut s = Session::default();
+    gizmo_harness_in(Session::default(), w, h)
+}
+
+fn gizmo_harness_in(mut s: Session, w: u32, h: u32) -> (Harness<'static, EffectcraftApp>, u64) {
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": w, "height": h})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
@@ -699,7 +702,8 @@ fn a_ring_drag_is_forgotten_after_a_lost_release() {
 /// what the expression makes of it.
 #[test]
 fn a_ring_on_a_property_with_an_expression_does_not_jump() {
-    let (mut h, solid) = gizmo_harness(200, 200);
+    // (a session that evaluates expressions)
+    let (mut h, solid) = gizmo_harness_in(effectcraft_host::session(), 200, 200);
     h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
     h.state_mut().session.execute("prop.setExpression", json!({"layer": solid, "path": "transform/rotation", "expression": "value + 90"})).unwrap();
     settle(&mut h);
