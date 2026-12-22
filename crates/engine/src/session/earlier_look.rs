@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use effectcraft_keyframe::Value;
-use effectcraft_project::{ItemId, ItemKind, Layer, LayerSource, Node, Project, PropGroup, Property};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MaskMotionBlur, Node, Project, PropGroup, Property};
 
 /// What [`keep_earlier_look`] could not keep, or changed a setting for (names of layers and comps).
 #[derive(Debug, Default)]
@@ -93,17 +93,19 @@ struct Nested {
 /// their own comp's switch and those of all precomp layers above, and now follow the switch of the
 /// outermost comp.
 fn nested_blur_changes(p: &Project) -> Vec<String> {
-    let blurs = |l: &Layer| l.switches.video && l.switches.motion_blur && l.source.is_av();
+    let blurs = |l: &Layer| l.source.is_av() && (l.switches.motion_blur || has_blurred_mask(l));
     // Where each comp is nested, and whether that precomp layer's Motion Blur switch is on.
     let mut nested_in: HashMap<ItemId, HashSet<(ItemId, bool)>> = HashMap::new();
     let mut todo = vec![];
     for (id, c) in p.comps() {
-        for l in c.layers.iter().filter(|l| l.switches.video) {
+        let drawn = drawn_layers(c);
+        let mut drawn = c.layers.iter().filter(|l| drawn.contains(&l.id));
+        for l in drawn.clone() {
             if let LayerSource::Comp { item } = l.source {
                 nested_in.entry(item).or_default().insert((*id, l.switches.motion_blur));
             }
         }
-        if c.layers.iter().any(blurs) {
+        if drawn.any(blurs) {
             let cases = [(false, false), (false, true), (true, false), (true, true)];
             todo.extend(
                 cases
@@ -128,6 +130,32 @@ fn nested_blur_changes(p: &Project) -> Vec<String> {
         .filter(|(id, c)| changes.contains(&Nested { comp: **id, through: true, outermost: c.enable_motion_blur }))
         .filter_map(|(id, _)| p.item(*id).map(|i| i.name.clone()))
         .collect()
+}
+
+/// The layers of a comp that may be in its picture: those with their eye on, the track mattes of
+/// these (choosing a matte turns its eye off), and the layers that any of them picks in an effect.
+fn drawn_layers(c: &Comp) -> HashSet<LayerId> {
+    let visible = c.layers.iter().filter(|l| l.switches.video);
+    let mut todo: Vec<LayerId> = visible.flat_map(|l| std::iter::once(l.id).chain(l.track_matte.map(|m| m.layer))).collect();
+    let mut drawn = HashSet::new();
+    while let Some(id) = todo.pop() {
+        if drawn.insert(id)
+            && let Some(l) = c.layer(id)
+        {
+            todo.extend(l.picked_layers());
+        }
+    }
+    drawn
+}
+
+/// Whether the layer has a moving mask with Motion Blur On, which blurs without the layer's switch.
+fn has_blurred_mask(l: &Layer) -> bool {
+    l.masks().is_some_and(|masks| {
+        masks.groups().any(|m| {
+            matches!(m.kind, GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. })
+                && m.get("path").is_some_and(|path| path.keys.len() > 1 || path.has_expression())
+        })
+    })
 }
 
 /// Set the Composite of every paint in a Contents tree to Below, as all were drawn. Returns

@@ -4,7 +4,7 @@
 
 use effectcraft_keyframe::{Keyframe, ShapePath, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Expression, ItemId, Layer, LayerId, LayerSource, MaskMode, Project, PropGroup};
+use effectcraft_project::{Expression, GroupKind, ItemId, Layer, LayerId, LayerSource, MaskMode, MaskMotionBlur, Project, PropGroup};
 use effectcraft_render::{Image, render_frame};
 use effectcraft_time::Tick;
 use serde_json::json;
@@ -233,6 +233,101 @@ fn nested_motion_blur_that_changes_is_told_once() {
         assert_eq!(tells(&told), changes, "(Enable Motion Blur, the layer's switch) {comps:?}: {told:?}");
         let (_, told) = open(&format!("blur-again-{i}"), &old.project.to_file_json().unwrap());
         assert!(!tells(&told), "saved by this version: {told:?}");
+    }
+}
+
+/// A layer whose eye is off is still drawn when another one uses it, and a mask's own Motion Blur
+/// needs no switch: the notice comes exactly when the picture changes.
+#[test]
+fn nested_motion_blur_of_hidden_layers_and_masks_is_told() {
+    let moving = |a: KV, b: KV| vec![Keyframe::new(Tick::ZERO, a), Keyframe::new(Tick::from_seconds_f64(0.1), b)];
+    let edge = |x: f64| -> KV {
+        let vertices = vec![[x, -200.0], [300.0, -200.0], [300.0, 200.0], [x, 200.0]];
+        KV::Path(ShapePath { vertices, in_tangents: vec![[0.0; 2]; 4], out_tangents: vec![[0.0; 2]; 4], closed: true, feather: Vec::new() })
+    };
+    let still = |ids: &mut Ids, l: &mut Layer| contents(ids, l, [400.0, 400.0], |ids| vec![build::shape_fill(ids, [1.0; 4])]);
+    let slides = |ids: &mut Ids, l: &mut Layer| {
+        contents(ids, l, [40.0, 40.0], |ids| vec![build::shape_fill(ids, [1.0; 4])]);
+        l.props.prop_mut("transform/position").unwrap().keys = moving(KV::Vec3([20.0, 50.0, 0.0]), KV::Vec3([80.0, 50.0, 0.0]));
+        l.switches.motion_blur = true;
+    };
+    let masked = |moves: bool, blur: MaskMotionBlur| {
+        move |ids: &mut Ids, l: &mut Layer| {
+            still(ids, l);
+            let mut mask = build::mask(ids, "Mask 1", ShapePath::default(), MaskMode::Add, [255, 255, 0]);
+            let path = mask.get_mut("path").unwrap();
+            path.value = edge(20.0);
+            path.keys = if moves { moving(edge(20.0), edge(80.0)) } else { vec![] };
+            if let GroupKind::Mask { motion_blur, .. } = &mut mask.kind {
+                *motion_blur = blur;
+            }
+            l.props.sub_mut("masks").unwrap().children.push(mask.into());
+        }
+    };
+    let hidden = |s: &mut Session, cid: ItemId, id: LayerId| project(s).comp_mut(cid).unwrap().layer_mut(id).unwrap().switches.video = false;
+    let matte_of_a_still_layer = |s: &mut Session, cid: ItemId, matte: LayerId| {
+        let filled = add(s, cid, LayerSource::Shape, still);
+        s.execute("comp.open", json!({"comp": cid.0})).unwrap();
+        s.execute("layer.setTrackMatte", json!({"layers": [filled.0], "matte": matte.0})).unwrap();
+        assert!(!layer(s, cid, matte).switches.video, "choosing a matte hides it");
+    };
+    let read_by_an_effect = |s: &mut Session, cid: ItemId, read: LayerId| {
+        hidden(s, cid, read);
+        add(s, cid, LayerSource::Shape, |ids, l| {
+            still(ids, l);
+            let spec = effectcraft_effects::find("ec.channel.setmatte").unwrap();
+            let mut fx = effectcraft_effects::instantiate(spec, ids, spec.name, [100.0, 100.0]);
+            fx.get_mut("takeMatteFromLayer").unwrap().value = KV::Layer(Some(read.0));
+            l.props.sub_mut("effects").unwrap().children.push(fx.into());
+        });
+    };
+    // What is in the nested comp, or (last) how it is nested. Motion blur is on in `Outer` only.
+    type Setup<'a> = &'a dyn Fn(&mut Session, ItemId, ItemId, LayerId);
+    let cases: [(&str, bool, Setup); 8] = [
+        ("a hidden layer", false, &|s, _, inner, _| {
+            let id = add(s, inner, LayerSource::Shape, slides);
+            hidden(s, inner, id);
+        }),
+        ("a hidden matte", true, &|s, _, inner, _| {
+            let id = add(s, inner, LayerSource::Shape, slides);
+            matte_of_a_still_layer(s, inner, id);
+        }),
+        ("a mask that blurs", true, &|s, _, inner, _| {
+            add(s, inner, LayerSource::Shape, masked(true, MaskMotionBlur::On));
+        }),
+        ("a mask that stands still", false, &|s, _, inner, _| {
+            add(s, inner, LayerSource::Shape, masked(false, MaskMotionBlur::On));
+        }),
+        ("a mask as its layer, which has the switch off", false, &|s, _, inner, _| {
+            add(s, inner, LayerSource::Shape, masked(true, MaskMotionBlur::SameAsLayer));
+        }),
+        ("a hidden layer with a mask that blurs, read by an effect", true, &|s, _, inner, _| {
+            let id = add(s, inner, LayerSource::Shape, masked(true, MaskMotionBlur::On));
+            read_by_an_effect(s, inner, id);
+        }),
+        ("a hidden nested comp", false, &|s, outer, inner, precomp| {
+            add(s, inner, LayerSource::Shape, slides);
+            hidden(s, outer, precomp);
+        }),
+        ("a nested comp as a matte", true, &|s, outer, inner, precomp| {
+            add(s, inner, LayerSource::Shape, slides);
+            matte_of_a_still_layer(s, outer, precomp);
+        }),
+    ];
+    for (i, (what, changes, set_up)) in cases.into_iter().enumerate() {
+        let mut s = nested(&[(true, true), (false, false)]);
+        let outer = s.active_comp_id().unwrap();
+        let precomp = s.active_comp().unwrap().layers[0].clone();
+        let LayerSource::Comp { item: inner } = precomp.source else { panic!("{:?}", precomp.source) };
+        set_up(&mut s, outer, inner, precomp.id);
+        // With the switch of `Outer` off nothing is blurred: the picture of the older version.
+        let mut sharp = s.project.as_ref().clone();
+        sharp.comp_mut(outer).unwrap().enable_motion_blur = false;
+        let sharp = render_frame(&sharp, outer, Tick::from_seconds_f64(0.05), 1.0);
+        let now = render_frame(&s.project, outer, Tick::from_seconds_f64(0.05), 1.0);
+        assert_eq!(now.data != sharp.data, changes, "{what}: the picture");
+        let (_, told) = open(&format!("blur-hidden-{i}"), &saved_by(&s, "0.26.0"));
+        assert_eq!(told.iter().any(|m| m.contains("Motion blur") && m.contains("Outer")), changes, "{what}: {told:?}");
     }
 }
 
