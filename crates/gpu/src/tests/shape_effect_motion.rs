@@ -96,6 +96,22 @@ fn returning_shape_transform_effects_keep_native_cpu_gpu_motion_blur_and_cache()
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// How many shutter samples draw the shape and the collapsed precomp it is in together.
+fn paired_samples(s: &Scene, time: Tick) -> usize {
+    let r = Renderer::new(&s.p, &Pattern, RenderOpts::default());
+    let ctx = r.eval_ctx(s.cid, time).unwrap();
+    let precomp = &ctx.comp.layers[0];
+    let collapsed = r.collapsed(&ctx, precomp).unwrap();
+    let (nested, at) = r.collapse_into(&ctx, precomp, &collapsed, 1.0).unwrap();
+    let mut samples = 0;
+    let count = |_: &Renderer<'_>, _: &effectcraft_render::EvalCtx<'_>, _: f32| {
+        samples += 1;
+        Some(())
+    };
+    nested.sample_paired_effect_motion(&at, &at.comp.layers[0], count).unwrap();
+    samples
+}
+
 /// Original small collapsed-shape fixtures: counter-motion cancels, co-motion must still blur.
 #[test]
 fn collapsed_shape_effect_motion_pairs_native_cpu_gpu_samples() {
@@ -109,7 +125,8 @@ fn collapsed_shape_effect_motion_pairs_native_cpu_gpu_samples() {
         let inner_id = s.cid;
         let inner = s.p.comp_mut(inner_id).unwrap();
         inner.motion_blur_samples = 16;
-        inner.motion_blur_adaptive_limit = 16;
+        // Within the adaptive cap: past it the samples are one smear, not a plain average.
+        inner.motion_blur_adaptive_limit = 128;
         inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys([36.5, 30.5, 0.0], [60.5, 30.5, 0.0]);
         let mut outer = inner.clone();
         let mut precomp = build::layer(&mut s.p, &outer, "Paired precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
@@ -120,12 +137,13 @@ fn collapsed_shape_effect_motion_pairs_native_cpu_gpu_samples() {
         outer.layers = vec![precomp].into();
         s.cid = s.p.add_item("Paired motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
         let sharp = Renderer::new(&s.p, &Pattern, RenderOpts { motion_blur: false, ..Default::default() });
+        let samples = paired_samples(&s, time);
         let mut reference = Image::new(s.comp.width, s.comp.height);
-        for i in 0..16 {
-            let frame = sharp.comp_frame_cpu(s.cid, time + Tick::from_seconds_f64((i as f64 / 15.0 - 0.5) / 30.0));
+        for i in 0..samples {
+            let frame = sharp.comp_frame_cpu(s.cid, time + Tick::from_seconds_f64((i as f64 / (samples - 1) as f64 - 0.5) / 30.0));
             for (dst, src) in reference.data.iter_mut().zip(frame.data) {
                 for channel in 0..4 {
-                    dst[channel] += src[channel] / 16.0;
+                    dst[channel] += src[channel] / samples as f32;
                 }
             }
         }
@@ -187,4 +205,44 @@ fn paired_shape_effect_density_covers_fast_child_on_resident_gpu() {
         );
     }
     same(&cpu, &device);
+}
+
+/// A narrow shape with an effect moves 30 px and the collapsed precomp it is in 40 px, under a limit
+/// of 16 samples: the whole pictures of the samples, 4.7 px apart, are spread into one smear.
+#[test]
+fn paired_shape_effect_past_the_sample_limit_is_one_smear_like_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    for style in [None, Some("dropShadow")] {
+        let (mut s, time) = scene(false, 0.0);
+        let half = Tick::from_seconds_f64(0.5 / 30.0);
+        let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+        let inner_id = s.cid;
+        let mut shape = s.p.comp(inner_id).unwrap().layers[0].clone();
+        set(&mut shape, "contents/#1/contents/#1/size", Value::Vec2([2.0, 20.0]));
+        shape.props.prop_mut("transform/position").unwrap().keys = keys(18.5, 48.5, 30.5);
+        if let Some(style) = style {
+            effectcraft_project::styles::add_style(&mut shape, &mut build::Ids(&mut s.p.next_id), style, &s.comp.global_light, true).unwrap();
+        }
+        let inner = s.p.comp_mut(inner_id).unwrap();
+        inner.layers[0] = shape;
+        (inner.motion_blur_samples, inner.motion_blur_adaptive_limit) = (2, 16);
+        let mut outer = inner.clone();
+        let mut precomp = build::layer(&mut s.p, &outer, "Precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+        (precomp.switches.collapse, precomp.switches.motion_blur) = (true, true);
+        set(&mut precomp, "transform/anchor", Value::Vec3([0.0; 3]));
+        precomp.props.prop_mut("transform/position").unwrap().keys = keys(-10.0, 30.0, 0.0);
+        outer.layers = vec![precomp].into();
+        s.cid = s.p.add_item("Fast pair", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts::default()).comp_frame_cpu(s.cid, time);
+        let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        renderer.accel = Some(gpu);
+        let device = gpu.render(&renderer, s.cid, time).expect("GPU frame");
+        // pixels 8 to 78 are crossed: the middle of them holds one even streak
+        for (backend, img) in [("CPU", &cpu), ("GPU", &device)] {
+            let row: Vec<f32> = (20..68).map(|x| img.get(x, 30)[3]).collect();
+            let (lo, hi) = row.iter().fold((f32::MAX, 0.0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+            assert!(lo > 0.0 && hi < 1.5 * lo, "{backend}, {style:?}: an uneven streak, {lo} to {hi}: {row:?}");
+        }
+        same(&cpu, &device);
+    }
 }
