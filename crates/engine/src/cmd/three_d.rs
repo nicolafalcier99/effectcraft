@@ -467,6 +467,8 @@ fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool
         return Ok(v);
     };
     let sc = View3D::Scratch(pos as u8);
+    // Brought to the limits of a view camera; one that can't be drawn starts at the default.
+    let start = start.limited().unwrap_or_else(|| camera::default_view_cam(sc, w, h));
     let vs = views(s, cid);
     vs.bases.insert(sc, start);
     vs.cams.insert(sc, start);
@@ -650,6 +652,9 @@ fn set_view_camera(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(z) = f_p(p, "zoom") {
         c.zoom = z.max(1e-3);
     }
+    // A coordinate or zoom past the limits of a view camera is brought to them, as when a saved
+    // project opens, so the camera shown is the one a reopened project has.
+    let c = c.limited().ok_or_else(|| bad("view.set3DViewCamera", "the camera needs finite numbers"))?;
     vs.cams.insert(v, c);
     Ok(json!({"view": v.id()}))
 }
@@ -850,7 +855,8 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
         let pivot = tool_pivot(s, cid, p, mode, &vc.state(), r.poi, t);
         apply(&mut r, false, pivot, mode);
         // (an orbit turns the screen's down with the eye)
-        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), down: camera::arr(r.down), zoom: r.zoom, ..vc };
+        // Brought to the limits of a view camera, as when a saved project opens.
+        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), down: camera::arr(r.down), zoom: r.zoom, ..vc }.limited().unwrap_or(vc);
         views(s, cid).cams.insert(cur, nc);
         return Ok(json!({"view": cur.id(), "position": pos, "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
     }
@@ -1051,6 +1057,10 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
             vc.eye = camera::arr(c - fwd * (vc.zoom * r * 2.2 / fit));
         }
         vc.poi = camera::arr(c);
+        // A scale or coordinate past the limits of a view camera (a tiny layer on a large comp)
+        // is brought to them, as when a saved project opens; a camera that can't be (a layer
+        // position that isn't finite) is not set.
+        let vc = vc.limited().ok_or_else(|| bad(cmd, "the layers' bounds are not finite"))?;
         vs.cams.insert(cur, vc);
         return Ok(json!({"view": cur.id(), "position": pos, "eye": vc.eye, "poi": vc.poi, "zoom": vc.zoom}));
     }

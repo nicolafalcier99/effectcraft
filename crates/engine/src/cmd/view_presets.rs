@@ -3,7 +3,7 @@
 //! settings, relative to the comp, so one lands on the same angle in any comp size.
 
 use effectcraft_render::three_d::View3D;
-use effectcraft_render::three_d::camera::ViewCam;
+use effectcraft_render::three_d::camera::{ViewCam, default_view_cam};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,34 @@ pub struct ViewPreset {
     pub ortho: bool,
 }
 
+impl ViewPreset {
+    /// Longest preset name kept.
+    pub const MAX_NAME: usize = 128;
+
+    /// A name and a camera that can be shown (a hand-edited settings file can hold anything):
+    /// finite numbers, a positive zoom, the eye apart from the point of interest, and a
+    /// screen-down that is not zero and not along the line of sight (that would leave the
+    /// picture's roll undefined).
+    pub fn is_valid(&self) -> bool {
+        use effectcraft_geom::Vec3;
+        let finite = |v: &[f64; 3]| v.iter().all(|x| x.is_finite());
+        let sight = Vec3::from(self.poi) - Vec3::from(self.eye);
+        let down = Vec3::from(self.down);
+        // The sine of the angle between the line of sight and screen-down.
+        let across = sight.cross(down).length() / (sight.length() * down.length());
+        !self.name.trim().is_empty()
+            && self.name.chars().count() <= Self::MAX_NAME
+            && finite(&self.eye)
+            && finite(&self.poi)
+            && finite(&self.down)
+            && sight.length() > 1e-9
+            && down.length() > 1e-9
+            && across > 1e-6
+            && self.zoom.is_finite()
+            && self.zoom > 0.0
+    }
+}
+
 fn unit(w: f64) -> f64 {
     effectcraft_geom::default_camera_zoom(w)
 }
@@ -36,7 +64,9 @@ pub fn preset_cam(p: &ViewPreset, w: f64, h: f64) -> ViewCam {
     let u = unit(w);
     let c = [w / 2.0, h / 2.0, 0.0];
     let at = |v: [f64; 3]| [c[0] + v[0] * u, c[1] + v[1] * u, c[2] + v[2] * u];
-    ViewCam { eye: at(p.eye), poi: at(p.poi), down: p.down, zoom: if p.ortho { p.zoom } else { p.zoom * u }, ortho: p.ortho }
+    let cam = ViewCam { eye: at(p.eye), poi: at(p.poi), down: p.down, zoom: if p.ortho { p.zoom } else { p.zoom * u }, ortho: p.ortho };
+    // Within the limits of a view camera, as every camera a comp keeps.
+    cam.limited().unwrap_or_else(|| default_view_cam(View3D::Default, w, h))
 }
 
 /// Store `c` (a camera in a comp of `w` x `h`) as a preset.
@@ -56,7 +86,24 @@ fn id_p(p: &Value, cmd: &str) -> Result<u32> {
     p.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(cmd, "missing `id`"))
 }
 
-/// Store the presets. In the settings file only they change: the other settings stay as last
+/// A trimmed, non-empty name of at most [`ViewPreset::MAX_NAME`] characters.
+fn name_p<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
+    let name = str_p(p, "name").map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return Err(bad(cmd, "name the preset"));
+    }
+    if name.chars().count() > ViewPreset::MAX_NAME {
+        return Err(bad(cmd, format!("a preset name has at most {} characters", ViewPreset::MAX_NAME)));
+    }
+    Ok(name)
+}
+
+/// Refuse a preset the settings would not keep ([`ViewPreset::is_valid`]).
+fn check_preset(p: &ViewPreset, cmd: &str) -> Result<()> {
+    if p.is_valid() { Ok(()) } else { Err(bad(cmd, "this view can't be saved as a preset: its camera has no direction that can be shown")) }
+}
+
+/// Store the presets (and the next preset id). In the settings file only they change: the other settings stay as last
 /// saved, since an open Settings dialog may hold changes not confirmed yet (its Cancel takes them
 /// back). With no settings file yet, none was ever saved: the others are written as the defaults
 /// a start without the file loads.
@@ -64,6 +111,7 @@ fn save_settings(s: &mut Session) {
     if let Some(c) = &s.config {
         let mut saved = c.read(PREFS_FILE).map_or_else(Prefs::default, |t| Prefs::from_json(&t));
         saved.three_d.view_presets = s.prefs.three_d.view_presets.clone();
+        saved.three_d.view_preset_next_id = saved.three_d.view_preset_next_id.max(s.prefs.three_d.view_preset_next_id);
         if let Err(e) = c.write(PREFS_FILE, &saved.to_json()) {
             log::warn!("saving view presets: {e}");
         }
@@ -126,6 +174,25 @@ fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
         save_settings(s);
     }
     Ok(json!({"gizmoMode": v}))
+}
+
+/// Preset `id` has a new angle: every comp that has the preset takes it, fitted to its own size.
+/// A view the user moved stays where it was put. (A comp out of the project now is refitted when
+/// it comes back: [`fit_bases_to_comps`].)
+fn refresh_preset(s: &mut Session, id: u32) {
+    let Some(preset) = find(s, id).and_then(|i| s.prefs.three_d.view_presets.get(i)).cloned() else { return };
+    let v = View3D::Preset(id);
+    for (cid, vs) in &mut s.state.views3d {
+        if !vs.bases.contains_key(&v) && !(0..4).any(|pos| vs.view_at(pos) == v) {
+            continue;
+        }
+        let Some(comp) = s.project.comp(*cid) else { continue };
+        // A view camera equal to the old angle is no move, so it takes the new one too.
+        if vs.cams.get(&v).is_some_and(|c| vs.bases.get(&v) == Some(c)) {
+            vs.cams.remove(&v);
+        }
+        vs.bases.insert(v, preset_cam(&preset, comp.width as f64, comp.height as f64));
+    }
 }
 
 /// Give preset `id`'s view in comp `cid` its saved angle `cam`, wherever it is shown.
@@ -192,10 +259,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.savePreset";
     let cid = comp_id(s, p)?;
-    let name = str_p(p, "name").map(str::trim).unwrap_or("");
-    if name.is_empty() {
-        return Err(bad(CMD, "name the preset"));
-    }
+    let name = name_p(p, CMD)?;
     let replace = b_p(p, "replace").unwrap_or(false);
     let (w, h) = comp_wh(s, cid)?;
     let (pos, shown) = view_target(s, cid, p, CMD)?;
@@ -210,15 +274,24 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) if !replace => return Err(bad(CMD, format!("a preset named “{name}” exists"))),
         Some(i) => {
             let id = s.prefs.three_d.view_presets[i].id;
-            s.prefs.three_d.view_presets[i] = preset_from_cam(id, name, &cam, w, h);
+            let preset = preset_from_cam(id, name, &cam, w, h);
+            check_preset(&preset, CMD)?;
+            s.prefs.three_d.view_presets[i] = preset;
             id
         }
         None => {
-            let id = s.prefs.three_d.view_presets.iter().map(|v| v.id).max().unwrap_or(0).saturating_add(1);
-            s.prefs.three_d.view_presets.push(preset_from_cam(id, name, &cam, w, h));
+            // Never an id a preset had before: views in other comps and projects name it.
+            let highest = s.prefs.three_d.view_presets.iter().map(|v| v.id).max().unwrap_or(0);
+            let id = s.prefs.three_d.view_preset_next_id.max(highest.saturating_add(1));
+            let next = id.checked_add(1).ok_or_else(|| bad(CMD, "no preset id is left"))?;
+            let preset = preset_from_cam(id, name, &cam, w, h);
+            check_preset(&preset, CMD)?;
+            s.prefs.three_d.view_presets.push(preset);
+            s.prefs.three_d.view_preset_next_id = next;
             id
         }
     };
+    refresh_preset(s, id);
     // `bases` holds the camera as the setting will give it back, so the pane starts unchanged.
     let saved = find(s, id).map(|i| preset_cam(&s.prefs.three_d.view_presets[i], w, h)).unwrap_or(cam);
     // The pane goes on to show the preset when it showed a Custom view ("Save as Preset…") or this
@@ -244,7 +317,10 @@ fn update_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     let cam = views(s, cid).cam(shown, w, h);
     let name = s.prefs.three_d.view_presets[i].name.clone();
-    s.prefs.three_d.view_presets[i] = preset_from_cam(id, &name, &cam, w, h);
+    let preset = preset_from_cam(id, &name, &cam, w, h);
+    check_preset(&preset, CMD)?;
+    s.prefs.three_d.view_presets[i] = preset;
+    refresh_preset(s, id);
     let vs = views(s, cid);
     vs.bases.insert(shown, cam);
     vs.cams.remove(&shown);
@@ -255,10 +331,7 @@ fn update_preset(s: &mut Session, p: &Value) -> Result<Value> {
 fn rename_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.renamePreset";
     let id = id_p(p, CMD)?;
-    let name = str_p(p, "name").map(str::trim).unwrap_or("");
-    if name.is_empty() {
-        return Err(bad(CMD, "name the preset"));
-    }
+    let name = name_p(p, CMD)?;
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     if s.prefs.three_d.view_presets.iter().any(|v| v.id != id && v.name == name) {
         return Err(bad(CMD, format!("a preset named “{name}” exists")));
@@ -274,7 +347,8 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     s.prefs.three_d.view_presets.remove(i);
     let v = View3D::Preset(id);
-    for vs in s.state.views3d.values_mut() {
+    // Also the views set aside for comps that are out of the project now.
+    for vs in s.state.views3d.values_mut().chain(s.state.views3d_parked.values_mut()) {
         for pos in 0..4 {
             if vs.view_at(pos) == v {
                 vs.set_view_at(pos, View3D::Default);

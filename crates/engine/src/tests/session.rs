@@ -1160,3 +1160,182 @@ fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
     }
     assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
 }
+
+/// A session with a 640 × 360 comp holding a 3D solid, and a project path in a folder of its own
+/// (`name` keeps the tests that run at the same time apart).
+fn comp_with_3d_layer(name: &str) -> (Session, effectcraft_project::ItemId, std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("ec-test-views3d-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    (s, cid, dir, path)
+}
+
+/// A view camera (also a preset's or a Custom view's starting camera) past the limits of a view
+/// camera opens at them, and one that can't be drawn is dropped, so that view opens at its default
+/// camera. A scale at the limit is kept and the layer is drawn through it.
+#[test]
+fn opening_brings_view_cameras_within_the_limits_and_they_can_be_drawn() {
+    use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
+    let (mut s, cid, dir, path) = comp_with_3d_layer("overflow");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let orbited = s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let left = default_view_cam(View3D::Left, 640.0, 360.0);
+    let back = default_view_cam(View3D::Back, 640.0, 360.0);
+    // Each saved camera, and the one it opens as.
+    let broken = [
+        (
+            View3D::Custom2,
+            ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+            ViewCam { eye: [1e6, 1e6, 0.0], poi: [1e6, 1e6, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+        ),
+        (View3D::Left, ViewCam { zoom: 1e200, ..left }, ViewCam { zoom: 3e4, ..left }),
+        (View3D::Back, ViewCam { zoom: 1e8, ..back }, ViewCam { zoom: 3e4, ..back }),
+        (View3D::Custom3, ViewCam { zoom: 0.0, ..orbited }, default_view_cam(View3D::Custom3, 640.0, 360.0)),
+    ];
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for (view, saved, _) in &broken {
+        let view = serde_json::to_value(view).unwrap();
+        let key = view.as_str().unwrap();
+        file["views3d"][cid.0.to_string()]["cams"][key] = serde_json::to_value(saved).unwrap();
+    }
+    file["views3d"][cid.0.to_string()]["bases"]["Scratch1"] = serde_json::to_value(ViewCam { zoom: 0.0, ..orbited }).unwrap();
+    let panes = [View3D::Top, View3D::Front, View3D::Right, View3D::Left, View3D::Back, View3D::Bottom];
+    file["views3d"][cid.0.to_string()]["panes"] = serde_json::to_value(panes).unwrap();
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut s2 = Session::default();
+    let answer = s2.execute("file.open", json!({"path": path})).unwrap();
+    let views = s2.state.views3d[&cid].clone();
+    assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
+    for (view, _, opened) in broken {
+        assert_eq!(views.cam(view, 640.0, 360.0), opened, "{view:?}");
+    }
+    assert!(!views.bases.contains_key(&View3D::Scratch(1)), "a starting camera that can't be drawn is dropped");
+    assert!(views.panes.len() < panes.len(), "the pane list is cut to the positions there are");
+    let repaired: Vec<&str> = answer["repaired"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    for view in [View3D::Custom2, View3D::Custom3, View3D::Left, View3D::Back] {
+        assert_eq!(repaired.iter().filter(|line| line.contains(view.label())).count(), 1, "{view:?} is listed once: {repaired:?}");
+    }
+    assert!(!repaired.iter().any(|line| line.contains(View3D::Custom1.label())), "{repaired:?}");
+    let opts = effectcraft_render::RenderOpts { view: Some(views.cam(View3D::Back, 640.0, 360.0).state()), ..Default::default() };
+    let frame = effectcraft_render::Renderer::new(&s2.project, &effectcraft_render::NoFootage, opts).comp_frame(cid, effectcraft_time::Tick::ZERO);
+    assert!(frame.get(320, 180)[3] > 0.0, "the layer is drawn through a view camera brought to the scale limit");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a session shows is what its saved project reopens with: Look At frames a 1 × 1 layer of the
+/// largest comp at the scale it needs, under the limit, and a camera set past the limits is brought
+/// to them when it is set.
+#[test]
+fn view_cameras_a_session_writes_reopen_as_they_were() {
+    use effectcraft_render::three_d::View3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-views3d-roundtrip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Large", "width": 30000, "height": 30000, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 1, "height": 1})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "front"})).unwrap();
+    s.execute("view.lookAtAll", json!({})).unwrap();
+    s.execute("view.set3DViewCamera", json!({"view": "custom2", "eye": [1e300, -1e9, 7.0], "poi": [1e7, 0.0, 0.0], "zoom": 1e12})).unwrap();
+    let framed = s.state.views3d[&cid].cam(View3D::Front, 30000.0, 30000.0);
+    let set = s.state.views3d[&cid].cam(View3D::Custom2, 30000.0, 30000.0);
+    assert!((framed.zoom - 30000.0 / 2.2).abs() < 1e-6, "the framed scale is the one Look At needs: {}", framed.zoom);
+    assert_eq!((set.eye, set.poi, set.zoom), ([1e6, -1e6, 7.0], [1e6, 0.0, 0.0], 1e6), "the set camera is at the limits");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.views3d[&cid].cam(View3D::Front, 30000.0, 30000.0), framed);
+    assert_eq!(s2.state.views3d[&cid].cam(View3D::Custom2, 30000.0, 30000.0), set);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The web app restores the editor state apart from its project, without the comp identities and
+/// the history: a comp made later with the id of a comp that is gone starts at the default views.
+#[test]
+fn restored_editor_state_gives_a_comp_made_later_the_default_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, _) = comp_with_3d_layer("restore");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(a).is_none());
+    let saved = serde_json::to_value(&s.state).unwrap();
+
+    s.restore_editor_state(serde_json::from_value(saved).unwrap());
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    assert_eq!(s.state.views3d.get(&a).cloned().unwrap_or_default(), Views3D::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The 3D views set aside for a comp whose id a newer comp took stay while the history can bring
+/// that comp back, and go when it can't: here the undo limit drops the states that had it.
+#[test]
+fn parked_3d_views_are_released_when_the_history_drops_their_comp() {
+    let (mut s, _, dir, _) = comp_with_3d_layer("parked");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    assert_eq!(s.state.views3d_parked.len(), 1, "A's views are set aside");
+
+    s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(s.state.views3d_parked.len(), 1, "A can still come back through the History panel");
+
+    s.prefs.general.undo_levels = 1;
+    s.execute("layer.newSolid", json!({"color": "#0000ff"})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap();
+    assert!(s.state.views3d_parked.is_empty(), "A can't come back, so its views are released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp whose id a newer comp took is still in the history, on a branch. A jump back to it
+/// shows the 3D views it had, not the newer comp's, and the newer comp gets its own back.
+#[test]
+fn a_history_jump_between_comps_with_one_id_gives_each_its_3d_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, _) = comp_with_3d_layer("branch");
+    let orbit = |s: &mut Session, yaw: f64| {
+        s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": yaw})).unwrap();
+        s.state.views3d[&s.active_comp_id().unwrap()].clone()
+    };
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    let a_views = orbit(&mut s, 40.0);
+    let a_state = s.current_state_id();
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    let b_state = s.current_state_id();
+
+    assert!(s.goto_history(&a_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&a_views), "A is back with its views");
+    assert!(s.goto_history(&b_state));
+    assert_eq!(s.state.views3d.get(&a).cloned().unwrap_or_default(), Views3D::default(), "B is still at the default views");
+
+    let b_views = orbit(&mut s, -25.0);
+    assert_ne!(a_views, b_views);
+    assert!(s.goto_history(&a_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&a_views), "A has its own views, not B's");
+    assert!(s.goto_history(&b_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&b_views), "B has its own views again");
+    let _ = std::fs::remove_dir_all(dir);
+}

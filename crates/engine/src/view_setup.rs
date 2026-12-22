@@ -78,7 +78,7 @@ impl Session {
         let Some(setup) = entry.and_then(|e| e.get("setup").cloned()) else { return };
         let text = serde_json::to_string(&setup).unwrap_or_default();
         let view = effectcraft_project::saved_view(&text);
-        self.restore_view(&effectcraft_project::SavedView {
+        let corrected = self.restore_view(&effectcraft_project::SavedView {
             views3d: setup
                 .get("views3d")
                 .and_then(Value::as_object)
@@ -86,5 +86,10 @@ impl Session {
             view_layout: setup.get("viewLayout").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).filter(|n| matches!(n, 1 | 2 | 4)),
             ..view
         });
+        // This is the settings folder's memory, not the project file: logged, not listed with what
+        // the file needed.
+        for line in corrected {
+            log::warn!("remembered viewing setup: {line}");
+        }
     }
 }

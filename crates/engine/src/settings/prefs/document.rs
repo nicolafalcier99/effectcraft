@@ -1,6 +1,6 @@
 use super::choices::{APPEARANCE_MODES, DARK_THEMES, LANGUAGES, LIGHT_THEMES, THEMES, WINDOW_GRAPHICS, choices, is_choice, theme_family};
 use super::recent::{MAX_EFFECTS_FAVORITES, MAX_RECENT_SCRIPTS};
-use super::sections::{CompPreset, default_labels, parse_hex};
+use super::sections::{CompPreset, ThreeD, default_labels, parse_hex};
 use super::{Appearance, General, Map, PREFS_VERSION, Prefs, Startup, Value, json};
 
 /// Bring an older settings document up to [`PREFS_VERSION`].
@@ -141,6 +141,13 @@ impl Prefs {
         let mut seen = std::collections::HashSet::new();
         self.effects_favorites.retain(|id| !id.is_empty() && seen.insert(id.clone()));
         self.effects_favorites.truncate(MAX_EFFECTS_FAVORITES);
+        // The next preset id is past every listed id, those of dropped entries too: a view may
+        // name them.
+        let three = &mut self.three_d;
+        let highest = three.view_presets.iter().map(|v| v.id).max().unwrap_or(0);
+        three.view_preset_next_id = three.view_preset_next_id.max(highest.saturating_add(1));
+        let mut preset_ids = std::collections::HashSet::new();
+        three.view_presets.retain(|v| v.is_valid() && preset_ids.insert(v.id));
         if !is_choice(WINDOW_GRAPHICS, &self.startup.window_graphics) {
             self.startup.window_graphics = Startup::default().window_graphics;
         }
@@ -238,7 +245,13 @@ impl Prefs {
         if let Some(obj) = v.as_object_mut() {
             remove_retired_keys(obj);
         }
+        let presets_given = v.pointer("/threeD/viewPresets").and_then(Value::as_array).map_or(0, Vec::len);
         let mut next: Prefs = serde_json::from_value(v).map_err(|e| format!("`{key}`: {e}"))?;
+        // A view preset that would be dropped refuses the change, so nothing is lost silently.
+        if next.three_d.view_presets.len() < presets_given || next.three_d.view_presets.iter().any(|p| !p.is_valid()) {
+            return Err(format!("`{key}`: a view preset needs a name of at most 128 characters and a camera that can be shown"));
+        }
+        next.three_d.view_preset_next_id = next.three_d.view_preset_next_id.max(self.three_d.view_preset_next_id);
         let (a, b) = (&self.appearance, &next.appearance);
         let only_theme_changed = a.theme != b.theme && a.appearance_mode == b.appearance_mode && a.dark_theme == b.dark_theme && a.light_theme == b.light_theme;
         if legacy_theme || only_theme_changed {
@@ -250,7 +263,7 @@ impl Prefs {
     }
 
     /// Reset one page (`general`, `labels`, `autoSave`…) or everything (`None`). Open Recent and
-    /// the saved composition presets are kept.
+    /// the saved composition and 3D view presets are kept.
     pub fn reset(&mut self, page: Option<&str>) -> Result<(), String> {
         let d = Prefs::default();
         let Some(page) = page else {
@@ -263,6 +276,11 @@ impl Prefs {
                 effects_favorites: std::mem::take(&mut self.effects_favorites),
                 preview: std::mem::take(&mut self.preview),
                 comp_presets: std::mem::take(&mut self.comp_presets),
+                three_d: ThreeD {
+                    view_presets: std::mem::take(&mut self.three_d.view_presets),
+                    view_preset_next_id: self.three_d.view_preset_next_id,
+                    ..d.three_d
+                },
                 ..d
             };
             return Ok(());
@@ -272,11 +290,14 @@ impl Prefs {
             p => vec![section_key(p).ok_or_else(|| format!("unknown settings page `{p}`"))?],
         };
         let dv = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+        // The 3D page holds the saved view presets, which a reset keeps.
+        let presets = self.three_d.view_presets.clone();
         for k in keys {
             if let Some(x) = dv.get(k) {
                 self.set(k, x.clone())?;
             }
         }
+        self.three_d.view_presets = presets;
         Ok(())
     }
 }

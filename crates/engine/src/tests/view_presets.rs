@@ -86,13 +86,102 @@ fn saving_a_preset_switches_the_pane_only_from_a_custom_view_or_the_preset_itsel
 }
 
 #[test]
-fn preset_ids_are_max_plus_one_and_replace_keeps_the_id() {
+fn a_deleted_presets_id_is_never_given_again_and_replace_keeps_the_id() {
     let mut s = session(640, 360);
     s.execute("view.savePreset", json!({"name": "A"})).unwrap();
     s.execute("view.savePreset", json!({"name": "B"})).unwrap();
     s.execute("view.deletePreset", json!({"id": 1})).unwrap();
     assert_eq!(s.execute("view.savePreset", json!({"name": "C"})).unwrap()["id"], json!(3));
     assert_eq!(s.execute("view.savePreset", json!({"name": "B", "replace": true})).unwrap()["id"], json!(2));
+    // Deleting the preset with the highest id does not free it, also once the settings are read
+    // again; a settings file from before the counter gets one past its highest id.
+    s.execute("view.deletePreset", json!({"id": 3})).unwrap();
+    assert_eq!(s.execute("view.savePreset", json!({"name": "D"})).unwrap()["id"], json!(4));
+    s.execute("view.deletePreset", json!({"id": 4})).unwrap();
+    s.prefs = crate::prefs::Prefs::from_json(&s.prefs.to_json());
+    assert_eq!(s.execute("view.savePreset", json!({"name": "E"})).unwrap()["id"], json!(5));
+    let mut old = serde_json::to_value(&s.prefs).unwrap();
+    old["threeD"].as_object_mut().unwrap().remove("viewPresetNextId");
+    let loaded = crate::prefs::Prefs::from_json(&old.to_string());
+    assert_eq!(loaded.three_d.view_presets, s.prefs.three_d.view_presets);
+    assert_eq!(loaded.three_d.view_preset_next_id, 6);
+}
+
+/// A bad entry in the settings costs only itself, and both kinds of reset keep the presets and the
+/// next id.
+#[test]
+fn bad_preset_entries_are_dropped_alone_and_a_reset_keeps_the_presets() {
+    let mut s = session(640, 360);
+    s.execute("view.savePreset", json!({"name": "A"})).unwrap();
+    s.execute("view.savePreset", json!({"name": "B"})).unwrap();
+    let good = s.prefs.three_d.view_presets.clone();
+    let mut v = serde_json::to_value(&s.prefs).unwrap();
+    let list = v["threeD"]["viewPresets"].as_array_mut().unwrap();
+    let mut long = list[0].clone();
+    long["id"] = json!(7);
+    long["name"] = json!("x".repeat(500));
+    let mut flat = list[0].clone();
+    flat["id"] = json!(8);
+    flat["poi"] = flat["eye"].clone();
+    let twice = list[0].clone();
+    list.extend([long, flat, twice, json!({"id": "nine"}), json!(5)]);
+    let loaded = crate::prefs::Prefs::from_json(&v.to_string());
+    assert_eq!(loaded.three_d.view_presets, good);
+    assert!(loaded.three_d.view_preset_next_id > 8, "past the ids of dropped entries too");
+
+    let next = s.prefs.three_d.view_preset_next_id;
+    for page in [None, Some("3d")] {
+        s.prefs.reset(page).unwrap();
+        assert_eq!(s.prefs.three_d.view_presets, good, "reset {page:?}");
+        assert_eq!(s.prefs.three_d.view_preset_next_id, next, "reset {page:?}");
+    }
+}
+
+#[test]
+fn a_too_long_preset_name_is_refused_and_changes_nothing() {
+    let mut s = session(640, 360);
+    s.execute("view.savePreset", json!({"name": "A"})).unwrap();
+    let before = (s.prefs.three_d.view_presets.clone(), s.prefs.three_d.view_preset_next_id);
+    let long = "x".repeat(500);
+    for (cmd, p) in [("view.savePreset", json!({"name": long})), ("view.renamePreset", json!({"id": 1, "name": long}))] {
+        assert!(s.execute(cmd, p).is_err(), "{cmd}");
+    }
+    assert!(s.execute("prefs.set", json!({"key": "threeD.viewPresets.0.name", "value": long})).is_err());
+    assert_eq!((s.prefs.three_d.view_presets.clone(), s.prefs.three_d.view_preset_next_id), before);
+}
+
+/// Replacing or updating a preset shows its new angle at once in every comp that has it, each at
+/// its own size; a view moved in another comp stays moved.
+#[test]
+fn a_replaced_preset_reaches_every_comp_that_has_it_unless_its_view_was_moved() {
+    let mut s = session(640, 360);
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": "Hero"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let v = View3D::Preset(id);
+    let add = |s: &mut Session, name: &str, w: u32, h: u32| {
+        s.execute("comp.new", json!({"name": name, "width": w, "height": h, "duration": 2})).unwrap();
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        s.active_comp_id().unwrap()
+    };
+    let other = add(&mut s, "Reel", 1080, 1920);
+    let moved_in = add(&mut s, "Moved", 1280, 720);
+    s.execute("camera.orbit", json!({"yaw": 5.0})).unwrap();
+    let moved = s.state.views3d[&moved_in].cam(v, 1280.0, 720.0);
+    for (cmd, yaw) in [("view.savePreset", 15.0), ("view.updatePreset", -40.0)] {
+        s.execute("comp.open", json!({"comp": "C"})).unwrap();
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": yaw})).unwrap();
+        let old = s.state.views3d[&other].cam(v, 1080.0, 1920.0);
+        s.execute(cmd, json!({"name": "Hero", "replace": true})).unwrap();
+        let shown = s.state.views3d[&other].cam(v, 1080.0, 1920.0);
+        assert!(!same_cam(&shown, &old), "{cmd}: the other comp takes the new angle");
+        let want = crate::cmd::view_presets::preset_cam(&s.prefs.three_d.view_presets[0], 1080.0, 1920.0);
+        assert!(same_cam(&shown, &want), "{cmd}: at its own size");
+        assert!(!s.state.views3d[&other].is_changed(v), "{cmd}");
+        assert!(same_cam(&s.state.views3d[&moved_in].cam(v, 1280.0, 720.0), &moved), "{cmd}: a moved view stays moved");
+        assert!(s.state.views3d[&moved_in].is_changed(v), "{cmd}");
+    }
 }
 
 #[test]
