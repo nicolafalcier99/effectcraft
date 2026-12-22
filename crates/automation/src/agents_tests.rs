@@ -373,3 +373,21 @@ fn the_bridge_reads_the_control_token_the_app_keeps_for_its_port() {
     assert!(seen_stale.lock().unwrap().is_empty());
     assert_eq!(*seen.lock().unwrap(), ["ui.inspect"]);
 }
+
+/// Plain `mcp` without a window: the blocking render runs in the headless session the live
+/// backend routes to, and is refused there while another render runs.
+#[test]
+fn a_blocking_render_does_not_join_a_running_render_in_plain_mcp() {
+    let dir = temp("no-join").canonicalize().unwrap();
+    let roots = dir.clone();
+    crate::tests::blocking_render_joins_nothing(&dir, move || {
+        let mut cfg = config(&roots, not_allowed);
+        cfg.read_roots = vec![roots.clone()];
+        cfg.write_root = Some(roots.clone());
+        cfg.headless = Box::new(|| {
+            let exporter = Arc::new(crate::tests::SlowExporter { steps: 2000, gate: None });
+            Ok(Backend::headless(Session { exporter: Some(exporter), ..Default::default() }))
+        });
+        McpServer::new(live(cfg).unwrap())
+    });
+}

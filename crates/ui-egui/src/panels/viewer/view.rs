@@ -32,6 +32,14 @@ pub(super) fn aux_views(
     let side: Vec<usize> = panes.iter().map(|(pos, _)| *pos).filter(|pos| *pos != active).collect();
     app.frames.retain_panes(&side);
     let ctx = ui.ctx().clone();
+    // A switch of the active pane's view: nothing it asked for through the last one may show.
+    let active_look = egui::Id::unique("viewer-active-look");
+    let look = look_at(app, cid, active);
+    let was: Option<(u64, usize, PaneLook)> = ctx.data(|d| d.get_temp(active_look));
+    if was.is_some_and(|(c, pos, was)| c == cid.0 && pos == active && !look.follows(was)) {
+        app.frames.viewer_switched();
+    }
+    ctx.data_mut(|d| d.insert_temp(active_look, (cid.0, active, look)));
     // (a comp with no 3D layer has the one view)
     let label_of = |app: &EffectcraftApp, views: &three_d::Views3D, pos: usize| {
         if comp.has_3d() { super::pane_view_label(app, views, comp, pos) } else { crate::i18n::tr("Active Camera").to_string() }
@@ -104,13 +112,13 @@ pub(super) fn aux_views(
             None if through_active => three_d::active_camera(&ectx),
             None => views.cam(v, comp.width as f64, comp.height as f64).state(),
         };
-        let picked_camera = if through_active { views.picked_camera(comp, pos).map(|l| l.id) } else { None };
+        let look = PaneLook::of(&views, comp, pos);
+        let picked_camera = look.camera;
         // Rendered in the background, as a passive viewer's frame is: the pane draws its last
         // picture until the frame it asked for lands, and during an edit (a drag in the active
         // pane) or a navigation the newest completed revision or angle of it.
         let id = egui::Id::unique(("viewer-aux", pos));
         let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-        let look = PaneLook { view: v, camera: picked_camera };
         let switched = pic.look.is_some_and(|was| !look.follows(was));
         if switched {
             // The frames the pane asked for through its last view stand in for none of this one's.
@@ -292,7 +300,7 @@ pub fn shown_frame_key(ctx: &egui::Context, cid: ItemId, pos: usize) -> Option<F
 pub(super) fn side_picture(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, pos: usize) -> Option<egui::TextureId> {
     let pic: PanePicture = ctx.data(|d| d.get_temp(egui::Id::unique(("viewer-aux", pos))))?;
     let same = !pic.other_view && pic.look.is_some_and(|was| look_at(app, cid, pos).follows(was));
-    let view = crate::app::viewer_frames::view_key(app.session.view_camera(cid));
+    let view = crate::app::viewer_frames::view_key(app.session.view_override(cid), app.session.view_camera_layer(cid));
     pic.drawn.filter(|(k, _)| k.comp == cid.0 && (same || k.view == view)).map(|(_, tex)| tex.id())
 }
 
@@ -302,22 +310,39 @@ pub(super) fn side_picture(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemI
 struct PaneLook {
     view: View3D,
     camera: Option<LayerId>,
+    /// Whether the comp has 3D layers: without them every view is the Active Camera's.
+    has_3d: bool,
+    /// The start camera and the camera of the position's Custom view: a navigation into that
+    /// view sets them, a pick of the Custom row leaves them as they were.
+    custom: [Option<three_d::ViewCam>; 2],
 }
 
 impl PaneLook {
+    /// The view layout position `pos` of `comp` shows with the views `views`.
+    fn of(views: &three_d::Views3D, comp: &effectcraft_engine::project::Comp, pos: usize) -> PaneLook {
+        let view = views.view_at(pos);
+        let has_3d = comp.has_3d();
+        let camera = (has_3d && view == View3D::ActiveCamera).then(|| views.picked_camera(comp, pos)).flatten().map(|l| l.id);
+        let scratch = View3D::Scratch(pos as u8);
+        PaneLook { view, camera, has_3d, custom: [views.bases.get(&scratch).copied(), views.cams.get(&scratch).copied()] }
+    }
+
     /// Whether a picture made through `was` may stand in for this view while its own renders: the
     /// same view at an earlier angle, or the one navigated into the pane's Custom view.
     fn follows(self, was: PaneLook) -> bool {
-        self == was || matches!(self.view, View3D::Scratch(_))
+        let same = (self.view, self.camera) == (was.view, was.camera);
+        let navigated = matches!(self.view, View3D::Scratch(_)) && self.custom != was.custom;
+        self.has_3d == was.has_3d && (same || navigated)
     }
 }
 
 /// The view layout position `pos` of comp `cid` shows.
 fn look_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> PaneLook {
     let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
-    let view = views.view_at(pos);
-    let camera = app.session.project.comp(cid).filter(|_| view == View3D::ActiveCamera).and_then(|c| views.picked_camera(c, pos)).map(|l| l.id);
-    PaneLook { view, camera }
+    match app.session.project.comp(cid) {
+        Some(comp) => PaneLook::of(&views, comp, pos),
+        None => PaneLook { view: views.view_at(pos), camera: None, has_3d: false, custom: [None; 2] },
+    }
 }
 
 /// The view the frame on screen in the active pane was made through.
@@ -592,12 +617,15 @@ mod pane_tests {
     /// of the view navigated into the pane's Custom view; never one of a view it was switched from.
     #[test]
     fn only_a_picture_of_the_same_view_or_the_navigated_one_stands_in() {
-        let look = |view: View3D| PaneLook { view, camera: None };
+        let look = |view: View3D| PaneLook { view, camera: None, has_3d: true, custom: [None; 2] };
+        let moved = PaneLook { custom: [Some(three_d::Views3D::default().cam(View3D::Top, 640.0, 360.0)); 2], ..look(View3D::Scratch(0)) };
         assert!(look(View3D::Top).follows(look(View3D::Top)));
-        assert!(look(View3D::Scratch(0)).follows(look(View3D::Top)), "a swipe over the Top pane");
+        assert!(moved.follows(look(View3D::Top)), "a swipe over the Top pane");
+        assert!(!look(View3D::Scratch(0)).follows(look(View3D::Top)), "the Custom row picked: its camera did not move");
         assert!(!look(View3D::Left).follows(look(View3D::Top)));
-        assert!(!look(View3D::Top).follows(look(View3D::Scratch(0))));
-        let through = |id: u64| PaneLook { view: View3D::ActiveCamera, camera: Some(LayerId(id)) };
+        assert!(!look(View3D::Top).follows(moved));
+        assert!(!PaneLook { has_3d: false, ..look(View3D::Top) }.follows(look(View3D::Top)), "the comp lost its 3D layers");
+        let through = |id: u64| PaneLook { camera: Some(LayerId(id)), ..look(View3D::ActiveCamera) };
         assert!(!through(1).follows(through(2)), "another camera layer");
         assert!(!through(1).follows(look(View3D::ActiveCamera)));
     }

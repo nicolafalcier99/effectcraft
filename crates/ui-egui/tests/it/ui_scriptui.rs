@@ -645,3 +645,39 @@ fn a_docked_panel_button_opens_the_file_dialog() {
     let status = h.state().session.script_ui.window(panel).and_then(|w| w.root.lookup(&json!("status"))).map(|w| w.text.clone()).unwrap_or_default();
     assert_eq!(status, "Episode 1.srt");
 }
+
+/// A list that can scroll does not keep the wheel from its own `wheel` listener.
+#[test]
+fn a_wheel_listener_on_a_long_list_gets_the_scroll() {
+    let mut h = harness();
+    let code = r#"
+      var w = new Window("palette", "Wheel list");
+      var names = [];
+      for (var i = 0; i < 40; i++) names.push("Item " + i);
+      var list = w.add("listbox", undefined, names, { name: "list" });
+      list.preferredSize = [160, 80];
+      var log = w.add("statictext", undefined, "", { name: "log" });
+      log.preferredSize = [200, 20];
+      var dy = 0;
+      list.addEventListener("wheel", function (e) { dy += e.deltaY; log.text = "dy " + Math.round(dy); });
+      w.show();
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "wheel-list.jsx"})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    h.run_steps(3);
+    let win = h.state().session.script_ui.windows[0].id;
+    let log = |h: &Harness<'_, EffectcraftApp>| h.state().session.script_ui.windows[0].root.lookup(&json!("log")).map(|w| w.text.clone()).unwrap_or_default();
+    let at = rect(&h, &format!("scriptui.{win}.list")).center();
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.run_steps(2);
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -30.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Default::default(),
+    });
+    h.run_ok();
+    assert_eq!(log(&h), "dy 30");
+    h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
+}

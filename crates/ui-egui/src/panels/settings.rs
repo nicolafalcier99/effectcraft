@@ -134,7 +134,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     let held = egui::Id::unique(("settings-drag", key));
                                     let mut x = ui.data(|d| d.get_temp::<i64>(held)).unwrap_or_else(|| v.as_i64().unwrap_or(0));
                                     let drag = egui::DragValue::new(&mut x).range(lo..=hi).speed(0.25).update_while_editing(false);
-                                    let r = ui.add(crate::widgets::drag_value(drag));
+                                    // The unit beside the field may be typed too, as it shows.
+                                    let r = ui.add(crate::widgets::drag_value_reading(drag, tr(unit)));
                                     if !unit.is_empty() {
                                         ui.label(RichText::new(tr(unit)).color(t.text_dim));
                                     }
@@ -148,7 +149,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 }
                                 Kind::Float(lo, hi, unit) => {
                                     let mut x = v.as_f64().unwrap_or(0.0);
-                                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut x).range(lo..=hi).speed(0.1).max_decimals(3)));
+                                    let drag = egui::DragValue::new(&mut x).range(lo..=hi).speed(0.1).max_decimals(3);
+                                    let r = ui.add(crate::widgets::drag_value_reading(drag, tr(unit)));
                                     if !unit.is_empty() {
                                         ui.label(RichText::new(tr(unit)).color(t.text_dim));
                                     }
@@ -511,7 +513,7 @@ fn theme_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, fam: Them
                                 ui.painter(),
                                 r.rect.shrink(4.0),
                                 if favorite { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star },
-                                if favorite { t.accent } else { t.text_dim },
+                                if favorite { t.accent_text } else { t.text_dim },
                             );
                         }
                         if r.clicked() {

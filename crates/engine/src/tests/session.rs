@@ -187,7 +187,7 @@ fn background_imports_report_progress_and_select_what_arrived() {
     assert_eq!(r["items"].as_array().map(Vec::len), Some(1));
 }
 
-/// With `skipImported` a file the project already holds is not imported again (Nick, 2026-12-16): the result names the
+/// With `skipImported` a file the project already holds is not imported again: the result names the
 /// item that holds it and that item's folder, at once even when the rest imports in a background job, and the other files
 /// import as usual. Without it the same file imports again.
 #[test]
@@ -279,6 +279,101 @@ fn skip_imported_still_imports_other_frames_pages_and_layers_of_a_held_file() {
     let r = s.execute("file.import", json!({"paths": ["/drop/art.psd"], "layer": 0, "skipImported": true})).unwrap();
     assert_eq!(held(&r), 0, "a layer is read: {r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A probe whose stills are 64 pixels wide, `a.png` 100.
+struct Stills;
+impl crate::Importer for Stills {
+    fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+        use effectcraft_project::{Footage, FootageKind};
+        let width = if path.ends_with("a.png") { 100 } else { 64 };
+        Ok(Footage { path: path.into(), kind: FootageKind::Still, width, height: 32, has_video: true, ..Default::default() })
+    }
+}
+
+fn stills() -> Session {
+    Session { importer: Some(std::sync::Arc::new(Stills)), ..Default::default() }
+}
+
+/// A held file takes the place it was picked in, among the layers added and in a new composition.
+#[test]
+fn skip_imported_keeps_the_picked_order_of_held_and_new_files() {
+    let layers = |s: &Session| s.active_comp().unwrap().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let stacked = |held: bool, how: &str| {
+        let mut s = stills();
+        if held {
+            s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+        }
+        s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 4})).unwrap();
+        let mut p = json!({"paths": ["/drop/a.png", "/drop/c.png"], "skipImported": true});
+        p[how] = json!(true);
+        s.execute("file.import", p).unwrap();
+        (layers(&s), s.active_comp().unwrap().width)
+    };
+    for how in ["addToComp", "newComp"] {
+        assert_eq!(stacked(true, how), stacked(false, how), "{how}: as if none were held");
+    }
+}
+
+/// The page of an import is the page of its documents: a still picked with a PDF is still held.
+#[test]
+fn skip_imported_compares_the_page_only_for_files_with_pages() {
+    let mut s = stills();
+    s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+    let r = s.execute("file.import", json!({"paths": ["/drop/a.png", "/drop/doc.pdf"], "page": 2, "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// A held file reached through a linked folder is the same file.
+#[cfg(unix)]
+#[test]
+fn skip_imported_knows_a_held_file_through_a_linked_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::fs::write(dir.path().join("real/a.png"), b"").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+    let mut s = stills();
+    s.execute("file.import", json!({"paths": [dir.path().join("real/a.png").to_str().unwrap()]})).unwrap();
+    let r = s.execute("file.import", json!({"paths": [dir.path().join("link/a.png").to_str().unwrap()], "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// A held file picked again is read again, its path is followed and it is no longer missing, with no undo step.
+#[test]
+fn skip_imported_refreshes_the_held_file_picked_again() {
+    use effectcraft_project::{ItemId, ItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.png");
+    std::fs::write(&file, b"").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let mut s = stills();
+    let held = ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    // as after opening a project that lists the path, with the file not found then
+    s.stored_paths.add(&s.project, Some("/elsewhere/p.ecproj"));
+    if let Some(ItemKind::Footage(f)) = std::sync::Arc::make_mut(&mut s.project).item_mut(held).map(|i| &mut i.kind) {
+        f.missing = true;
+    }
+    s.take_reloaded_paths();
+    s.drain_events();
+    let undo = s.history.undo.len();
+
+    s.execute("file.import", json!({"paths": [&path], "skipImported": true})).unwrap();
+    assert!(s.take_reloaded_paths().contains(&path), "its pixels are read again");
+    assert!(s.drain_events().contains(&crate::Event::PurgeCaches));
+    assert_eq!(s.stored_paths, Default::default(), "the path picked is followed as given");
+    assert!(matches!(s.project.item(held).map(|i| &i.kind), Some(ItemKind::Footage(f)) if !f.missing), "no longer missing");
+    assert_eq!(s.history.undo.len(), undo, "no undo step");
+}
+
+/// Import Recent Footage takes `skipImported` as `file.import` does.
+#[test]
+fn import_recent_footage_can_leave_out_a_held_file() {
+    let mut s = stills();
+    s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+    let n = s.project.items.len();
+    let r = s.execute("file.importRecent", json!({"index": 0, "skipImported": true})).unwrap();
+    assert_eq!(s.project.items.len(), n, "{r}");
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
 }
 
 /// #2573: New Composition From Footage (`file.import {newComp}`) makes one composition of what
@@ -1159,4 +1254,183 @@ fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
         assert!(s.redo(), "the comp's creation can be redone");
     }
     assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
+}
+
+/// A session with a 640 × 360 comp holding a 3D solid, and a project path in a folder of its own
+/// (`name` keeps the tests that run at the same time apart).
+fn comp_with_3d_layer(name: &str) -> (Session, effectcraft_project::ItemId, std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("ec-test-views3d-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    (s, cid, dir, path)
+}
+
+/// A view camera (also a preset's or a Custom view's starting camera) past the limits of a view
+/// camera opens at them, and one that can't be drawn is dropped, so that view opens at its default
+/// camera. A scale at the limit is kept and the layer is drawn through it.
+#[test]
+fn opening_brings_view_cameras_within_the_limits_and_they_can_be_drawn() {
+    use effectcraft_render::three_d::{View3D, ViewCam, default_view_cam};
+    let (mut s, cid, dir, path) = comp_with_3d_layer("overflow");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let orbited = s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let left = default_view_cam(View3D::Left, 640.0, 360.0);
+    let back = default_view_cam(View3D::Back, 640.0, 360.0);
+    // Each saved camera, and the one it opens as.
+    let broken = [
+        (
+            View3D::Custom2,
+            ViewCam { eye: [1.7e308, 1.7e308, 0.0], poi: [1.7e308, 1.7e308, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+            ViewCam { eye: [1e6, 1e6, 0.0], poi: [1e6, 1e6, 0.0], down: [1.0, 1.0, 0.0], zoom: 1.0, ortho: false },
+        ),
+        (View3D::Left, ViewCam { zoom: 1e200, ..left }, ViewCam { zoom: 3e4, ..left }),
+        (View3D::Back, ViewCam { zoom: 1e8, ..back }, ViewCam { zoom: 3e4, ..back }),
+        (View3D::Custom3, ViewCam { zoom: 0.0, ..orbited }, default_view_cam(View3D::Custom3, 640.0, 360.0)),
+    ];
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for (view, saved, _) in &broken {
+        let view = serde_json::to_value(view).unwrap();
+        let key = view.as_str().unwrap();
+        file["views3d"][cid.0.to_string()]["cams"][key] = serde_json::to_value(saved).unwrap();
+    }
+    file["views3d"][cid.0.to_string()]["bases"]["Scratch1"] = serde_json::to_value(ViewCam { zoom: 0.0, ..orbited }).unwrap();
+    let panes = [View3D::Top, View3D::Front, View3D::Right, View3D::Left, View3D::Back, View3D::Bottom];
+    file["views3d"][cid.0.to_string()]["panes"] = serde_json::to_value(panes).unwrap();
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut s2 = Session::default();
+    let answer = s2.execute("file.open", json!({"path": path})).unwrap();
+    let views = s2.state.views3d[&cid].clone();
+    assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
+    for (view, _, opened) in broken {
+        assert_eq!(views.cam(view, 640.0, 360.0), opened, "{view:?}");
+    }
+    assert!(!views.bases.contains_key(&View3D::Scratch(1)), "a starting camera that can't be drawn is dropped");
+    assert!(views.panes.len() < panes.len(), "the pane list is cut to the positions there are");
+    let repaired: Vec<&str> = answer["repaired"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    for view in [View3D::Custom2, View3D::Custom3, View3D::Left, View3D::Back] {
+        assert_eq!(repaired.iter().filter(|line| line.contains(view.label())).count(), 1, "{view:?} is listed once: {repaired:?}");
+    }
+    assert!(!repaired.iter().any(|line| line.contains(View3D::Custom1.label())), "{repaired:?}");
+    let opts = effectcraft_render::RenderOpts { view: Some(views.cam(View3D::Back, 640.0, 360.0).state()), ..Default::default() };
+    let frame = effectcraft_render::Renderer::new(&s2.project, &effectcraft_render::NoFootage, opts).comp_frame(cid, effectcraft_time::Tick::ZERO);
+    assert!(frame.get(320, 180)[3] > 0.0, "the layer is drawn through a view camera brought to the scale limit");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a session shows is what its saved project reopens with: Look At frames a 1 × 1 layer of the
+/// largest comp at the scale it needs, under the limit, and a camera set past the limits is brought
+/// to them when it is set.
+#[test]
+fn view_cameras_a_session_writes_reopen_as_they_were() {
+    use effectcraft_render::three_d::View3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-views3d-roundtrip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Large", "width": 30000, "height": 30000, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 1, "height": 1})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "front"})).unwrap();
+    s.execute("view.lookAtAll", json!({})).unwrap();
+    s.execute("view.set3DViewCamera", json!({"view": "custom2", "eye": [1e300, -1e9, 7.0], "poi": [1e7, 0.0, 0.0], "zoom": 1e12})).unwrap();
+    let framed = s.state.views3d[&cid].cam(View3D::Front, 30000.0, 30000.0);
+    let set = s.state.views3d[&cid].cam(View3D::Custom2, 30000.0, 30000.0);
+    assert!((framed.zoom - 30000.0 / 2.2).abs() < 1e-6, "the framed scale is the one Look At needs: {}", framed.zoom);
+    assert_eq!((set.eye, set.poi, set.zoom), ([1e6, -1e6, 7.0], [1e6, 0.0, 0.0], 1e6), "the set camera is at the limits");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.views3d[&cid].cam(View3D::Front, 30000.0, 30000.0), framed);
+    assert_eq!(s2.state.views3d[&cid].cam(View3D::Custom2, 30000.0, 30000.0), set);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The web app restores the editor state apart from its project, without the comp identities and
+/// the history: a comp made later with the id of a comp that is gone starts at the default views.
+#[test]
+fn restored_editor_state_gives_a_comp_made_later_the_default_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, _) = comp_with_3d_layer("restore");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(a).is_none());
+    let saved = serde_json::to_value(&s.state).unwrap();
+
+    s.restore_editor_state(serde_json::from_value(saved).unwrap());
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    assert_eq!(s.state.views3d.get(&a).cloned().unwrap_or_default(), Views3D::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The 3D views set aside for a comp whose id a newer comp took stay while the history can bring
+/// that comp back, and go when it can't: here the undo limit drops the states that had it.
+#[test]
+fn parked_3d_views_are_released_when_the_history_drops_their_comp() {
+    let (mut s, _, dir, _) = comp_with_3d_layer("parked");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    assert_eq!(s.state.views3d_parked.len(), 1, "A's views are set aside");
+
+    s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(s.state.views3d_parked.len(), 1, "A can still come back through the History panel");
+
+    s.prefs.general.undo_levels = 1;
+    s.execute("layer.newSolid", json!({"color": "#0000ff"})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap();
+    assert!(s.state.views3d_parked.is_empty(), "A can't come back, so its views are released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp whose id a newer comp took is still in the history, on a branch. A jump back to it
+/// shows the 3D views it had, not the newer comp's, and the newer comp gets its own back.
+#[test]
+fn a_history_jump_between_comps_with_one_id_gives_each_its_3d_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, _) = comp_with_3d_layer("branch");
+    let orbit = |s: &mut Session, yaw: f64| {
+        s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": yaw})).unwrap();
+        s.state.views3d[&s.active_comp_id().unwrap()].clone()
+    };
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    let a_views = orbit(&mut s, 40.0);
+    let a_state = s.current_state_id();
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_comp_id(), Some(a), "B has the id A had");
+    let b_state = s.current_state_id();
+
+    assert!(s.goto_history(&a_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&a_views), "A is back with its views");
+    assert!(s.goto_history(&b_state));
+    assert_eq!(s.state.views3d.get(&a).cloned().unwrap_or_default(), Views3D::default(), "B is still at the default views");
+
+    let b_views = orbit(&mut s, -25.0);
+    assert_ne!(a_views, b_views);
+    assert!(s.goto_history(&a_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&a_views), "A has its own views, not B's");
+    assert!(s.goto_history(&b_state));
+    assert_eq!(s.state.views3d.get(&a), Some(&b_views), "B has its own views again");
+    let _ = std::fs::remove_dir_all(dir);
 }

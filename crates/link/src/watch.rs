@@ -12,7 +12,7 @@
 //! redraws for a link that did not change.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -48,15 +48,27 @@ pub fn link_stamp(link_file: &Path) -> Option<(Stamp, Option<Stamp>)> {
 /// extension that is a regular file. A link may name a folder or a device, whose time moves with
 /// no save at all, and that must never be a reload.
 fn project_stamp(link: &LinkFile, link_file: &Path) -> Option<Stamp> {
+    let project = shown_project(link, link_file)?;
+    if !project.is_file() {
+        return None;
+    }
+    linkfile::stamp_of(&project)
+}
+
+/// The project the link file at `link_file` points to, when it is one this application shows (a
+/// FilmCraft project by its extension), on disk right now or not. `None` when the file cannot be
+/// read as such a link.
+pub fn project_of(link_file: &Path) -> Option<PathBuf> {
+    shown_project(&LinkFile::read(link_file).ok()?, link_file)
+}
+
+fn shown_project(link: &LinkFile, link_file: &Path) -> Option<PathBuf> {
     if link.app != App::Filmcraft {
         return None;
     }
     let project = link.project_path(link_file);
     let named = project.extension().is_some_and(|x| x.eq_ignore_ascii_case(App::Filmcraft.project_extension()));
-    if !named || !project.is_file() {
-        return None;
-    }
-    linkfile::stamp_of(&project)
+    named.then_some(project)
 }
 
 /// Whether the item must be reloaded: the link file or its project is not what `seen` says.
@@ -230,8 +242,6 @@ fn watch(rx: &Receiver<()>, shared: &Mutex<Shared>, wake: &(dyn Fn() + Send + Sy
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     /// An empty folder of this test's own under the system's temporary folder.

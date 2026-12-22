@@ -96,9 +96,12 @@ pub fn rate(comp: &Comp) -> Rate {
     link_rate(comp).1
 }
 
-/// Length of a composition in whole frames at [`rate`], at least one.
+/// Length of a composition in frames at [`rate`], at least one: every frame that starts inside it,
+/// as an export counts them, so a part of a frame at the end is a frame of its own.
 pub fn frame_count(comp: &Comp) -> i64 {
-    link_rate(comp).0.frame_at(comp.duration).max(1)
+    let rate = link_rate(comp).0;
+    let whole = rate.frame_at(comp.duration);
+    whole.saturating_add(i64::from(rate.tick_of(whole) < comp.duration)).max(1)
 }
 
 /// Composition time of frame `frame` counted from 0 at [`rate`]. A frame before 0 is the first
@@ -258,6 +261,15 @@ mod tests {
                 assert!(frame_time(&c, 1) > frame_time(&c, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_part_of_a_frame_at_the_end_is_a_frame() {
+        // 25 fps: two seconds are 50 frames, and 10 ms more start a 51st.
+        assert_eq!(frame_count(&comp(2.0)), 50);
+        let longer = comp(2.01);
+        assert_eq!(frame_count(&longer), 51);
+        assert!(frame_time(&longer, 50) < longer.duration);
     }
 
     #[test]

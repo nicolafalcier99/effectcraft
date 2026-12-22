@@ -421,7 +421,7 @@ fn dropped_files_show_import_progress_then_the_items_they_made() {
     assert!(h.state().auto.find(&format!("project.item.{last}")).is_some(), "and in view in the Project panel");
     assert_eq!(h.state().auto.find("toast").map(|e| e.label.as_str()), Some("Imported 3 items"));
 
-    // The same file again over the Project panel: no second copy (Nick, 2026-12-16); the item holding it is selected
+    // The same file again over the Project panel: no second copy; the item holding it is selected
     // and the status line says so.
     let first = st.project_selection[0];
     h.event(Event::PointerMoved(rect(&h, "panel.Project").center()));
@@ -481,6 +481,21 @@ fn dropped_file_on_the_timeline_becomes_a_layer() {
     h.input_mut().dropped_files.push(Arc::new(Dropped(std::env::temp_dir().join("timeline-drop.mp4"))));
     h.run_steps(2);
     step_until(&mut h, |h| h.state().session.active_comp().is_some_and(|c| c.layers.iter().any(|l| l.name == "timeline-drop.mp4")));
+}
+
+/// A FilmCraft project and a Photoshop file dropped together: one dialog at a time, so the
+/// FilmCraft one stays and the Photoshop file imports with Default Drag Import As.
+#[test]
+fn a_photoshop_file_dropped_with_a_filmcraft_project_leaves_its_dialog_open() {
+    let (mut h, _) = harness();
+    h.state_mut().session.importer = Some(Arc::new(Gated { started: AtomicUsize::new(0), allow: Arc::new(AtomicUsize::new(usize::MAX)) }));
+    h.state_mut().session.prefs.import.drag_import_as = "footage".into();
+    for name in ["Edit.fcproj", "Layers.PSD"] {
+        h.input_mut().dropped_files.push(Arc::new(Dropped(std::env::temp_dir().join(name))));
+    }
+    h.run_steps(2);
+    step_until(&mut h, |h| h.state().session.project.items.values().any(|i| i.name == "Layers.PSD"));
+    assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::CraftLinkImport));
 }
 
 /// #678: a dropped Photoshop file asks how to import it, as File ▸ Import ▸ File… does; the

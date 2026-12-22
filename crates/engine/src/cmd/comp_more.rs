@@ -50,12 +50,25 @@ fn crop_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
+    let ctx = effectcraft_render::EvalCtx {
+        footage: Some(s.footage.as_ref()),
+        expr: s.expr.as_deref(),
+        ..effectcraft_render::EvalCtx::new(&s.project, cid, comp, t)
+    };
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     for l in comp.layers.iter().filter(|l| ids.contains(&l.id)) {
-        let Some([x0, y0, x1, y1]) = effectcraft_render::content_bounds(&ctx, l) else { continue };
+        // What the layer shows: its content, and a text layer's Background box around it.
+        let mut shown: Vec<[f64; 4]> = effectcraft_render::content_bounds(&ctx, l).into_iter().collect();
+        if let effectcraft_render::text::BackgroundState::Drawn(bg) = effectcraft_render::text::background(&ctx, l)
+            && bg.color[3] > 0.0
+        {
+            shown.extend(bg.rects.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]));
+        }
+        if shown.is_empty() {
+            continue;
+        }
         let (m, _) = ctx.layer_to_comp(l);
-        for (px, py) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+        for (px, py) in shown.into_iter().flat_map(|[x0, y0, x1, y1]| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]) {
             let v = m.0;
             let wz = v[2][0] * px + v[2][1] * py + v[2][2];
             let wz = if wz.abs() < 1e-9 { 1.0 } else { wz };
@@ -260,8 +273,9 @@ fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.avoid_sources(&mut it);
     }
+    let floor = s.queue_id_floor();
     let id = s.edit("Save Frame As", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        it.id = crate::render_queue::next_item_id(&proj.render_queue, floor);
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)

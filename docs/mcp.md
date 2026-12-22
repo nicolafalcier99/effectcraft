@@ -39,7 +39,15 @@ import also runs on its own, not in a batch.
 automatic reload and its check after opening a project are not checked. Those refusals rest on
 a listing `mcp` makes just before it forwards the command; the app lists the folder again when it
 runs it, and nothing ties the two together, so a link another process adds or points elsewhere in
-between is not caught. A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
+between is not caught.
+
+FilmCraft links (`.fcproj`, `.craftlink`) are checked too. Importing a FilmCraft project
+writes `.craftlink` files, so the folder `Craft Link` beside this project (beside the FilmCraft
+project while this one has no file) must be inside a write root. A `.craftlink` file is read
+only when the project it names is inside the read roots. The media that a FilmCraft project
+names is read by the FilmCraft helper, which does not know these roots. Over the bridge,
+importing either kind of file, setting a `.craftlink` as a proxy and `link.importSequence` are
+refused. A Post-Render Action (import, Import & Replace Usage, Set Proxy: queued by
 `render.preRender`, `file.createProxy` or `renderQueue.setOutputModule`) imports the rendered
 file's run from the output folder when the render ends. Starting the render
 (`renderQueue.render`) is refused while that folder holds a link that leads outside the write
@@ -240,7 +248,7 @@ run the existing background job while the MCP server keeps reading stdin. A
 `params._meta.progressToken` string or number opts into `notifications/progress`, at most ten
 per second, strictly increasing with a queue-item total. No token means no notifications.
 `ping`, inspection and other requests are served while rendering. Closing stdin lets the
-pending render finish and reply.
+pending render finish and reply; a paused one is resumed first, since no resume can arrive.
 
 ### Requests during a render
 

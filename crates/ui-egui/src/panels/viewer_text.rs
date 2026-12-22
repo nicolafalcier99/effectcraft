@@ -1141,7 +1141,8 @@ fn keyboard_focus(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// Viewer hook: draws the edit overlay and handles text pointer and keyboard input. Returns
 /// true when it owns this frame's pointer interaction (the viewer then skips its own gestures).
 /// `nav_key`: Spacebar, or Z with the After Effects + Blender keys, is held, so a press is the
-/// viewer's navigation and not the text's.
+/// viewer's navigation and not the text's. `on_gizmo`: the pointer is on a 3D gizmo handle, whose
+/// double-click starts no text editing.
 pub fn hook(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
@@ -1149,7 +1150,7 @@ pub fn hook(
     map: &ViewerMap,
     ectx: &EvalCtx,
     resp: &egui::Response,
-    nav_key: bool,
+    (nav_key, on_gizmo): (bool, bool),
 ) -> bool {
     let tool = app.ui.tool;
     let type_tool = matches!(tool, Tool::Type | Tool::TypeVertical);
@@ -1285,7 +1286,7 @@ pub fn hook(
                 exec(app, "text.setSelection", json!({"anchor": r.start, "caret": r.end}));
                 owns = true;
             }
-            _ if !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
+            _ if !on_gizmo && !nav_key && !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
                 if let Some(e) = text_layer_at(app, ectx, map, p, false, None) {
                     exec(app, "text.edit", json!({"layer": e.layer.id.0}));
                     ui.memory_mut(|m| m.request_focus(focus_id()));

@@ -153,8 +153,12 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
     }
     // A Craft Link file to one of EffectCraft's own compositions (dragged out and back, or from
     // Finder) is never imported as a link to itself.
-    if crate::panels::craft_link_in::take_own_links(&mut rest) > 0 {
+    let (here, elsewhere) = crate::panels::craft_link_in::take_own_links(&mut rest, app.session.path.as_deref());
+    if here > 0 {
         errors.push(crate::i18n::tr("That composition is already in this project").to_string());
+    }
+    for project in elsewhere {
+        errors.push(crate::i18n::tr_args("That composition is in another EffectCraft project; import the project {} instead", &[&project]));
     }
 
     if !rest.is_empty() {
@@ -195,9 +199,10 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
             "position": at,
             "background": true
         });
-        // While the losses prompt of a project dropped with it shows, a Photoshop file imports
-        // with Default Drag Import As: one dialog at a time.
-        if !layered || crate::panels::aep_losses::asking(app) {
+        // While another dialog shows (the losses prompt of a project dropped with it, Import
+        // FilmCraft Sequence), a Photoshop file imports with Default Drag Import As: one dialog at
+        // a time.
+        if !layered || app.dialog.is_some() || crate::panels::aep_losses::asking(app) {
             params["importAs"] = json!(app.session.prefs.drag_import_as());
         }
         if alt {

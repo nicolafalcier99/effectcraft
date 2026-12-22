@@ -21,6 +21,17 @@ fn key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     for (what, dx) in [("prev", -44.0), ("key", -32.0), ("next", -20.0)] {
         let cr = Rect::from_center_size(pos2(r.max.x + dx, cy), vec2(12.0, 16.0));
         let resp = ui.interact(cr, egui::Id::unique(("ec-nav", uid, what)), Sense::click());
+        let action = match what {
+            "prev" => "Previous keyframe",
+            "next" => "Next keyframe",
+            _ => "Add or remove keyframe",
+        };
+        let name = format!("{}: {}", crate::i18n::tr(action), crate::i18n::tr(&prop.name));
+        if what == "key" {
+            crate::a11y::toggle_button(&resp, &name, on_key);
+        } else {
+            crate::a11y::button(&resp, &name, true);
+        }
         let col = if resp.hovered() { t.text } else { t.text_dim };
         match what {
             "prev" => triangle(p, cr.center(), true, col),
@@ -39,6 +50,11 @@ fn key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                 }
             }
         }
+        // After the glyph, cut where the panel's rows are.
+        let clip = ui.clip_rect();
+        ui.set_clip_rect(clip.intersect(p.clip_rect()));
+        widgets::focus_outline(ui, &resp, &t);
+        ui.set_clip_rect(clip);
         app.auto.add(&format!("effectControls.prop.{uid}.{what}Key"), cr, &prop.name);
         if resp.clicked() {
             match what {

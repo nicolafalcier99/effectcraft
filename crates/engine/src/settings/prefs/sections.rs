@@ -119,13 +119,13 @@ page!(Previews {
 });
 
 page!(Appearance {
-    /// The single theme before appearance modes (`dark`, `darker` or `light`), kept for older
+    /// The single theme before appearance modes (`dark`, `darker`, `charcoal` or `light`), kept for older
     /// settings files and automation: setting it picks its family's mode and theme. While the mode
     /// is Dark or Light it mirrors the theme in use.
     theme: String = "dark".into(),
     /// `auto` (follow the operating system), `dark` or `light`. New installs stay Dark.
     appearance_mode: String = "dark".into(),
-    /// The theme used in dark appearance: `dark` or `darker`.
+    /// The theme used in dark appearance: `dark`, `darker` or `charcoal`.
     dark_theme: String = "dark".into(),
     /// The theme used in light appearance: `light`.
     light_theme: String = "light".into(),
@@ -278,7 +278,7 @@ page!(ThreeD {
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
     realtime_shadows: bool = true,
-    /// Viewer navigation: `effectcraft` or `aeBlender` (After Effects + Blender keys).
+    /// Viewer navigation: `effectcraft` or `aeBlender` (held keys and mouse buttons).
     navigation: String = "effectcraft".into(),
     /// Axes the X/Y/Z hold-key lock and the move arrows follow: `world` or `object`.
     axis_space: String = "world".into(),
@@ -286,7 +286,11 @@ page!(ThreeD {
     /// rotation rings), `scale` (the scale handles) or `all` (the three together).
     gizmo_mode: String = "move".into(),
     /// Saved 3D view presets, in saved order.
+    #[serde(deserialize_with = "lenient_view_presets")]
     view_presets: Vec<crate::cmd::view_presets::ViewPreset> = Vec::new(),
+    /// The id the next new view preset gets. It never goes down, so a deleted preset's id is not
+    /// given to another one (views name a preset by its id).
+    view_preset_next_id: u32 = 1,
 });
 
 page!(
@@ -378,6 +382,12 @@ impl CompPreset {
 
 /// Saved composition presets, skipping entries that don't parse instead of losing the list.
 pub(super) fn lenient_comp_presets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CompPreset>, D::Error> {
+    let v = Vec::<Value>::deserialize(d)?;
+    Ok(v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
+}
+
+/// Saved view presets, skipping entries that don't parse instead of losing the list.
+fn lenient_view_presets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::cmd::view_presets::ViewPreset>, D::Error> {
     let v = Vec::<Value>::deserialize(d)?;
     Ok(v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
 }

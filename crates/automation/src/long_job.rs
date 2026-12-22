@@ -67,6 +67,25 @@ pub fn long_call(server: &mut McpServer, msg: &Value) -> Option<LongCall> {
     Some(LongCall { id: id.clone(), params, token, modern: crate::server::is_modern(p) })
 }
 
+/// The reply of the render's start, as busy when it joined a run that appeared since the check:
+/// this call must not wait for that run, or stop it.
+fn refuse_joined(start: Result<Reply, crate::Error>) -> Result<Reply, crate::Error> {
+    match start {
+        Ok(Reply::Json(v)) if v["joined"] == true => {
+            Err(crate::Error::Other("a render is already in progress: the queued items joined it; follow them with renderQueue.list".into()))
+        }
+        other => other,
+    }
+}
+
+/// Resume the render of `session`, if it is paused.
+fn resume(session: &mut effectcraft_engine::Session) {
+    if session.render_paused() {
+        // (refused only when the job ended meanwhile: nothing is left to resume)
+        let _ = session.pause_render(false);
+    }
+}
+
 fn send(out: &mut impl Write, v: &Value) -> std::io::Result<()> {
     out.write_all(v.to_string().as_bytes())?;
     out.write_all(b"\n")?;
@@ -85,14 +104,15 @@ impl McpServer {
     pub(crate) fn run_long(&mut self, call: LongCall, inbox: &Receiver<Option<String>>, out: &mut impl Write) -> std::io::Result<bool> {
         // The call waits for its render. Sent on with `wait: false` below, it would join a render
         // that already runs and then wait for, and on a cancel stop, the other caller's items.
-        if self.backend().session().is_some_and(|s| s.is_rendering()) {
+        // (`with_session`: plain `mcp` runs the render in the headless session it routes to)
+        if self.backend().with_session(|s| s.is_rendering()) == Some(true) {
             let busy = Err(crate::Error::Other("a render is already in progress; pass wait: false to add the queued items to it".into()));
             send(out, &json!({"jsonrpc": "2.0", "id": call.id, "result": result_for(&call, busy)}))?;
             return Ok(true);
         }
         let mut params = call.params.clone();
         params["wait"] = json!(false);
-        let start = self.guarded("command_run", &json!({"id": "renderQueue.render", "params": params}));
+        let start = refuse_joined(self.guarded("command_run", &json!({"id": "renderQueue.render", "params": params})));
         let items = match &start {
             Ok(Reply::Json(v)) => v["items"].as_array().cloned().unwrap_or_default(),
             _ => {
@@ -139,7 +159,9 @@ impl McpServer {
                 break;
             }
             if !open {
-                // stdin closed: finish the render (a piped script expects its reply), read nothing more
+                // stdin closed: finish the render (a piped script expects its reply), read nothing
+                // more. Nobody can send a resume any more, so a paused render goes on.
+                self.backend().with_session(resume);
                 std::thread::sleep(POLL);
                 continue;
             }

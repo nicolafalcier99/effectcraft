@@ -294,9 +294,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if effectcraft_engine::find_command(id).is_none() {
         app.session.check_gate(id, &params)?;
     }
-    // Imports from the window leave out files the project holds already and show where they are (Nick, 2026-12-16).
+    // Imports from the window leave out files the project holds already and show where they are.
     let mut params = params;
-    if matches!(id, "file.import" | "file.importMultiple" | "mediaBrowser.import")
+    if matches!(id, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import")
         && params.get("skipImported").is_none()
         && let Some(object) = params.as_object_mut()
     {
@@ -335,8 +335,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // (`app_clipboard`: the system's on desktop; in tests one in memory, empty.)
     if id == "edit.paste"
         && no_params(&params)
-        && app.session.state.text_edit.is_none()
-        && let Some(r) = crate::panels::craft_link_in::paste(app, ctx, &mut *crate::craft_link_clipboard::app_clipboard())
+        && let Some(r) = crate::panels::craft_link_in::paste_if_allowed(app, ctx, crate::craft_link_clipboard::app_clipboard)
     {
         return r;
     }
@@ -451,7 +450,15 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if params.get("path").is_some() && crate::panels::aep_losses::guard(app, id, &params)? {
         return Ok(json!({"dialog": "aepLosses"}));
     }
-    // Import FilmCraft Sequence with a project and no choice of sequences lists them first.
+    // Import FilmCraft Sequence with a project and no choice of sequences lists them first. The
+    // dialog lists them for whoever opened it, so an agent's folders are checked before it opens.
+    if id == "link.importSequence"
+        && params.get("targets").is_none()
+        && params.get("target").is_none()
+        && let Some(project) = params.get("project").or_else(|| params.get("path")).filter(|p| p.is_string())
+    {
+        app.session.check_gate("link.listTargets", &json!({"project": project}))?;
+    }
     if crate::panels::craft_link::guard(app, id, &params) {
         return Ok(json!({"dialog": "craftLinkImport"}));
     }

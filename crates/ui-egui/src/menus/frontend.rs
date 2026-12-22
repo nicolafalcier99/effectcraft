@@ -59,6 +59,8 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // Only the user's Copy (menu, keys: no parameters) fills the system clipboard.
     let to_clipboard = id == crate::craft_link_clipboard::COPY_COMMAND && super::invoke::no_params(&params);
     let back = app.held_back_point(id);
+    // The media browser adds to the composition itself, so its import's result does not say so: the focus it had stays.
+    let keep_focus = (id == "mediaBrowser.import" && params.get("addToComp").and_then(Value::as_bool).unwrap_or(false)).then_some(app.ui.focused);
     let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
@@ -83,6 +85,9 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     }
     if let Ok(result) = &r {
         app.report_import(id, result, back);
+        if let Some(panel) = keep_focus {
+            app.ui.focused = panel;
+        }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).
     leave_home_if_opened(app, before, r.is_ok());
@@ -934,6 +939,26 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
             picked.iter().filter_map(Value::as_str).map(str::to_string).partition(|p| effectcraft_engine::commands::is_aep_path(p));
         return import_picked_with_aep(app, id, key, params, aep, rest);
     }
+    // A FilmCraft project picked opens Import FilmCraft Sequence, as a dropped one does; the other
+    // files import as usual.
+    if matches!(id, "file.import" | "file.importMultiple")
+        && let Some(picked) = v.as_array()
+        && picked.iter().filter_map(Value::as_str).any(|p| crate::panels::craft_link_in::is_filmcraft_project(std::path::Path::new(p)))
+    {
+        let mut rest: Vec<String> = picked.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let notes = crate::panels::craft_link_in::take_filmcraft_drop(app, &mut rest, None);
+        let r = if !rest.is_empty() {
+            run_with_picked(app, id, key, params, json!(rest))
+        } else if app.dialog == Some(crate::Dialog::CraftLinkImport) {
+            Ok(json!({"dialog": "craftLinkImport"}))
+        } else {
+            Ok(Value::Null)
+        };
+        if !notes.is_empty() {
+            app.ui.status = notes.join("; ");
+        }
+        return r;
+    }
     let mut p = params.as_object().cloned().unwrap_or_default();
     p.insert(key.to_string(), v);
     // Picked files import in the background, with the Importing card showing progress (#270).
@@ -945,7 +970,7 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
     // After Effects project picked with them shows: one dialog at a time, so they import with the
     // defaults.
     let picked = Value::Object(p.clone());
-    let asking = crate::panels::aep_losses::asking(app);
+    let asking = crate::panels::aep_losses::asking(app) || app.dialog == Some(crate::Dialog::CraftLinkImport);
     if !asking
         && (id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
             || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked)
@@ -1051,4 +1076,20 @@ pub(super) fn zoom_step(cur: f32, ppp: f32, zoom_in: bool) -> f32 {
         STEPS.iter().rev().copied().find(|s| *s < shown - 1e-3).unwrap_or(0.015)
     };
     next / ppp
+}
+
+#[cfg(test)]
+mod picked_tests {
+    use super::*;
+
+    /// File ▸ Import with a FilmCraft project lists its sequences first, as a drop does.
+    #[test]
+    fn a_filmcraft_project_picked_in_file_import_opens_the_sequence_list() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let answer = crate::DialogAnswer { command: "file.import".into(), key: "paths", params: json!({}), paths: Ok(vec!["/m/Edit.fcproj".into()]) };
+        dialog_answered(&mut app, answer);
+        assert_eq!(app.dialog, Some(crate::Dialog::CraftLinkImport));
+        assert_eq!(app.dialog_state.craft_link.path, "/m/Edit.fcproj");
+        assert!(app.session.project.items.is_empty(), "nothing is imported before the choice");
+    }
 }

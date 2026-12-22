@@ -34,6 +34,10 @@ The CI gate and the macOS leg build their tests without debug info or symbols (`
 in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing test still names its file
 and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
+When craft-link's tests are selected, `cargo xtask ci` first builds its example helper
+(`cargo build -p craft-link --examples`) and sets `CRAFT_LINK_REQUIRE_HELPER=1`, so the
+helper-process tests fail instead of checking nothing.
+
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
 `cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise (no `gpu` group,
 no retry profile, and `--shard` errors). The minimum nextest is 0.9.150 (`.config/nextest.toml`):
@@ -43,7 +47,8 @@ language has no translation for. Those strings show in English; the report alway
 
 Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
 through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
-CLI's `cli::gpu_adapter` module, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
+CLI's `cli::gpu_adapter` and `link_serve` modules (the helper `link_serve` starts renders on the GPU),
+the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
 module with a test that uses `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`,
 `render_serialized`). Their process-local mutexes cannot coordinate nextest's separate processes;
 competing software devices can time out during readback. The filter names modules, not tests, so

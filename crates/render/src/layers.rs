@@ -37,6 +37,10 @@ const SMEAR_GAP: f64 = 1.0;
 /// neighbouring pictures still touch and that average has no gaps.
 const STACK_SMEAR_GAP: f64 = 2.0;
 
+/// The most a move between two samples may point away from the move its run is spread along, as
+/// the sine of the angle between them ([`smear_runs`]).
+const SMEAR_TURN: f64 = 0.25;
+
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
 
@@ -1148,7 +1152,9 @@ fn accumulate_run(
 /// Each sample needs a spread as long as the longer move along a path to its neighbours. A run
 /// takes up to [`SMEAR_BATCH`] samples in a row whose needs are all over that, at most
 /// [`SMEAR_SPREAD`] apart, and is spread along the move of its neediest sample, so a layer that
-/// speeds up leaves no gaps; samples that need no spread are drawn as they are.
+/// speeds up leaves no gaps; samples that need no spread are drawn as they are. A run ends where
+/// the path turns ([`SMEAR_TURN`]), so no sample is spread across its own path; a path that goes
+/// back along itself can stay in one run.
 fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64), gap: f64) -> Vec<SmearRun> {
     let points = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w * 0.5, h * 0.5)].map(|(x, y)| vec2(x, y));
     let moved = |a: &Mat3, b: &Mat3| points.iter().map(|&p| (b.apply(p) - a.apply(p)).length()).fold(0.0, f64::max);
@@ -1172,6 +1178,20 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
         before.into_iter().chain(after).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, 0))
     };
     let step = |j: usize| matrices[j].inverse().map(|inv| matrices[j + 1] * inv);
+    // whether the move from sample `j` follows the line of the step of pair `k` where it is
+    let along = |j: usize, k: usize| {
+        j == k
+            || step(k).is_some_and(|s| {
+                points.iter().all(|&p| {
+                    let from = matrices[j].apply(p);
+                    let (a, b) = (matrices[j + 1].apply(p) - from, s.apply(from) - from);
+                    if b.length() <= 1e-9 {
+                        return a.length() <= 1.0;
+                    }
+                    (a.x * b.y - a.y * b.x).abs() <= b.length() * (SMEAR_TURN * a.length()).max(1.0)
+                })
+            })
+    };
     let mut runs: Vec<SmearRun> = Vec::new();
     // the open run: its length, least and most need, and the pair of samples of the most
     let mut open: Option<(usize, f64, f64, usize)> = None;
@@ -1179,7 +1199,7 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
     for i in 0..matrices.len() {
         let (d, pair) = need(i);
         if let Some((n, least, most, p)) = open {
-            let joins = if most > 1.0 { d > 1.0 && n < SMEAR_BATCH && d.max(most) <= SMEAR_SPREAD * d.min(least) } else { d <= 1.0 };
+            let joins = if most > 1.0 { d > 1.0 && n < SMEAR_BATCH && d.max(most) <= SMEAR_SPREAD * d.min(least) && along(pair, p) } else { d <= 1.0 };
             if joins {
                 open = Some(if d > most { (n + 1, least.min(d), d, pair) } else { (n + 1, least.min(d), most, p) });
                 continue;

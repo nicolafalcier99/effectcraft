@@ -7,6 +7,7 @@
 //! it reports progress through [`JobShared`], and [`Session::poll_render`] copies item status /
 //! start time / render time back into the project.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -286,8 +287,13 @@ pub(crate) struct RunEntry {
     project: Arc<Project>,
     /// That press refused footage that cannot be read ([`ExportJob::strict_footage`]).
     strict_footage: bool,
+    /// Settings ▸ General ▸ Switches Affect Nested Comps at the item's Render press.
+    nested_switches: bool,
     modules: Vec<(RenderQueueItem, String)>,
 }
+
+/// An item of a running render: its project snapshot and its outputs.
+type RunOutputs = (Arc<Project>, Vec<(RenderQueueItem, String)>);
 
 impl RunEntry {
     fn id(&self) -> Option<u64> {
@@ -310,10 +316,11 @@ pub(crate) struct Waiting {
 
 impl Waiting {
     /// Add `items` after the waiting ones, each with `project`, the project as it was at its
-    /// Render press, and whether that press was strict about its footage.
-    fn push(&mut self, project: &Arc<Project>, strict_footage: bool, items: Vec<Vec<(RenderQueueItem, String)>>) {
+    /// Render press, whether that press was strict about its footage, and its Switches Affect
+    /// Nested Comps setting.
+    fn push(&mut self, project: &Arc<Project>, strict_footage: bool, nested_switches: bool, items: Vec<Vec<(RenderQueueItem, String)>>) {
         for modules in items.into_iter().filter(|modules| !modules.is_empty()) {
-            let entry = RunEntry { project: project.clone(), strict_footage, modules };
+            let entry = RunEntry { project: project.clone(), strict_footage, nested_switches, modules };
             self.top = self.top.max(entry.id().unwrap_or(0));
             self.queue.push_back(entry);
         }
@@ -433,10 +440,11 @@ impl JobShared {
         }
     }
 
-    /// The outputs of the items still in this run: the one rendering, then the waiting ones.
-    fn run_outputs(&self) -> Vec<Vec<(RenderQueueItem, String)>> {
+    /// The outputs of the items still in this run, each with the project it renders: the one
+    /// rendering, then the waiting ones.
+    fn run_outputs(&self) -> Vec<RunOutputs> {
         let q = lock(&self.waiting);
-        q.current.iter().chain(q.queue.iter()).map(|e| e.modules.clone()).collect()
+        q.current.iter().chain(q.queue.iter()).map(|e| (e.project.clone(), e.modules.clone())).collect()
     }
 
     /// Make the waiting items follow the queue: an item that is gone (removed, or undone) or
@@ -733,7 +741,7 @@ async fn run_work(mut w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobSh
         // The items wait in the job, where a later Render press adds more while this runs. (A
         // render started here put them there already, before its worker started.)
         let mut q = lock(&shared.waiting);
-        q.push(&w.project, w.strict_footage, std::mem::take(&mut w.items));
+        q.push(&w.project, w.strict_footage, w.nested_switches, std::mem::take(&mut w.items));
         lock(&shared.state).items_total = q.queue.len();
     }
     // The run's layer caches belong to one picture of the project: an item that joined with a
@@ -820,7 +828,7 @@ async fn run_work(mut w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobSh
                 path,
                 storage: w.storage.as_deref(),
                 label: format!("#{index} {name} (output module {})", mi + 1),
-                nested_switches: w.nested_switches,
+                nested_switches: entry.nested_switches,
                 caches: Some(&caches),
                 renderer: Some(&renderer),
                 gpu_frames: w.gpu_frames,
@@ -950,6 +958,11 @@ impl<'a> QueuedSamples<'a> {
     }
 }
 
+/// The reason of the first item of `problems` that failed before it could start.
+fn first_failure(problems: &[(u64, RenderStatus)]) -> Option<String> {
+    problems.iter().find_map(|(_, status)| if let RenderStatus::Failed(reason) = status { Some(reason.clone()) } else { None })
+}
+
 /// What [`Session::check_run`] found.
 struct RunCheck {
     /// The items that may not render, each with why.
@@ -968,6 +981,12 @@ fn refused_reply(first: &crate::output_guard::Refused, count: usize, replacing: 
         _ if count == replacing => format!("{count} items would replace files the project reads; first: {}", first.reason),
         _ => format!("{count} items were not rendered; first: {}", first.reason),
     }
+}
+
+/// The id of a new item of `queue`: above every id in it and above `floor`
+/// ([`Session::queue_id_floor`]). Every command that queues an item takes its id from here.
+pub(crate) fn next_item_id(queue: &[RenderQueueItem], floor: u64) -> u64 {
+    queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1
 }
 
 impl Session {
@@ -1473,10 +1492,12 @@ impl Session {
         let shared = job.shared.clone();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let in_run = shared.run_outputs();
-        let has = |id: u64| in_run.iter().any(|modules| modules.first().is_some_and(|(item, _)| item.id == id));
+        let has = |id: u64| in_run.iter().any(|(_, modules)| modules.first().is_some_and(|(item, _)| item.id == id));
         let (mut items, mut problems) = self.queued_outputs(&exporter.formats());
         items.retain(|modules| modules.first().is_some_and(|(item, _)| !has(item.id)));
         problems.retain(|(id, _)| !has(*id));
+        // Why an item cannot start at all, for the reply when nothing else joins.
+        let cannot_start = first_failure(&problems);
         // A new item may not write a file that an item still in the run writes.
         let RunCheck { refused, replacing, duplicates } = self.check_run(&in_run, &items, allow_missing)?;
         if let Some(first) = duplicates.first() {
@@ -1492,13 +1513,13 @@ impl Session {
                 self.render_ending();
                 return Ok(None);
             }
-            q.push(&self.project, !allow_missing, items);
+            q.push(&self.project, !allow_missing, self.prefs.general.switches_affect_nested_comps, items);
             lock(&shared.state).items_total += ids.len();
         }
         self.mark_not_rendered(problems, &refused);
         if ids.is_empty() {
             return Err(match refused.as_slice() {
-                [] => format!("{BUSY}: nothing new is queued"),
+                [] => cannot_start.unwrap_or_else(|| format!("{BUSY}: nothing new is queued")),
                 [first, ..] => refused_reply(first, refused.len(), replacing),
             });
         }
@@ -1508,15 +1529,19 @@ impl Session {
     /// Check `items` before they render, after the outputs `in_run` of a running render that they
     /// would join. Outputs that would replace files the project reads are refused; without
     /// `allow_missing` so are items with footage that cannot be read.
-    fn check_run(&self, in_run: &[Vec<(RenderQueueItem, String)>], items: &[Vec<(RenderQueueItem, String)>], allow_missing: bool) -> Result<RunCheck, String> {
+    fn check_run(&self, in_run: &[RunOutputs], items: &[Vec<(RenderQueueItem, String)>], allow_missing: bool) -> Result<RunCheck, String> {
         let mut refused = self.check_outputs(items);
         let replacing = refused.len();
         if !allow_missing {
             let unreadable = self.unreadable_footage(items, &refused);
             refused.extend(unreadable);
         }
-        let all: Vec<Vec<(RenderQueueItem, String)>> = in_run.iter().chain(items).cloned().collect();
-        let mut duplicates = self.duplicate_outputs(&all, &refused)?;
+        let all: Vec<Vec<(RenderQueueItem, String)>> = in_run.iter().map(|(_, modules)| modules).chain(items).cloned().collect();
+        // An item of the running render writes the frames of its own snapshot, not of the
+        // composition as edited since.
+        let snapshots: HashMap<u64, &Project> =
+            in_run.iter().filter_map(|(project, modules)| modules.first().map(|(item, _)| (item.id, project.as_ref()))).collect();
+        let mut duplicates = self.duplicate_outputs(&all, &refused, &snapshots)?;
         while !allow_missing && !duplicates.is_empty() {
             let conflicts = self.deferred_conflicts(items, &duplicates);
             if conflicts.is_empty() {
@@ -1525,7 +1550,7 @@ impl Session {
             // The guard reports only the first overlapping writer. Each
             // pass removes at least one item and can expose another overlap.
             refused.extend(conflicts);
-            duplicates = self.duplicate_outputs(&all, &refused)?;
+            duplicates = self.duplicate_outputs(&all, &refused, &snapshots)?;
         }
         Ok(RunCheck { refused, replacing, duplicates })
     }
@@ -1578,7 +1603,7 @@ impl Session {
         let formats = exporter.formats();
         let (mut items, problems) = self.queued_outputs(&formats);
         // Why an item cannot start at all, for the reply when nothing else renders.
-        let cannot_start = problems.iter().find_map(|(_, status)| if let RenderStatus::Failed(reason) = status { Some(reason.clone()) } else { None });
+        let cannot_start = first_failure(&problems);
         let RunCheck { refused, replacing, duplicates } = self.check_run(&[], &items, allow_missing)?;
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).
@@ -1634,7 +1659,7 @@ impl Session {
         shared.threads.store(self.prefs.memory.render_threads(), Ordering::Relaxed);
         // The items are in the run before this returns: a Render press right after this one
         // (before the worker thread has started) must not find them outside it and add them again.
-        lock(&shared.waiting).push(&work.project, work.strict_footage, std::mem::take(&mut work.items));
+        lock(&shared.waiting).push(&work.project, work.strict_footage, work.nested_switches, std::mem::take(&mut work.items));
         lock(&shared.state).items_total = ids.len();
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));

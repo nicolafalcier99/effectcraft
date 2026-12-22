@@ -452,21 +452,25 @@ fn navigation_start(s: &Session, cid: ItemId, pos: usize, t: Tick) -> Result<Vie
 
 /// The view a camera command edits at position `pos` showing `v`. `ActiveCamera` means the camera
 /// layer. Viewer navigation (`navigate`) never edits that layer: the pane becomes a Custom view
-/// that starts where the camera is ([`navigation_start`]). `orbit` on a fixed view does the same
-/// from that view.
-#[allow(clippy::too_many_arguments)]
-fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool, orbit: bool, w: f64, h: f64, t: Tick) -> Result<View3D> {
+/// that starts where the camera is ([`navigation_start`]). `orbit` on a fixed view, or on any
+/// flat one (a preset saved from such a view), does the same from that view.
+fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool, orbit: bool) -> Result<View3D> {
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let (w, h) = (comp.width as f64, comp.height as f64);
+    let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
     let start = if v == View3D::ActiveCamera {
         if !navigate {
             return Ok(v);
         }
         navigation_start(s, cid, pos, t)?
-    } else if orbit && v.is_fixed() {
+    } else if orbit && (v.is_fixed() || views(s, cid).cam(v, w, h).ortho) {
         camera::persp_from(&views(s, cid).cam(v, w, h), w)
     } else {
         return Ok(v);
     };
     let sc = View3D::Scratch(pos as u8);
+    // Brought to the limits of a view camera; one that can't be drawn starts at the default.
+    let start = start.limited().unwrap_or_else(|| camera::default_view_cam(sc, w, h));
     let vs = views(s, cid);
     vs.bases.insert(sc, start);
     vs.cams.insert(sc, start);
@@ -603,7 +607,22 @@ fn view_active(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn last_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let last = views(s, cid).last;
+    let vs = views(s, cid);
+    let mut last = vs.last;
+    // Another position's Custom view: two panes on it would move together, so this position gets
+    // a copy of its camera. (Its own Custom view, if shown now, stays as it is.)
+    let own = View3D::Scratch(vs.active() as u8);
+    if matches!(last, View3D::Scratch(_)) && last != own {
+        if vs.current != own {
+            for cameras in [&mut vs.cams, &mut vs.bases] {
+                match cameras.get(&last).copied() {
+                    Some(c) => cameras.insert(own, c),
+                    None => cameras.remove(&own),
+                };
+            }
+        }
+        last = own;
+    }
     Ok(switch_view(s, cid, last))
 }
 
@@ -650,6 +669,9 @@ fn set_view_camera(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(z) = f_p(p, "zoom") {
         c.zoom = z.max(1e-3);
     }
+    // A coordinate or zoom past the limits of a view camera is brought to them, as when a saved
+    // project opens, so the camera shown is the one a reopened project has.
+    let c = c.limited().ok_or_else(|| bad("view.set3DViewCamera", "the camera needs finite numbers"))?;
     vs.cams.insert(v, c);
     Ok(json!({"view": v.id()}))
 }
@@ -824,7 +846,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
     let (pos, shown) = view_target(s, cid, p, cmd)?;
     let mode = ToolMode::parse(p, op, cmd)?;
     let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
-    let cur = edit_view(s, cid, pos, shown, navigate_p(p), matches!(op, ToolOp::Orbit(..)), w, h, t)?;
+    let cur = edit_view(s, cid, pos, shown, navigate_p(p), matches!(op, ToolOp::Orbit(..)))?;
     // One step of the tool; a step that would leave a non-finite camera is dropped.
     let apply = |r: &mut Rig, layer: bool, pivot: Option<Vec3>, mode: ToolMode| {
         let before = *r;
@@ -850,7 +872,8 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
         let pivot = tool_pivot(s, cid, p, mode, &vc.state(), r.poi, t);
         apply(&mut r, false, pivot, mode);
         // (an orbit turns the screen's down with the eye)
-        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), down: camera::arr(r.down), zoom: r.zoom, ..vc };
+        // Brought to the limits of a view camera, as when a saved project opens.
+        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), down: camera::arr(r.down), zoom: r.zoom, ..vc }.limited().unwrap_or(vc);
         views(s, cid).cams.insert(cur, nc);
         return Ok(json!({"view": cur.id(), "position": pos, "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
     }
@@ -1039,7 +1062,7 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
         return Ok(json!({"rect": rect}));
     }
     let (pos, shown) = view_target(s, cid, p, cmd)?;
-    let cur = edit_view(s, cid, pos, shown, navigate_p(p), false, w, h, t)?;
+    let cur = edit_view(s, cid, pos, shown, navigate_p(p), false)?;
     if cur != View3D::ActiveCamera {
         let vs = views(s, cid);
         let mut vc = vs.cam(cur, w, h);
@@ -1051,6 +1074,10 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
             vc.eye = camera::arr(c - fwd * (vc.zoom * r * 2.2 / fit));
         }
         vc.poi = camera::arr(c);
+        // A scale or coordinate past the limits of a view camera (a tiny layer on a large comp)
+        // is brought to them, as when a saved project opens; a camera that can't be (a layer
+        // position that isn't finite) is not set.
+        let vc = vc.limited().ok_or_else(|| bad(cmd, "the layers' bounds are not finite"))?;
         vs.cams.insert(cur, vc);
         return Ok(json!({"view": cur.id(), "position": pos, "eye": vc.eye, "poi": vc.poi, "zoom": vc.zoom}));
     }

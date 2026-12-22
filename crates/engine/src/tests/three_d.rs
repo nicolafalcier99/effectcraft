@@ -557,6 +557,16 @@ fn undoing_a_locked_viewers_camera_lets_go_of_it() {
     assert_eq!(s.state.locked_viewer.unwrap().camera, None);
 }
 
+/// Assign Shortcut to 3D View names a Custom view as such, not as the Active Camera.
+#[test]
+fn assign_shortcut_names_a_custom_view() {
+    let mut s = session();
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    let label = crate::menus::submenu_label(&s, "Assign Shortcut to 3D View", &Default::default());
+    assert_eq!(label, "Assign Shortcut to “Custom”");
+}
+
 /// Assign Shortcut to 3D View names the picked camera and refuses to bind the main view's Active
 /// Camera (which would let go of the pick) until the pick is let go of.
 #[test]

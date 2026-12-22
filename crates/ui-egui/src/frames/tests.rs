@@ -4957,3 +4957,36 @@ fn preview_pool_threads_have_room_for_a_deep_frame() {
     let sum = pool.install(|| recurse(std::hint::black_box(768)));
     assert!(sum > 0, "the deep frame finished");
 }
+
+/// A frame of a side pane's last view that lands after the pane was switched never stands in for
+/// the new view's.
+#[test]
+fn a_late_frame_of_a_side_panes_last_view_never_stands_in() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    let ask = |k: FrameKey| f.request_pane(&idle_source(), k, ItemId(1), Tick::ZERO, RenderOpts::default(), 0);
+    ask(view(7));
+    // Switched while view 7 renders.
+    f.release_pane(0);
+    ask(view(8));
+    insert_own(&f, view(7), 0, 1);
+    assert!(f.pane_stand_in(0, &view(8), Some(&view(5))).is_none());
+}
+
+/// An angle that lands after the side pane drew a newer one never takes the picture back.
+#[test]
+fn a_side_pane_never_goes_back_to_an_older_angle() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    let ask = |k: FrameKey| f.request_pane(&idle_source(), k, ItemId(1), Tick::ZERO, RenderOpts::default(), 0);
+    ask(view(8));
+    ask(view(9));
+    // Angle 9 lands and the pane draws it; the next one is asked for, then angle 8 lands.
+    insert_own(&f, view(9), 0, 2);
+    f.release_pane(0);
+    ask(view(10));
+    insert_own(&f, view(8), 0, 1);
+    assert!(f.pane_stand_in(0, &view(10), Some(&view(9))).is_none());
+}

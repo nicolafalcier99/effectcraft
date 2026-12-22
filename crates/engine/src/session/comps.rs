@@ -28,6 +28,8 @@ impl Session {
     /// unverified document replacement, so it never inherits an old composition.
     pub fn sanitize_after_replacement(&mut self, before: Option<&commands::text_edit::EditorSnapshot>) {
         let project = self.project.clone();
+        // First, so the camera picks below are checked against the comp whose views they are.
+        self.state.bind_views3d(&project);
         self.retain_mask_targets_in(&project);
         self.retain_camera_picks_in(&project);
         self.sanitize_state();
@@ -78,9 +80,12 @@ impl Session {
     /// counts only inside the comp that owns it, so the active comp never sees another comp's layers.
     /// Validate property UIDs too: undo can remove a control and rewind the allocator, so keeping
     /// its selection could silently select a different property when the UID is reused. Group
-    /// selections remain valid even though groups are not leaf properties.
+    /// selections remain valid even though groups are not leaf properties. The 3D views of a comp
+    /// that is gone stay, for the undo, redo or history jump that brings it back, also while
+    /// another comp has its id (`EditorState::bind_views3d`).
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
+        self.state.bind_views3d(&p);
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
             let Some(c) = p.comp(*cid) else { return false };
@@ -114,6 +119,17 @@ impl Session {
         }
         self.state.project_selection.retain(|i| p.item(*i).is_some());
         commands::text_edit::sanitize(self);
+    }
+
+    /// Put back editor state kept apart from its project (the web app's last-session snapshot
+    /// stores the two separately), over the project this session holds. The comp identities that
+    /// tell a reused id from a comp that returns are not kept with it, and the history that could
+    /// bring back a comp that is gone is not either, so the 3D views of ids that name no comp are
+    /// dropped: a comp made later with such an id starts at the default views.
+    pub fn restore_editor_state(&mut self, mut state: crate::EditorState) {
+        state.views3d.retain(|id, _| self.project.comp(*id).is_some());
+        self.state = state;
+        self.state.bind_views3d(&self.project);
     }
 
     pub fn active_comp(&self) -> Option<&Comp> {
@@ -321,12 +337,41 @@ impl Session {
     /// time (#1714). Ids that no longer name a comp are skipped; with none left the project stays
     /// on the comp [`Session::replace_project`] opened (its first), as files from before the view
     /// was saved do.
-    pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
-        // The 3D viewing setup: kept for each comp that is there and whose setup reads back.
+    ///
+    /// The 3D viewing setup is kept for each comp that is there and whose setup reads back. A view
+    /// camera (and a preset's or a Custom view's starting camera) past the limits of a view camera
+    /// is brought to them, and one that can't be drawn is dropped, so that view opens at its
+    /// default camera ([`effectcraft_render::three_d::ViewCam::limited`]). The pane list is cut to
+    /// the positions there are. Returns what was corrected or dropped among the cameras, one line
+    /// each, for `file.open` to list with its other corrections (`repaired`).
+    pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) -> Vec<String> {
+        use effectcraft_render::three_d::Views3D;
+        let mut corrected: Vec<String> = Vec::new();
         for (id, value) in &view.views3d {
             if self.project.comp(*id).is_some()
-                && let Ok(views) = serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone())
+                && let Ok(mut views) = serde_json::from_value::<Views3D>(value.clone())
             {
+                let name = self.project.item(*id).map(|item| item.name.clone()).unwrap_or_default();
+                views.panes.truncate(Views3D::DEFAULT_PANES.len());
+                for cameras in [&mut views.cams, &mut views.bases] {
+                    cameras.retain(|v, cam| {
+                        let limited = cam.limited();
+                        let line = match limited {
+                            Some(l) if l == *cam => None,
+                            Some(_) => Some(format!("{name}: the camera of 3D view {} was brought within the limits of a view camera", v.label())),
+                            None => Some(format!("{name}: the camera of 3D view {} can't be drawn, so that view opens at its default camera", v.label())),
+                        };
+                        if let Some(line) = line
+                            && !corrected.contains(&line)
+                        {
+                            corrected.push(line);
+                        }
+                        if let Some(l) = limited {
+                            *cam = l;
+                        }
+                        limited.is_some()
+                    });
+                }
                 self.state.views3d.insert(*id, views);
             }
         }
@@ -345,9 +390,22 @@ impl Session {
                 open.push(id);
             }
         }
-        let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) else { return };
-        self.state.open_comps = open;
-        self.open_comp(active);
+        if let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) {
+            self.state.open_comps = open;
+            self.open_comp(active);
+        }
+        self.check_restored_views();
+        corrected
+    }
+
+    /// Views read from a file may name what is gone since: a deleted preset, a camera layer that
+    /// is no more (its id can be given to a new camera). A preset not moved in its view shows its
+    /// angle as the settings have it now.
+    fn check_restored_views(&mut self) {
+        commands::view_presets::drop_missing_presets(self);
+        let project = self.project.clone();
+        self.retain_camera_picks_in(&project);
+        commands::view_presets::fit_bases_to_comps(self);
     }
 
     /// The 3D view camera of a comp's viewer (None = the active camera). A picked camera layer is

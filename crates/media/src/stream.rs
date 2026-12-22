@@ -402,9 +402,14 @@ pub(crate) fn probe_source_with_origin(path: &Path, timing: &mut MpegClock) -> O
     probe_reader(path, FileReader::open(path).ok()?, timing)
 }
 
-/// Probe only the supplied file. The path is a format hint, never reopened.
+/// Probe only the supplied file. The path is a format hint, never reopened, except for a Craft
+/// Link file: it names the sequence relative to where it lies, so it is opened by its path.
 #[cfg(any(unix, windows))]
 pub(crate) fn probe_open_file(path: &Path, file: std::fs::File, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
+    // Before the sniffers, which know no link file.
+    if is_link_file(path) {
+        return Some(open_link(path));
+    }
     probe_reader(path, FileReader::from_file(path, file).ok()?, timing)
 }
 

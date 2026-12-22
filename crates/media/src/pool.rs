@@ -1260,7 +1260,8 @@ impl MediaPool {
     }
 
     /// The conformed-audio file of `path` at `rate` (named by a hash of the path, size and
-    /// modification time, so an edited file conforms again, and of `CONFORM_VERSION`). Notes
+    /// modification time, so an edited file conforms again, and of `CONFORM_VERSION`; for a Craft
+    /// Link file also of its project's size and time, as a save leaves the link file alone). Notes
     /// `path` as read with that identity (see [`crate::reads`]): its samples come from it.
     pub fn conformed_path(&self, path: &str, rate: u32) -> Option<std::path::PathBuf> {
         self.conform_file(CONFORM_VERSION, path, rate, false).map(|(file, _)| file)
@@ -1282,6 +1283,12 @@ impl MediaPool {
         reads::note(ReadFile::new(path, stamp));
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (version, path, meta.len(), meta.modified().ok()).hash(&mut h);
+        if effectcraft_link::watch::is_link_path(path)
+            && let Some((_, Some(project))) = effectcraft_link::watch::link_stamp(std::path::Path::new(path))
+        {
+            project.hash(&mut h);
+        }
+        note_linked_project(path);
         // Preserve pre-upgrade conformed sound for edits using the original origin.
         if mpeg_picture_clock {
             "mpeg-picture-clock".hash(&mut h);
@@ -1615,6 +1622,7 @@ impl Inner {
         };
         let (opened, file, transient) = cell.get_or_init(|| self.open(path, slot, mpeg_picture_clock));
         reads::note(file.clone());
+        note_linked_project(path);
         (opened.clone(), file.stamp, *transient)
     }
 
@@ -2625,6 +2633,19 @@ fn read_stereo(src: &MediaSource, order: &Order, s0: i64, frames: usize, rate: u
     let Some(dst) = skip.checked_mul(2).and_then(|i| out.get_mut(i..)) else { return Ok(out) };
     crate::downmix::downmix_into(&channels, order, dst);
     Ok(out)
+}
+
+/// A `.craftlink` file shows a project of the other application, which is saved with the link
+/// file left as it was: what is made of the link read that project too, so it is noted with its
+/// identity (see [`crate::reads`]), and a disk cache entry made before a save is not used after it.
+fn note_linked_project(path: &str) {
+    if !effectcraft_link::watch::is_link_path(path) {
+        return;
+    }
+    let Some(project) = effectcraft_link::watch::project_of(std::path::Path::new(path)) else { return };
+    let project = project.to_string_lossy();
+    let stamp = FileStamp::native(&project).unwrap_or(FileStamp::Missing);
+    reads::note(ReadFile::new(&*project, stamp));
 }
 
 /// The one-line reason a movie shows no picture: its `codec` (the probe's, e.g. "H.264 (High

@@ -277,6 +277,13 @@ including files overwritten at the same path and byte size.
   When locating moved files, EffectCraft leaves an MPEG-2 item missing if the candidate cannot
   use its saved picture timing. Use File ▸ Replace Footage on that item to accept different
   timing.
+- **Footage missing on open** is listed in a Missing Footage window of the desktop app once that
+  check is done and you are not in the middle of something (typing, dragging, an open menu or
+  popup, a pick in the viewer, an import, another dialog). Reload looks again, Find in Folder… is
+  Relink Missing Footage (below) and the window comes back if files are still missing, Close or
+  Escape leaves them missing. Plugging the drive back in is enough: the files are found again
+  within seconds and the window closes. Once dismissed, it does not come back when the open
+  project is reverted or reloaded after an outside save; File ▸ Open offers it again.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation, except a
   colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is
@@ -284,7 +291,8 @@ including files overwritten at the same path and byte size.
   numbered files sit next to it.
 
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
-for missing source files on the desktop. It relinks unique exact filenames whose decoded type,
+for missing source files on the desktop, by the file name the stored path ends with (also a
+Windows or network path, on any system). It relinks unique exact filenames whose decoded type,
 dimensions, codec and audio/video flags agree with the saved footage (movies and audio also
 require matching native frame rate and frame count). MPEG-2 footage must support the saved
 timing. If a matched file changes size or modification time during the search, it stays

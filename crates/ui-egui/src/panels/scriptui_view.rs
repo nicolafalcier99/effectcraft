@@ -381,6 +381,26 @@ struct MouseTrack {
     clicks: u32,
     /// The control and button pressed (a release on the same control is a click).
     down: Option<(u32, u8)>,
+    /// This frame's scroll for a `wheel` listener (see [`take_wheel`]).
+    wheel: egui::Vec2,
+}
+
+/// Takes this frame's scroll when the control under the pointer listens for `wheel`, and keeps it
+/// for [`mouse_events`] to send. Call it before the controls are drawn: a list's scroll area
+/// would use the scroll first.
+fn take_wheel(ui: &egui::Ui, origin: egui::Pos2, area: Rect, win: u32, root: &Widget, active: bool) {
+    if !active || !wants_mouse(root, 0) {
+        return;
+    }
+    let Some(p) = ui.input(|i| i.pointer.latest_pos()) else { return };
+    if !area.contains(p) || ui.ctx().layer_id_at(p).is_some_and(|l| l != ui.layer_id()) {
+        return;
+    }
+    if !hit_test(root, origin, p, 0).is_some_and(|w| w.enabled && w.mouse.iter().any(|m| m == "wheel")) {
+        return;
+    }
+    let scroll = ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
+    ui.data_mut(|d| d.get_temp_mut_or_default::<MouseTrack>(egui::Id::unique(("sui-mouse", win))).wheel = scroll);
 }
 
 /// The deepest visible control of `w` at `p` (`w` itself when no child is there): later
@@ -418,6 +438,7 @@ fn mouse_events(ui: &egui::Ui, origin: egui::Pos2, area: Rect, win: u32, root: &
         return;
     }
     let mut st: MouseTrack = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let scroll = std::mem::take(&mut st.wheel);
     let (latest, events, mods, time, held) = ui.input(|i| {
         let held = |b: egui::PointerButton, bit: u8| if i.pointer.button_down(b) { bit } else { 0 };
         let held = held(egui::PointerButton::Primary, 1) | held(egui::PointerButton::Secondary, 2) | held(egui::PointerButton::Middle, 4);
@@ -475,7 +496,7 @@ fn mouse_events(ui: &egui::Ui, origin: egui::Pos2, area: Rect, win: u32, root: &
     // stays put. A pinch (or Cmd + wheel, egui's zoom) comes as a wheel with ctrlKey, as browsers
     // send it: deltaY = -100 ln(zoom), so spreading the fingers gives a negative deltaY.
     if let Some((w, p)) = now.filter(|(w, _)| w.enabled && w.mouse.iter().any(|m| m == "wheel")) {
-        let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+        let zoom = ctx.input(|i| i.zoom_delta());
         let at = rect_of(origin, w.bounds).min;
         let wheel = |dx: f32, dy: f32, pinch: bool, acts: &mut Vec<Act>| {
             acts.push(Act::Mouse(
@@ -490,7 +511,6 @@ fn mouse_events(ui: &egui::Ui, origin: egui::Pos2, area: Rect, win: u32, root: &
         };
         if scroll != egui::Vec2::ZERO {
             wheel(-scroll.x, -scroll.y, false, acts);
-            ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
         if zoom.is_finite() && zoom > 0.0 && (zoom - 1.0).abs() > 1e-4 {
             wheel(0.0, -100.0 * zoom.ln(), true, acts);
@@ -721,6 +741,7 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
             .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel_bg))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                take_wheel(ui, rect.min, rect, w.id, &w.root, w.modal || !blocked);
                 draw_children(app, ui, rect.min, w.id, &w.root, &mut acts);
                 mouse_events(ui, rect.min, rect, w.id, &w.root, w.modal || !blocked, &mut acts);
                 rect
@@ -759,6 +780,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     }
     let window = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
     panel_scroll(ui, ("scriptui-panel", id), rect.size(), window, |ui, r| {
+        take_wheel(ui, r.min, r.intersect(ui.clip_rect()), id, &w.root, !modal);
         draw_children(app, ui, r.min, id, &w.root, &mut acts);
         mouse_events(ui, r.min, r.intersect(ui.clip_rect()), id, &w.root, !modal, &mut acts);
     });

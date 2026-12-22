@@ -333,6 +333,10 @@ struct ActiveAsks {
 /// How many earlier frames of the active pane can still stand in when they land.
 const MAX_ACTIVE_ASKS: usize = 8;
 
+/// How many frames a side pane asked for since its picture can still stand in when they land: a
+/// render slower than the passes of a swipe lands many asks later.
+const MAX_PANE_ASKS: usize = 256;
+
 struct Cache {
     series: craft_preview_policy::snapshot::Snapshot<FrameKey, i64>,
     map: HashMap<FrameKey, Cached>,
@@ -357,6 +361,11 @@ struct Cache {
     /// landed (a drag in the active pane, `Frames::get_for_viewer`), or the newest frame of an
     /// earlier angle the pane asked for itself (the pane is navigated, `Frames::pane_stand_in`).
     landed: [Option<(FrameKey, u64)>; 4],
+    /// For each position, the frames its side pane asked for since its view was last switched or
+    /// it drew the frame it waited for (at most [`MAX_PANE_ASKS`], the newest last): only these
+    /// stand in as its own. A late frame of another view, or of an angle older than the picture,
+    /// is none of them.
+    asked: [Vec<FrameKey>; 4],
     /// The active pane's frames while it is navigated (see [`ActiveAsks`]).
     active: Option<ActiveAsks>,
 }
@@ -404,12 +413,12 @@ impl Cache {
         // or a frame of the same time at an earlier angle the pane asked for itself (it is
         // navigated: another view on every pass). The newest by revision, then by request, so a
         // frame landing out of order never takes the place of a newer one.
-        for (pos, (wanted, landed)) in self.panes.iter().zip(self.landed.iter_mut()).enumerate() {
+        for (pos, ((wanted, landed), asked)) in self.panes.iter().zip(self.landed.iter_mut()).zip(&self.asked).enumerate() {
             if let Some(w) = wanted
                 && k != *w
                 && k.revision <= w.revision
                 && k.same_time(w)
-                && ((k.view == w.view && k.revision < w.revision) || from.is_some_and(|p| usize::from(p) == pos))
+                && ((k.view == w.view && k.revision < w.revision) || (from.is_some_and(|p| usize::from(p) == pos) && asked.contains(&k)))
                 && landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (k.revision, seq))
             {
                 *landed = Some((k, seq));
@@ -1041,6 +1050,7 @@ impl Frames {
             scale: None,
             panes: [None; 4],
             landed: [None; 4],
+            asked: Default::default(),
             active: None,
         }));
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
@@ -1735,6 +1745,7 @@ impl Frames {
             c.map.clear();
             c.order.clear();
             (c.panes, c.landed, c.active) = ([None; 4], [None; 4], None);
+            c.asked = Default::default();
             c.bytes = 0;
             c.gpu_bytes = 0;
             c.gpu_budget = GPU_BUDGET;
@@ -1865,14 +1876,18 @@ impl Frames {
         self.request_with(&src, key, comp, t, opts, Want::Pane(pos));
     }
 
-    /// The side pane at layout position `pos` has drawn the frame it asked for: the cache keeps
-    /// that frame and its earlier revision for the pane no more (the pane holds its own picture);
-    /// they count against the budget again.
+    /// The side pane at layout position `pos` has drawn the frame it asked for, or its view was
+    /// switched: the cache keeps that frame and its earlier revision for the pane no more (the
+    /// pane holds its own picture); they count against the budget again. Nothing it asked for
+    /// before stands in for it any more, however late it lands.
     pub fn release_pane(&self, pos: usize) {
         let Ok(mut c) = self.cache.lock() else { return };
         let c = &mut *c;
         if let Some((slot, landed)) = c.panes.get_mut(pos).zip(c.landed.get_mut(pos)) {
             (*slot, *landed) = (None, None);
+        }
+        if let Some(asked) = c.asked.get_mut(pos) {
+            asked.clear();
         }
         c.evict_to_budget();
         c.evict_gpu();
@@ -1934,6 +1949,17 @@ impl Frames {
         a.wanted = key;
     }
 
+    /// The active pane's view was switched (not navigated): nothing it asked for through its
+    /// last view stands in for the new one's, also when it lands later.
+    pub(crate) fn viewer_switched(&self) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        let c = &mut *c;
+        if c.active.take().is_some() {
+            c.evict_to_budget();
+            c.evict_gpu();
+        }
+    }
+
     /// While the active pane at layout position `pos` waits for `wanted`, the newest frame of an
     /// earlier angle it asked for itself since it became the active pane ([`Frames::viewer_asks`]):
     /// the same comp, time, scale and options at the same or an earlier revision, whatever its
@@ -1973,10 +1999,13 @@ impl Frames {
         let Ok(mut c) = self.cache.lock() else { return };
         let c = &mut *c;
         let mut released = false;
-        for (pos, (slot, landed)) in c.panes.iter_mut().zip(c.landed.iter_mut()).enumerate() {
-            if !side.contains(&pos) && (slot.is_some() || landed.is_some()) {
-                (*slot, *landed) = (None, None);
-                released = true;
+        for (pos, ((slot, landed), asked)) in c.panes.iter_mut().zip(c.landed.iter_mut()).zip(c.asked.iter_mut()).enumerate() {
+            if !side.contains(&pos) {
+                asked.clear();
+                if slot.is_some() || landed.is_some() {
+                    (*slot, *landed) = (None, None);
+                    released = true;
+                }
             }
         }
         if released {
@@ -2034,8 +2063,8 @@ impl Frames {
                 if urgent {
                     c.scale = Some(key.scale);
                 }
-                match pane.map(usize::from).and_then(|p| c.panes.get_mut(p).zip(c.landed.get_mut(p))) {
-                    Some((slot, landed)) => {
+                match pane.map(usize::from).and_then(|p| c.panes.get_mut(p).zip(c.landed.get_mut(p)).zip(c.asked.get_mut(p))) {
+                    Some(((slot, landed), asked)) => {
                         // Another time, scale, options or comp (not a later revision or another
                         // angle of it): the frame standing in is no use to the pane any more.
                         if landed.is_some_and(|(l, _)| !l.same_time(&key)) {
@@ -2053,6 +2082,11 @@ impl Frames {
                             && landed.is_none_or(|(l, l_seq)| (l.revision, l_seq) < (prev.revision, e.seq))
                         {
                             *landed = Some((prev, e.seq));
+                        }
+                        asked.retain(|k| k.same_time(&key) && *k != key);
+                        asked.push(key);
+                        if asked.len() > MAX_PANE_ASKS {
+                            asked.remove(0);
                         }
                         *slot = Some(key);
                     }

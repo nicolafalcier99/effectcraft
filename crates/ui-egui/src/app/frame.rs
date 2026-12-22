@@ -310,8 +310,10 @@ impl EffectcraftApp {
         // A hidden waveform row never asks for its summary while its footage is offline.
         let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
         self.waveforms.observe(&self.session.project, ctx, self.session.script_ui.project_epoch, reloads);
-        // Preview workers share the export's GPU, but are outside its in-flight limit.
-        self.frames.suspend_background(self.session.is_rendering());
+        // Preview workers share the export's GPU, but are outside its in-flight limit. A paused
+        // render uses none of it: the other panes of the viewer keep getting their frames.
+        let held = self.session.render_progress().is_some_and(|p| p.held && !p.finished);
+        self.frames.suspend_background(self.session.is_rendering() && !held);
         // The compositor exists before the first paint and while hidden (device-loss handling
         // must run there too).
         self.init_gpu(ctx, frame);
@@ -690,7 +692,7 @@ impl EffectcraftApp {
         }
         panels::precomp::mini_flowchart(self, &ctx);
         panels::home::capture_thumbnail(self);
-        panels::missing_footage::offer(self);
+        panels::missing_footage::offer(self, &ctx);
         panels::dialogs::show(self, &ctx);
         updates_ui::show(self, &ctx);
         panels::scriptui_view::sync_panels(self);
@@ -952,13 +954,17 @@ impl EffectcraftApp {
     /// Craft Link: a `.craftlink` footage item shows a project of the other application. A
     /// worker stamps those projects about once a second (at once when the window comes back to
     /// the front); when one was saved, its items reload like footage that changed on disk: no
-    /// undo step, and the project stays unmodified.
+    /// undo step, and the project stays unmodified. A project that just opened has its link
+    /// items read once, for a save made while it was closed.
     #[cfg(not(target_arch = "wasm32"))]
     fn tick_craft_links(&mut self, ctx: &egui::Context) {
         use effectcraft_link::watch;
         use effectcraft_project::ItemKind;
+        let epoch = self.session.script_ui.project_epoch;
+        let epoch_seen = egui::Id::unique("craft-link-project-epoch");
+        let opened = ctx.data(|d| d.get_temp::<u64>(epoch_seen)) != Some(epoch);
         // Which link files are watched follows the project, not the frame.
-        if self.link_watch_revision != Some(self.session.revision) {
+        if opened || self.link_watch_revision != Some(self.session.revision) {
             self.link_watch_revision = Some(self.session.revision);
             let mut links: Vec<String> = Vec::new();
             for item in self.session.project.items.values() {
@@ -966,6 +972,15 @@ impl EffectcraftApp {
                     && watch::is_link_path(&f.path)
                 {
                     links.push(f.path.clone());
+                }
+            }
+            if opened {
+                ctx.data_mut(|d| d.insert_temp(epoch_seen, epoch));
+                if !links.is_empty() {
+                    if let Err(e) = self.session.without_gate(|s| effectcraft_engine::footage_reload::reload_links(s, &links)) {
+                        self.ui.status = e.to_string();
+                    }
+                    ctx.request_repaint();
                 }
             }
             if self.link_watcher.is_none() && !links.is_empty() {
@@ -979,9 +994,15 @@ impl EffectcraftApp {
         let Some(watcher) = &mut self.link_watcher else { return };
         watcher.set_focused(self.focused);
         let saved = watcher.take();
-        if saved.is_empty() {
-            return;
+        if !saved.is_empty() {
+            self.reload_saved_links(&saved);
         }
+    }
+
+    /// The link files `saved` whose project was saved: read their items again, and let go of the
+    /// old pictures of every one, read or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reload_saved_links(&mut self, saved: &[String]) {
         // The media pool notes a linked frame as read from the LINK file (`media/src/pool.rs`
         // `opened_in`), and a save of the project does not move that file's stamp: without this
         // the disk cache answers with the picture from before the save.
@@ -991,26 +1012,27 @@ impl EffectcraftApp {
         }
         // The engine reloads a footage file whose stamp is not the one it remembers
         // (`footage_reload::apply_stamps`); a stamp no file has makes it reload these items.
-        for path in &saved {
+        for path in saved {
             self.session.footage_stamps.insert(path.clone(), (0, 0));
         }
         // (The app's own reload, not an agent's request: an agent's gate doesn't apply.)
-        let reloaded = match self.session.without_gate(|s| s.execute("footage.reloadChanged", serde_json::json!({}))) {
-            Ok(result) => result.get("files").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0,
-            Err(e) => {
-                self.ui.status = e.to_string();
-                false
-            }
+        if let Err(e) = self.session.without_gate(|s| s.execute("footage.reloadChanged", serde_json::json!({}))) {
+            self.ui.status = e.to_string();
+        }
+        // What was read again was forgotten with it and is in `reloaded_paths`. The others
+        // (FilmCraft is still writing, or its helper did not answer) keep their size and length,
+        // but pictures of the old save still go.
+        let missed: Vec<String> = {
+            let done = self.session.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner());
+            saved.iter().filter(|p| !done.contains(*p)).cloned().collect()
         };
-        if !reloaded {
-            // The item could not be read again (FilmCraft is still writing, or its helper did not
-            // answer): it keeps its size and length, but pictures of the old save still go.
-            for path in &saved {
+        if !missed.is_empty() {
+            for path in &missed {
                 self.session.footage.forget(path);
             }
             self.session.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // (The purge below then refreshes these clips' waveforms and keeps the others.)
-            self.session.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner()).extend(saved.iter().cloned());
+            self.session.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner()).extend(missed);
             self.session.layer_cache.clear();
             self.session.events.push(effectcraft_engine::Event::PurgeCaches);
         }
@@ -1458,6 +1480,73 @@ mod tests {
         app.now = 8.1;
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         assert!(!app.auto.elements.iter().any(|e| e.id == "toast"));
+    }
+
+    /// Two linked sequences saved, one of which cannot be read just then: both lose their old
+    /// pictures. And a project that just opened has its link items read again, quietly.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn linked_items_are_read_again_and_an_unreadable_one_still_loses_its_pictures() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::render::FootageSource;
+        use effectcraft_project::{Footage, FootageKind, ItemKind};
+        use std::sync::{Arc, Mutex};
+
+        struct Probe;
+        impl effectcraft_engine::Importer for Probe {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                if path.ends_with("bad.craftlink") {
+                    return Err("FilmCraft is still writing".into());
+                }
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 32, height: 18, has_video: true, ..Default::default() })
+            }
+        }
+        #[derive(Default)]
+        struct Forgot(Mutex<Vec<String>>);
+        impl FootageSource for Forgot {
+            fn frame(&self, _: effectcraft_project::ItemId, _: &Footage, _: effectcraft_time::Tick) -> Option<Arc<effectcraft_engine::render::Image>> {
+                None
+            }
+            fn forget(&self, path: &str) {
+                self.0.lock().unwrap().push(path.to_string());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("ec-ui-craft-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let forgot = Arc::new(Forgot::default());
+        let mut session = effectcraft_engine::Session { importer: Some(Arc::new(Probe)), ..Default::default() };
+        session.footage = forgot.clone();
+        let mut paths = Vec::new();
+        let mut items = Vec::new();
+        for name in ["good.craftlink", "bad.craftlink"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"link").unwrap();
+            let path = file.to_string_lossy().into_owned();
+            let footage = Footage { path: path.clone(), kind: FootageKind::Video, width: 16, height: 9, has_video: true, ..Default::default() };
+            items.push(Arc::make_mut(&mut session.project).add_item(name, Label::Red, None, ItemKind::Footage(footage)));
+            paths.push(path);
+        }
+        session.mark_saved();
+        let mut app = EffectcraftApp::new(session);
+        let width = |app: &EffectcraftApp, i: usize| match app.session.project.item(items[i]).map(|x| &x.kind) {
+            Some(ItemKind::Footage(f)) => f.width,
+            _ => 0,
+        };
+        app.reload_saved_links(&paths);
+        let gone = forgot.0.lock().unwrap().clone();
+        assert!(paths.iter().all(|p| gone.contains(p)), "both lose their old pictures: {gone:?}");
+        assert_eq!((width(&app, 0), width(&app, 1)), (32, 16), "the unreadable one keeps its size");
+
+        // As the project says after a save this application did not see.
+        if let Some(ItemKind::Footage(f)) = Arc::make_mut(&mut app.session.project).item_mut(items[0]).map(|x| &mut x.kind) {
+            f.width = 16;
+        }
+        app.session.mark_saved();
+        app.tick_craft_links(&egui::Context::default());
+        assert_eq!(width(&app, 0), 32, "read on the first look after the project opened");
+        assert!(!app.session.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

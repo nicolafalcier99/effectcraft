@@ -1015,7 +1015,7 @@ pub fn reshape_overlay(
         for (end, s, col) in [(0usize, ps, ys), (1, pd, cs)] {
             let hr = Rect::from_center_size(s, vec2(12.0, 12.0));
             let id = egui::Id::unique(("reshape-pt", g.uid, i, end));
-            let resp = ui.interact(hr, id, Sense::drag());
+            let resp = crate::panels::viewer::navigate::handle_drag(app, ui, hr, id, ectx.comp_id, map);
             let hot = resp.hovered() || resp.dragged();
             painter.rect_filled(Rect::from_center_size(s, vec2(7.0, 7.0)), 0.0, if hot { Color32::WHITE } else { col });
             painter.rect_stroke(Rect::from_center_size(s, vec2(7.0, 7.0)), 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
@@ -1024,7 +1024,7 @@ pub fn reshape_overlay(
             if hot {
                 ctx.set_cursor_icon(egui::CursorIcon::Move);
             }
-            if resp.dragged()
+            if resp.dragged_by(egui::PointerButton::Primary)
                 && let Some(pos) = resp.interact_pointer_pos()
                 && let Some(lp) = fw::comp_to_layer(m, map.to_comp(pos))
             {
@@ -1034,7 +1034,7 @@ pub fn reshape_overlay(
                 } else {
                     v[i].1 = nearest_fraction(&dst.0, dst.1, lp);
                 }
-                let key = gesture_key(ui, id, resp.drag_started());
+                let key = gesture_key(ui, id, resp.drag_started_by(egui::PointerButton::Primary));
                 if let Some(pr) = g.get("correspondencePoints") {
                     actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": pr.uid, "value": format_pairs(&v), "merge": key})));
                 }
@@ -1109,7 +1109,7 @@ pub fn mesh_warp_overlay(
     for (k, s) in screen.iter().enumerate() {
         let hr = Rect::from_center_size(*s, vec2(10.0, 10.0));
         let id = egui::Id::unique(("mesh-warp-vertex", g.uid, k));
-        let resp = ui.interact(hr, id, Sense::drag());
+        let resp = crate::panels::viewer::navigate::handle_drag(app, ui, hr, id, ectx.comp_id, map);
         let hot = resp.hovered() || resp.dragged();
         let dot = Rect::from_center_size(*s, vec2(5.0, 5.0));
         painter.rect_filled(dot, 0.0, if hot { accent } else { Color32::WHITE });
@@ -1119,7 +1119,7 @@ pub fn mesh_warp_overlay(
         if hot {
             ctx.set_cursor_icon(egui::CursorIcon::Move);
         }
-        if resp.dragged()
+        if resp.dragged_by(egui::PointerButton::Primary)
             && let Some(pos) = resp.interact_pointer_pos()
             && let Some(lp) = fw::comp_to_layer(fm, map.to_comp(pos))
         {
@@ -1128,7 +1128,7 @@ pub fn mesh_warp_overlay(
             if let Some(o) = v.get_mut(k) {
                 *o = (lp[0] - r[0], lp[1] - r[1]);
             }
-            let key = gesture_key(ui, id, resp.drag_started());
+            let key = gesture_key(ui, id, resp.drag_started_by(egui::PointerButton::Primary));
             set_str(actions, layer, g, "mesh", format_mesh(&v), Some(key));
         }
     }

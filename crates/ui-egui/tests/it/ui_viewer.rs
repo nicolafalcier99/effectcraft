@@ -1049,6 +1049,36 @@ fn shape_drag_ghost_normalises_the_same_way_as_the_release() {
     }
 }
 
+/// Charcoal's accent is a dark fill blue, too weak for text: without a tool Stroke the ghost's
+/// caption takes a colour that reads, while the outline keeps the accent.
+#[test]
+fn shape_drag_ghost_caption_is_readable_in_charcoal() {
+    use egui::epaint::Shape;
+    fn caption_colors(s: &Shape, out: &mut Vec<egui::Color32>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| caption_colors(s, out)),
+            Shape::Text(t) if t.galley.text() == "New shape layer" => out.extend(t.galley.job.sections.iter().map(|s| s.format.color)),
+            _ => {}
+        }
+    }
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().set_theme(&ctx, effectcraft_ui_egui::theme::ThemeKind::Charcoal);
+    h.state_mut().session.state.shape_tool.stroke_width = 0.0;
+    h.state_mut().ui.tool = Tool::Rectangle;
+    h.run_steps(3);
+    let (a, b) = (screen(&h, [140.0, 100.0]), screen(&h, [400.0, 300.0]));
+    drag_while_pressed(&mut h, a, b, egui::Modifiers::default());
+    let mut colors = vec![];
+    for c in &h.output().shapes {
+        caption_colors(&c.shape, &mut colors);
+    }
+    let background = h.state().tokens.pasteboard;
+    assert!(!colors.is_empty(), "the caption is drawn");
+    assert!(colors.iter().all(|c| effectcraft_ui_egui::theme::contrast_ratio(*c, background) >= 4.5), "{colors:?} on {background:?}");
+    release(&mut h, b, egui::Modifiers::default());
+}
+
 #[test]
 fn shape_drag_ghost_shows_where_the_shape_will_land() {
     let (from, to) = ([140.0, 100.0], [400.0, 300.0]);
@@ -1352,9 +1382,8 @@ fn shift_drag_snaps_a_mask_vertex_along_its_axis_only() {
     assert!((v[1] - 143.0).abs() < 1e-6, "and stays on the axis: {v:?}");
 }
 
-/// Nick, 2026-12-12 (layer "two cakes", Mask 1 and Mask 2: "I can't select mask 1"): a click on any
-/// mask's outline selects that mask's points and a drag from the outline moves the whole mask, as in
-/// After Effects; it works for every mask of the layer, not only the one drawn last.
+/// A click on any mask's outline selects that mask's points and a drag from the outline moves the
+/// whole mask, as in After Effects; it works for every mask of the layer, not only the one drawn last.
 #[test]
 fn a_mask_outline_selects_and_moves_that_mask() {
     let mut h = harness();
@@ -5366,4 +5395,29 @@ fn a_handle_drag_only_shows_the_snap_it_took() {
     assert!(shown.iter().any(|[a, b]| (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5), "{shown:?}");
     h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.run_steps(2);
+}
+
+/// The outline of a locked mask, or of a mask on a locked layer, is neither selected nor dragged.
+#[test]
+fn a_locked_mask_outline_stays() {
+    for lock_layer in [false, true] {
+        let mut h = harness();
+        let plate = layer_id(&h, "Plate");
+        let uid = long_edge_mask(&mut h);
+        let s = &mut h.state_mut().session;
+        if lock_layer {
+            s.execute("layer.setSwitch", json!({"layers": [plate], "switch": "locked", "value": true})).unwrap();
+        } else {
+            s.execute("layer.mask.lock", json!({"layer": plate, "mask": uid, "value": true})).unwrap();
+        }
+        s.state.selected_layers = vec![effectcraft_engine::project::LayerId(plate)];
+        h.run_steps(2);
+        let before = mask_points(&h, uid);
+        let at = screen(&h, [320.0, 100.0]);
+        click(&mut h, at);
+        assert!(h.state().session.state.selected_vertices.is_empty(), "locked layer {lock_layer}: nothing selected");
+        h.run_steps(5);
+        drag(&mut h, at, at + vec2(0.0, 30.0));
+        assert_eq!(mask_points(&h, uid), before, "locked layer {lock_layer}: the mask stays");
+    }
 }

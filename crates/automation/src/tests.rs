@@ -1176,9 +1176,9 @@ fn render_job_state_recovers_a_poisoned_lock() {
 
 /// A render that takes ~2 ms per frame and writes its file first (so a cancel leaves a partial
 /// one to clean up).
-struct SlowExporter {
-    steps: u64,
-    gate: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+pub(crate) struct SlowExporter {
+    pub(crate) steps: u64,
+    pub(crate) gate: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl effectcraft_engine::Exporter for SlowExporter {
@@ -1273,11 +1273,19 @@ fn second_render_is_refused_and_edits_apply_during_a_render() {
 fn a_blocking_render_does_not_join_a_running_render() {
     let dir = std::env::temp_dir().join(format!("effectcraft-mcp-no-join-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    blocking_render_joins_nothing(&dir, || {
+        let session = Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 2000, gate: None })), ..Default::default() };
+        McpServer::new(Backend::headless(session))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The steps of the test above on the server `make` gives, writing into `dir`.
+pub(crate) fn blocking_render_joins_nothing(dir: &std::path::Path, make: impl FnOnce() -> McpServer + Send + 'static) {
     let (in_r, mut in_w) = std::io::pipe().unwrap();
     let (out_r, out_w) = std::io::pipe().unwrap();
     let server = std::thread::spawn(move || {
-        let session = Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 2000, gate: None })), ..Default::default() };
-        McpServer::new(Backend::headless(session)).serve(BufReader::new(in_r), out_w).unwrap();
+        make().serve(BufReader::new(in_r), out_w).unwrap();
     });
     let mut lines = BufReader::new(out_r).lines();
     let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
@@ -1304,7 +1312,6 @@ fn a_blocking_render_does_not_join_a_running_render() {
     drop(in_w);
     server.join().unwrap();
     assert!(!dir.join("b.mp4").exists(), "the second item was not rendered");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// docs/mcp.md "Progress and cancellation" over the stdio loop: a blocking `renderQueue.render`
@@ -1427,6 +1434,41 @@ fn render_without_token_finishes_after_stdin_closes() {
     let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(replies.len(), 3, "no token means no notifications: {replies:?}");
     assert_eq!(replies[2]["result"]["isError"], false);
+    assert!(path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A paused render and then the end of the input: nothing can resume it any more, so it goes on
+/// and the call is answered.
+#[test]
+fn a_render_paused_when_stdin_closes_still_finishes() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-paused-eof-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("complete.mp4");
+    let mut input = String::new();
+    for (id, command, params) in [
+        (1, "comp.new", json!({"width":16,"height":16})),
+        (2, "renderQueue.add", json!({"output":path})),
+        (3, "renderQueue.render", json!({})),
+        (4, "renderQueue.pause", json!({})),
+    ] {
+        input.push_str(&format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"command_run","arguments":{"id":command,"params":params}}})
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let session = Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 500, gate: None })), ..Default::default() };
+        let mut out = Vec::new();
+        McpServer::new(Backend::headless(session)).serve(std::io::Cursor::new(input), &mut out).unwrap();
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("serve returns");
+    let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let of = |id: u64| replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no reply {id}: {replies:?}"));
+    assert_eq!(of(4)["result"]["isError"], false, "the render was paused");
+    assert_eq!(of(3)["result"]["isError"], false);
     assert!(path.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

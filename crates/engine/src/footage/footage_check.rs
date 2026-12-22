@@ -38,7 +38,9 @@ enum Found {
 /// Start the check (all footage, or `items`). `wait` runs it to completion first (always on
 /// wasm32); the result is then `{checked, missing, probed}`, with `errors` listing the files that
 /// are there but saved without metadata the probe couldn't read, and `unverified` the sources
-/// that could not be acquired for versioning, so the check could not verify or repair them.
+/// that could not be acquired for versioning, so the check could not verify or repair them. The
+/// check of a project being read again from its own file (`file.revert`) also has `reread`, that
+/// project's epoch: the command journal records it as an open, so this is how the two differ.
 pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::Result<Value> {
     let jobs: Vec<_> = super::availability::sources(s).into_iter().filter(|j| items.as_ref().is_none_or(|v| v.contains(&j.id))).collect();
     if jobs.is_empty() {
@@ -59,6 +61,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     });
     let project_dir = document.as_deref().and_then(crate::commands::relink_moved::project_dir);
     let n = jobs.len();
+    let reread = s.reverting.then_some(s.script_ui.project_epoch);
     s.spawn_task("footageCheck", format!("Checking footage ({n} items)"), wait, move |ctl| {
         let mut found: Vec<(super::availability::Source, Found)> = Vec::with_capacity(jobs.len());
         let total = jobs.len() as u64;
@@ -67,7 +70,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 return Err(crate::render_queue::CANCELLED.into());
             }
             let f = &j.footage;
-            // A path that is not followed is never looked for (the item stays missing).
+            // A path that is not followed is not opened: only a copy in the project's folder (below) brings the item back.
             let followed = stored.check(f).is_ok();
             let exists = |p: &str| stored.exists(services.as_ref(), p);
             let present = available(&stored, services.as_ref(), f);
@@ -184,7 +187,13 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
         }
         ctl.progress(total, total);
         let importer = importer.clone();
-        let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref(), importer.as_deref())));
+        let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| {
+            let mut out = apply(s, found, services.as_ref(), importer.as_deref());
+            if let Some(epoch) = reread {
+                out["reread"] = json!(epoch);
+            }
+            Ok(out)
+        });
         Ok(apply)
     })
 }
@@ -277,11 +286,18 @@ fn repair(saved: &mut Footage, measured: Footage) {
     }
 }
 
+/// The files `f` is read from.
+fn files_of(f: &Footage) -> Vec<String> {
+    std::iter::once(&f.path).chain(&f.sequence).cloned().collect()
+}
+
 /// Write the findings into the project. Not an undo step: it records the state of the disk,
 /// not an edit (the same as After Effects marking footage missing at open).
 fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, services: &dyn crate::Services, importer: Option<&dyn crate::Importer>) -> Value {
     let checked = found.len();
-    let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
+    let (mut missing, mut probed, mut moved) = (0, 0, 0);
+    // The files of the items that changed: what was made without them is not kept.
+    let mut changed = std::collections::BTreeSet::new();
     let mut unreadable = vec![];
     let mut unverified = vec![];
     for (source, f) in found {
@@ -323,7 +339,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                     // probe); an ordinary measurement deferred nothing.
                     crate::commands::relink_moved::notify_committed(importer, [committed]);
                     probed += 1;
-                    changed = true;
+                    changed.extend(files_of(cur));
                     continue;
                 }
                 // Discard stale measurements. A different file can still be
@@ -338,7 +354,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                     moved += 1;
                     *cur = nf;
                     crate::commands::relink_moved::notify_committed(importer, [committed]);
-                    changed = true;
+                    changed.extend(files_of(cur));
                     continue;
                 }
                 !back
@@ -347,17 +363,17 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
         missing += usize::from(unavailable);
         if cur.missing != unavailable {
             cur.missing = unavailable;
-            changed = true;
+            changed.extend(files_of(cur));
         }
     }
-    if changed {
+    if !changed.is_empty() {
         let dirty = s.is_dirty();
         s.bump();
         if !dirty {
             // Only the disk changed: the project isn't modified.
             s.mark_saved();
         }
-        s.events.push(crate::Event::PurgeCaches);
+        super::footage_reload::forget_media(s, &changed);
     }
     if moved > 0 {
         s.toast(format!("Found {moved} footage item(s) in the project's new folder"));
@@ -565,6 +581,15 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.project.items.values().all(|i| matches!(&i.kind, ItemKind::Footage(f) if f.missing)));
+        // Back again: thumbnails and rendered frames made without the file are not kept.
+        std::fs::write(&there, b"x").unwrap();
+        let reloads = |s: &Session| s.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+        let before = reloads(&s);
+        s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_ne!(reloads(&s), before, "a file that came back is read again");
+        let before = reloads(&s);
+        s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(reloads(&s), before, "nothing changed: nothing is dropped");
         let _ = std::fs::remove_dir_all(dir);
     }
 

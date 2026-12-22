@@ -392,7 +392,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             let linked = !app.ui.timeline.unlinked.contains(&p.uid);
             let (lr, link) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
             let t = app.tokens;
-            crate::icons::paint(ui.painter(), lr, crate::icons::Icon::Link, if linked { t.accent } else { t.text_faint });
+            crate::icons::paint(ui.painter(), lr, crate::icons::Icon::Link, if linked { t.accent_text } else { t.text_faint });
             let link = link.on_hover_text(tr("Constrain Proportions"));
             app.auto.add(&format!("{auto}.link"), lr, "Constrain Proportions");
             if link.clicked() && !app.ui.timeline.unlinked.remove(&p.uid) {
@@ -401,8 +401,9 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             let mut rect = lr;
             for (d, &old) in comps.iter().enumerate() {
                 let mut x = old;
-                let unit = if d + 1 == comps.len() { "%" } else { "" };
-                let r = ui.add(widgets::drag_value_unit(egui::DragValue::new(&mut x).speed(0.5).max_decimals(1), unit));
+                // The % is written once, after the last value, and read in every one.
+                let drag = egui::DragValue::new(&mut x).speed(0.5).max_decimals(1);
+                let r = if d + 1 == comps.len() { ui.add(widgets::drag_value_unit(drag, "%")) } else { ui.add(widgets::drag_value_reading(drag, "%")) };
                 app.auto.add(&format!("{auto}.{d}"), r.rect, &p.name);
                 rect = rect.union(r.rect);
                 if r.changed() {

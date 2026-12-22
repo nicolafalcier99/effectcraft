@@ -68,7 +68,7 @@ const KNOWN_BELOW: &[(&str, &str, f64)] = &[
 #[test]
 fn print_and_hold_the_theme_contrast() {
     let mut failures = vec![];
-    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light, ThemeKind::Charcoal] {
         let t = Tokens::for_kind(kind);
         for (name, fg, bg, min) in pairs(&t) {
             let r = ratio(fg, bg);
@@ -89,4 +89,12 @@ fn print_and_hold_the_theme_contrast() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Charcoal's red status text (Failed, Needs Output) also reads on a selected Render Queue row.
+#[test]
+fn charcoal_danger_text_reads_on_a_selected_row() {
+    let t = Tokens::for_kind(ThemeKind::Charcoal);
+    let r = ratio(t.danger, t.row_selected);
+    assert!(r >= 4.5, "{r:.2}:1");
 }

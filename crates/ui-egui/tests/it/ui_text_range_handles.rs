@@ -258,3 +258,25 @@ fn index_units_show_start_end_and_offset_without_a_percent_sign() {
         assert!(!v.is_empty() && !v.contains('%'), "Index units: {v:?}");
     }
 }
+
+/// The middle button on a Range Selector bar pans the picture and sets nothing.
+#[test]
+fn a_middle_drag_on_a_bar_sets_nothing() {
+    let (mut s, ids) = setup();
+    s.state.selected_props = vec![(LayerId(ids.layer), ids.animator)];
+    let mut h = harness(s);
+    let at = handle(&h, ids.end).expect("an End bar");
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.event(button(at, true));
+    h.step();
+    for k in 1..=8 {
+        h.event(Event::PointerMoved(at - vec2(10.0 * k as f32, 0.0)));
+        h.step();
+    }
+    h.event(button(at - vec2(80.0, 0.0), false));
+    h.run_steps(3);
+    assert_eq!(value(&h, &ids, ids.end), 100.0, "End stays");
+    assert!(h.state().ui.viewer.pan[0] < -40.0, "the picture panned: {:?}", h.state().ui.viewer.pan);
+}

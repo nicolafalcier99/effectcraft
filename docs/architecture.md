@@ -53,7 +53,8 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 
 Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`, `track → project` (the tracker options),
 `media / expr / export / gpu → render`, `export → media`, `lottie → format`, `host → engine, script`,
-`script → engine`.
+`script → engine`, `cli → effectcraft`, and `media → link` (`media` opens a `.craftlink` file as footage, and the
+frames of that footage come through the `link` crate).
 
 The frontend uses `craft-ui::docking` for atomic layout transactions and pointer drop targets,
 and `craft-ui::layout` for bounded split geometry and resize interactions. A small adapter
@@ -66,7 +67,7 @@ Viewer controls retain their native widgets inside a horizontal scroll area, so 
 keep dropdowns, exposure dragging and snapshot holds reachable. Keyboard focus scrolls the
 focused control into view. Active composition breadcrumbs use the selected-row theme color.
 The `viewer_geometry` tests inspect actual painted contrast, scroll geometry and pointer/keyboard
-reachability across the three themes.
+reachability across the themes.
 
 ## 2. Time
 
@@ -101,7 +102,8 @@ anything is written (JSON can't hold NaN or infinity), and files are written ato
 a file that a newer EffectCraft saved shows a warning: fields this version doesn't know are
 dropped if it saves the project. Save, Save As, Save a Copy and Increment and Save keep the
 file's format (`.ecprojx` stays XML). Next to `savedBy` the file records the active comp and the
-open comp tabs (`activeComp`, `openComps`), which opening restores; they are editor state, not
+open comp tabs (`activeComp`, `openComps`), and each comp's 3D views with the view layout
+(`views3d`, `viewLayout`), which opening restores; they are editor state, not
 part of `Project`, so older files (and ids that no longer name a comp) open on the first comp and
 older versions ignore them.
 

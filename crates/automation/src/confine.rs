@@ -25,6 +25,7 @@
 //! and network access the user withheld.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,7 +35,7 @@ use effectcraft_engine::raster::{AuxChannels, Image};
 use effectcraft_engine::render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_engine::sequence::{self, SequenceOptions, Source};
 use effectcraft_engine::time::Tick;
-use effectcraft_engine::{FsServices, Services};
+use effectcraft_engine::{FsServices, OutputGuard, Services};
 use serde_json::{Value, json};
 
 use crate::{Error, Result};
@@ -63,6 +64,26 @@ fn needs_headless(id: &str) -> Error {
     Error::BadArgs(format!(
         "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and omit --bridge. Grant only folders allowed by both the client and desktop agent settings. Headless does not inherit desktop restrictions."
     ))
+}
+
+/// Whether `path` names a FilmCraft project (`.fcproj`), which an import links through Craft Link.
+fn is_filmcraft_project(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("fcproj"))
+}
+
+/// The project the Craft Link file at `path` names; `None` when `path` is not one that can be
+/// read and followed. No more than a link file's size is read, and only from a plain file.
+fn linked_project(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if !OutputGuard::is_link_file(path) || !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(OutputGuard::MAX_LINK_FILE + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > OutputGuard::MAX_LINK_FILE {
+        return None;
+    }
+    OutputGuard::linked_project(path, &bytes)
 }
 
 /// The folders an agent may read and write.
@@ -491,6 +512,8 @@ impl Confinement {
                     | "file.replaceFootage"
                     | "file.reloadFootage"
                     | "footage.reloadChanged"
+                    // The window's helper reads the media the FilmCraft project names.
+                    | "link.importSequence"
             )
         {
             return Err(needs_headless(id));
@@ -552,6 +575,7 @@ impl Confinement {
         // and resolved like one the agent never gave, and not an array, which the commands that
         // take a single output read as nothing at all.
         let mut gave_a_file = false;
+        let mut lookups = vec![];
         for key in named {
             let Some(v) = params.get(*key).filter(|v| !v.is_null()) else { continue };
             given = true;
@@ -574,6 +598,8 @@ impl Confinement {
                         }
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
+                        // (after the check: a link file is read only inside the roots)
+                        self.check_links(id, s, access, bridge, &mut lookups)?;
                         if id == "file.exportTimeline" {
                             // The engine stages movies beside the supplied name. A document
                             // link can resolve inside a grant while its parent is outside.
@@ -612,7 +638,6 @@ impl Confinement {
         if id == "help.exportRepro" && params.get("path").and_then(Value::as_str).is_none() {
             return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
         }
-        let mut lookups = vec![];
         // An output the agent did not name is derived from where the project sits: the Default
         // Output Folder preference when that is set, beside the project file otherwise — and the
         // home folder when the project has never been saved, outside every root (#2479). Only
@@ -757,9 +782,40 @@ impl Confinement {
                     return Err(Error::BadArgs(format!("`{id}` would take `{f}` from its folder, a link that leads outside the automation roots")));
                 }
                 self.check(&f, Access::Read).map_err(|e| Error::BadArgs(format!("`{id}` would take this file from its folder: {e}")))?;
+                if OutputGuard::is_link_file(Path::new(&f)) {
+                    return Err(needs_headless(id));
+                }
             }
         }
         Ok(())
+    }
+
+    /// The FilmCraft project and Craft Link rules for the file `path` that `id` is given.
+    fn check_links(&self, id: &str, path: &str, access: Access, bridge: bool, lookups: &mut Vec<Lookup>) -> Result<()> {
+        let imports = matches!(id, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import");
+        let filmcraft = is_filmcraft_project(path);
+        let link = OutputGuard::is_link_file(Path::new(path));
+        // Over the bridge the app's helper reads what a FilmCraft project names, and a link file
+        // brings in a project that the app cannot check against these roots.
+        if bridge && ((filmcraft && (imports || id == "layer.newModel")) || (link && (imports || id == "file.setProxy"))) {
+            return Err(needs_headless(id));
+        }
+        // Importing a FilmCraft project writes link files (`link.importSequence`, run by the
+        // import itself, which is not checked again).
+        if imports && filmcraft {
+            lookups.push(Lookup::LinkFiles { linked: Some(path.to_string()), given: None });
+        }
+        if access == Access::Read {
+            self.check_link_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// The project a Craft Link file names is read in its place, so it too must be inside the
+    /// read roots. A file that is no link file (or not there) names nothing.
+    fn check_link_file(&self, path: &str) -> Result<()> {
+        let Some(project) = linked_project(path) else { return Ok(()) };
+        self.check(&project.to_string_lossy(), Access::Read).map(drop).map_err(|e| Error::BadArgs(format!("`{path}` links a project that can't be read: {e}")))
     }
 
     /// Check what a [`Lookup`] found: `project.summary` or `renderQueue.list`'s result (nothing
@@ -856,11 +912,14 @@ impl ConfinedFootage {
     /// Checked on every read, not remembered: a symbolic link inside a root can be pointed
     /// elsewhere after it was first read.
     fn inside(&self, f: &Footage) -> bool {
-        std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()).all(|p| self.confinement.check(p, Access::Read).is_ok())
+        std::iter::once(&f.path)
+            .chain(&f.sequence)
+            .filter(|p| !p.is_empty())
+            .all(|p| self.confinement.check(p, Access::Read).is_ok() && self.confinement.check_link_file(p).is_ok())
     }
 
     fn access_problem(&self, footage: &Footage) -> Option<String> {
-        (!self.inside(footage)).then(|| format!("{} is outside the automation read roots, so it is not read", footage.path))
+        (!self.inside(footage)).then(|| format!("{}, or the project it links, is outside the automation read roots, so it is not read", footage.path))
     }
 
     /// [`Self::inside`] for a read: a refused one is counted on this thread, so the render
@@ -1683,6 +1742,32 @@ mod tests {
         std::fs::create_dir_all(write.join("other")).unwrap();
         assert!(c.check_lookup(&export(p(&write, "A.craftlink")), &saved(&write.join("other"))).is_err(), "outside the project's folder");
         assert!(c.check_lookup(&lookup("link.exportLinkFile", serde_json::json!({})), &saved(&write)).is_ok());
+        // File ▸ Import of a FilmCraft project writes the same link files.
+        for id in ["file.import", "file.importMultiple", "file.importRecent", "mediaBrowser.import"] {
+            let l = lookup(id, serde_json::json!({"path": p(&read, "Edit.fcproj")}));
+            assert!(c.check_lookup(&l, &unsaved).is_err(), "{id}: beside a FilmCraft project in a read root");
+            assert!(c.check_lookup(&l, &saved(&write)).is_ok(), "{id}");
+        }
+        // A link file is read only when the project it names is inside the roots too.
+        let link = |file: &str, project: &std::path::Path| {
+            let text = serde_json::json!({"craftLink": 1, "app": "filmcraft", "project": project, "target": "1", "name": "S"});
+            std::fs::write(read.join(file), text.to_string()).unwrap();
+            p(&read, file)
+        };
+        let out = link("out.craftlink", &outside.join("Edit.fcproj"));
+        let kept = link("in.craftlink", &read.join("Edit.fcproj"));
+        let footage = ConfinedFootage::new(Arc::new(effectcraft_engine::render::NoFootage), c.clone());
+        let linked = |path: &str| Footage { path: path.to_string(), ..Default::default() };
+        for id in ["file.import", "footage.relink"] {
+            assert!(c.check_command(id, &serde_json::json!({"path": out})).is_err(), "{id}");
+            assert!(c.check_command(id, &serde_json::json!({"path": kept})).is_ok(), "{id}");
+        }
+        assert!(!footage.inside(&linked(&out)) && footage.inside(&linked(&kept)));
+        // Over the bridge the window can check none of this.
+        for (id, path) in [("file.import", p(&read, "Edit.fcproj")), ("file.import", kept.clone()), ("link.importSequence", p(&read, "Edit.fcproj"))] {
+            let e = c.check_command_for_target(id, &serde_json::json!({"path": path}), true).unwrap_err().to_string();
+            assert!(e.contains("--headless"), "{id} {path}: {e}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

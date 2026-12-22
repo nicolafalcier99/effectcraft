@@ -403,6 +403,21 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
     Ok((n, failed))
 }
 
+/// Read the items of the Craft Link files `links` again after a project opened: a project of the
+/// other application saved while this one was closed may have another size or length now. No
+/// message and no undo step, the project stays unmodified, and an item that cannot be read now
+/// keeps what it says. Returns how many items were read.
+pub fn reload_links(s: &mut Session, links: &[String]) -> crate::Result<usize> {
+    if s.importer.is_none() {
+        return Ok(0);
+    }
+    let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if links.contains(&f.path))).map(|i| i.id).collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(reload(s, &ids, false)?.0)
+}
+
 /// Puts reloaded footage into the project: an undoable edit, or (not undoable) a disk change
 /// that leaves the project's dirty state as it was.
 fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: bool) -> crate::Result<()> {

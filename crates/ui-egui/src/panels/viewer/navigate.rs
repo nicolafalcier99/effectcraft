@@ -21,6 +21,8 @@ use super::{EffectcraftApp, Gesture, Tool, ViewerMap, Vw, drag_merge_key, multiv
 
 /// The status a camera tool dragged in a locked view shows.
 pub(crate) const LOCKED_MSG: &str = "This view is locked";
+/// The status navigation shows when it would write over the pane's Custom view and that is locked.
+pub(crate) const CUSTOM_LOCKED_MSG: &str = "This pane's Custom view is locked";
 
 /// How far (points) a navigation drag with Shift held moves before it picks its one direction.
 const SHIFT_DECIDE: f32 = 4.0;
@@ -46,6 +48,16 @@ fn view_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> View3D {
     app.session.state.views3d.get(&cid).map_or_else(|| Views3D::default().view_at(pos), |vs| vs.view_at(pos))
 }
 
+/// Whether a step at `pos` of comp `cid` would create or replace that pane's Custom view while
+/// it is locked: navigation (`navigate`) of the Active Camera view starts it from the camera, and
+/// an orbit (`orbit`) of a fixed view starts it from that view (the engine does not ask the lock).
+/// A pan or dolly of the Active Camera view moves the picture and is not asked here.
+fn custom_view_locked(app: &EffectcraftApp, cid: ItemId, pos: usize, orbit: bool, navigate: bool) -> bool {
+    let v = view_at(app, cid, pos);
+    let writes = (navigate && v == View3D::ActiveCamera) || (orbit && v.is_fixed());
+    writes && app.session.state.views3d.get(&cid).is_some_and(|vs| vs.is_locked(View3D::Scratch(pos as u8)))
+}
+
 fn z_press_id() -> egui::Id {
     egui::Id::unique("viewer-nav-z-at-press")
 }
@@ -53,7 +65,7 @@ fn z_press_id() -> egui::Id {
 /// Z is down as a key of its own: outside a text field and without Cmd or Ctrl (Cmd+Z is Undo,
 /// not the Zoom tool's key).
 fn z_key_down(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !ctx.egui_wants_keyboard_input()
+    ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !crate::framework::widget_has_keyboard(ctx)
 }
 
 /// On the frame a pointer button goes down, remember whether Z is held ([`z_key_down`]): only Z
@@ -125,9 +137,16 @@ pub(crate) fn frame_under_pointer(app: &mut EffectcraftApp, ctx: &egui::Context)
     if !z_taps(app) {
         return false;
     }
-    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()).and_then(|p| multiview::pane_of(ctx, cid, p)) else { return false };
+    // (The pointer of the window the viewer is in: the key may come from the main window's input.)
+    let hover = ctx.input_for(multiview::viewport(ctx), |i| i.pointer.hover_pos());
+    let Some(pos) = hover.and_then(|p| multiview::pane_of(ctx, cid, p)) else { return false };
     if nav_view(app, cid, pos).is_none() {
         app.ui.status = crate::i18n::tr(LOCKED_MSG).to_string();
+        return true;
+    }
+    // (Framing the Active Camera view writes the pane's Custom view.)
+    if custom_view_locked(app, cid, pos, false, true) {
+        app.ui.status = crate::i18n::tr(CUSTOM_LOCKED_MSG).to_string();
         return true;
     }
     let id = if app.session.state.selected_layers.is_empty() { "view.lookAtAll" } else { "view.lookAtSelected" };
@@ -223,6 +242,10 @@ pub(super) fn drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, g: Gestu
     let done = if through_camera {
         picture(app, ui, &v.map, tool, d);
         Ok(None)
+    } else if custom_view_locked(app, v.cid, position, group == Some(0), navigate) {
+        app.ui.status = crate::i18n::tr(CUSTOM_LOCKED_MSG).to_string();
+        ui.data_mut(|m| m.remove::<Gesture>(v.gid));
+        return;
     } else {
         send(app, Step { tool, pos: position, navigate, cursor, pivot }, d, v.zoom, merge)
     };
@@ -291,6 +314,8 @@ pub(crate) fn overlay_drag(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui:
     let d = if middle_pressed || right_pressed { Vec2::ZERO } else { ui.input(|i| i.pointer.delta()) };
     let pos = multiview::active_pos(app, cid);
     if middle {
+        // (A pan goes on past the screen's edge, as on the bare viewer.)
+        crate::pointer_wrap::track_viewer(resp, Middle);
         // Whether the press began a pan of the view, kept from the press on.
         let id = egui::Id::unique("viewer-nav-overlay-pan");
         let panned = middle_drag(app, ui, cid, map, d);
@@ -318,6 +343,7 @@ pub(crate) fn overlay_drag(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui:
         app.ui.status = crate::i18n::tr(LOCKED_MSG).to_string();
         return true;
     }
+    crate::pointer_wrap::track_viewer(resp, Secondary);
     let tool = variant(app, Tool::Dolly);
     if view_at(app, cid, pos) == View3D::ActiveCamera {
         picture(app, ui, map, tool, d);
@@ -331,6 +357,21 @@ pub(crate) fn overlay_drag(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui:
         Err(e) => app.ui.status = e,
     }
     true
+}
+
+/// A handle drawn over the viewer of comp `cid` that drags a value. While a navigation key is held
+/// it only senses hover, so the press is the viewer's; the middle button and Alt + right-drag on it
+/// move the view (or the picture) as on the bare viewer. The caller acts on the primary button only.
+pub(crate) fn handle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, rect: egui::Rect, id: egui::Id, cid: ItemId, map: &ViewerMap) -> egui::Response {
+    let sense = if nav_key_held(app, ui.ctx()) { egui::Sense::hover() } else { egui::Sense::drag() };
+    let resp = ui.interact(rect, id, sense);
+    if !overlay_drag(app, ui, &resp, cid, map) && resp.dragged_by(egui::PointerButton::Middle) {
+        let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { Vec2::ZERO } else { i.pointer.delta() });
+        if d.x.is_finite() && d.y.is_finite() {
+            app.ui.viewer.pan = [app.ui.viewer.pan[0] + d.x, app.ui.viewer.pan[1] + d.y];
+        }
+    }
+    resp
 }
 
 /// What one navigation step moves: the view at layout position `pos`, the way camera tool `tool`
@@ -414,7 +455,9 @@ pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scro
     let Some(view) = nav_view(app, cid, pos) else { return (false, false) };
     let on_camera = view == View3D::ActiveCamera;
     let zooming = scroll.zoom.is_finite() && (scroll.zoom - 1.0).abs() > 3e-4;
-    let moving = scroll.pan.x.is_finite() && scroll.pan.y.is_finite() && scroll.pan != Vec2::ZERO;
+    let pan = swipe_pan(scroll);
+    let finite = |v: Vec2| v.x.is_finite() && v.y.is_finite() && v != Vec2::ZERO;
+    let moving = finite(scroll.pan) || finite(pan);
     let swipe = scroll.trackpad && !scroll.shift;
     let (mut used, mut zoom_used) = (false, false);
     let mut sent: Vec<(&str, serde_json::Value)> = vec![];
@@ -423,6 +466,9 @@ pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scro
             // The swipe's tail is not a new swipe, nor a new pan: on the Active Camera view a
             // Shift + swipe's tail slides the picture no further either.
             used = true;
+        } else if swipe && custom_view_locked(app, cid, pos, true, true) {
+            used = true;
+            app.ui.status = crate::i18n::tr(CUSTOM_LOCKED_MSG).to_string();
         } else if swipe {
             used = true;
             let d = scroll.pan;
@@ -430,9 +476,9 @@ pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scro
         } else if !on_camera {
             // A wheel's sideways scroll is not a pan.
             used = true;
-            if scroll.trackpad {
+            if scroll.trackpad && finite(pan) {
                 let mag = if mag.is_finite() && mag > 0.0 { mag } else { 1.0 };
-                sent.push(("camera.pan", json!({"dx": (scroll.pan.x / mag) as f64, "dy": (scroll.pan.y / mag) as f64})));
+                sent.push(("camera.pan", json!({"dx": (pan.x / mag) as f64, "dy": (pan.y / mag) as f64})));
             }
         }
     }
@@ -464,6 +510,12 @@ pub(crate) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, pos: usize, scro
         }
     }
     (used, zoom_used)
+}
+
+/// The pan of a two-finger swipe: the fingers' own movement with Shift held, which egui's smoothed
+/// scroll turns sideways.
+pub(super) fn swipe_pan(scroll: &crate::panels::ViewerScroll) -> Vec2 {
+    if scroll.trackpad && scroll.shift && !scroll.momentum { scroll.raw } else { scroll.pan }
 }
 
 /// This frame's movement `d` of a navigation drag with Shift (`shift`) kept on one direction:

@@ -744,8 +744,8 @@ fn a_paused_render_writes_the_same_file() {
             )
             .unwrap();
         }
-        s.execute("renderQueue.render", json!({"wait": false})).unwrap();
         let t0 = std::time::Instant::now();
+        s.execute("renderQueue.render", json!({"wait": false})).unwrap();
         let mut pauses = 0;
         while s.is_rendering() {
             assert!(t0.elapsed().as_secs() < 300, "render timed out");
@@ -760,7 +760,7 @@ fn a_paused_render_writes_the_same_file() {
                 assert!(p.done > 0 && p.done < p.total, "held in the middle of the file: {} of {}", p.done, p.total);
                 let written = std::fs::read_dir(dir).unwrap().count();
                 assert!(written > 0, "the file being written stays while paused");
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(500));
                 assert_eq!(s.render_progress().unwrap().done, p.done, "nothing renders while paused");
                 s.execute("renderQueue.resume", json!({})).unwrap();
                 pauses += 1;
@@ -771,6 +771,10 @@ fn a_paused_render_writes_the_same_file() {
         s.poll_render();
         if pause {
             assert_eq!(pauses, 2, "each file was paused once in its middle");
+            // The export's own timing (the summary line and the render log) leaves the pauses out.
+            let exports: f64 = s.project.render_queue.iter().map(|i| i.last_timing.as_ref().expect("timing").wall_seconds).sum();
+            let wall = t0.elapsed().as_secs_f64();
+            assert!(exports + 0.9 <= wall, "{exports} s of export timing in {wall} s, with 1 s of pauses");
         }
         for it in s.execute("renderQueue.list", json!({})).unwrap()["items"].as_array().unwrap() {
             assert_eq!(it["statusLabel"], "Done", "{it}");

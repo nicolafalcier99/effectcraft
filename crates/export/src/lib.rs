@@ -273,7 +273,16 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
-    let mut r = export_with(&cx, progress, t0).await;
+    // Time spent inside `progress`: a paused render stands still there, and that is not time the
+    // export took.
+    let mut held = 0.0;
+    let mut timed = |p: &Progress| {
+        let t = Instant::now();
+        let go = progress(p);
+        held += t.elapsed().as_secs_f64();
+        go
+    };
+    let mut r = export_with(&cx, &mut timed, t0).await;
     if let Err(error) = check_vector_draw(&cx.vector_failure) {
         // A parent composition or effect may have cached a partial frame.
         if let Some(caches) = &job.options.caches {
@@ -290,7 +299,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     }
     outputs.0 = None;
     drop(render);
-    let wall = t0.elapsed().as_secs_f64();
+    let wall = (t0.elapsed().as_secs_f64() - held).max(0.0);
     // (what a failed export got done: its render log carries the line too, with the compositor)
     let mut unfinished = None;
     if let Err(e) = &r {
@@ -316,6 +325,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     }
     let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
+        rep.seconds = (rep.seconds - held).max(0.0);
         rep.timing = timing.unwrap_or_default();
         rep.log = log;
         rep.overflow = cx.overflowed.lock().unwrap_or_else(|e| e.into_inner()).clone();

@@ -246,3 +246,127 @@ fn paired_shape_effect_past_the_sample_limit_is_one_smear_like_the_cpu() {
         same(&cpu, &device);
     }
 }
+
+/// Past the sample limit a paired move is one streak, the same on both backends.
+#[test]
+fn paired_shape_effect_motion_past_the_sample_limit_is_one_smear_on_both_backends() {
+    let Some(gpu) = gpu() else { return };
+    let (mut s, time) = scene(false, 0.0);
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner_id = s.cid;
+    let inner = s.p.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 16;
+    set(&mut inner.layers[0], "transform/scale", Value::Vec3([5.0, 100.0, 100.0]));
+    inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(-11.5, 108.5, 30.5);
+    let mut outer = inner.clone();
+    let mut precomp = build::layer(&mut s.p, &outer, "Capped precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+    precomp.switches.collapse = true;
+    precomp.switches.motion_blur = true;
+    set(&mut precomp, "transform/anchor", Value::Vec3([0.0; 3]));
+    precomp.props.prop_mut("transform/position").unwrap().keys = keys(4.0, -4.0, 0.0);
+    outer.layers = vec![precomp].into();
+    s.cid = s.p.add_item("Capped paired motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts::default()).comp_frame_cpu(s.cid, time);
+    let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+    renderer.accel = Some(gpu);
+    let device = gpu.render(&renderer, s.cid, time).expect("resident capped frame");
+    for x in 10..87 {
+        assert!(cpu.get(x, 30)[3] > 0.005 && device.get(x, 30)[3] > 0.005, "a hole at {x}: CPU {:?}, GPU {:?}", cpu.get(x, 30), device.get(x, 30));
+    }
+    same(&cpu, &device);
+}
+
+/// A collapsed shape 72 px wide whose paired move is past a limit of 8 samples: its centre goes
+/// from `from + 2` to `from + 54`, so from 22 every sample covers x = 38..58.
+fn capped(from: f64) -> (Scene, effectcraft_project::ItemId, Tick) {
+    let (mut s, time) = scene(false, 0.0);
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner_id = s.cid;
+    let inner = s.p.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 8;
+    set(&mut inner.layers[0], "transform/scale", Value::Vec3([240.0, 100.0, 100.0]));
+    inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(from, from + 56.0, 30.5);
+    let mut outer = inner.clone();
+    let mut precomp = build::layer(&mut s.p, &outer, "Capped precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+    precomp.switches.collapse = true;
+    precomp.switches.motion_blur = true;
+    set(&mut precomp, "transform/anchor", Value::Vec3([0.0; 3]));
+    precomp.props.prop_mut("transform/position").unwrap().keys = keys(2.0, -2.0, 0.0);
+    outer.layers = vec![precomp].into();
+    s.cid = s.p.add_item("Capped paired motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+    (s, inner_id, time)
+}
+
+/// The frame on the CPU and on the GPU, which must be the same.
+fn both(gpu: &crate::Gpu, s: &Scene, time: Tick) -> Image {
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts::default()).comp_frame_cpu(s.cid, time);
+    let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+    renderer.accel = Some(gpu);
+    let device = gpu.render(&renderer, s.cid, time).expect("GPU frame");
+    same(&cpu, &device);
+    device
+}
+
+#[test]
+fn a_sharp_backdrop_stays_sharp_under_a_capped_paired_move_on_both_backends() {
+    use effectcraft_color::BlendMode;
+    let Some(gpu) = gpu() else { return };
+    for (case, mode, style) in
+        [("Drop Shadow", BlendMode::Normal, true), ("Multiply", BlendMode::Multiply, false), ("Stencil Alpha", BlendMode::StencilAlpha, false)]
+    {
+        let (mut s, inner_id, time) = capped(20.0);
+        let mut next = s.p.next_id;
+        let shape = &mut s.p.comp_mut(inner_id).unwrap().layers[0];
+        shape.blend_mode = mode;
+        let effectcraft_project::Node::Group(ramp) = &mut shape.props.sub_mut("effects").unwrap().children[0] else { panic!("ramp") };
+        ramp.prop_mut("endColor").unwrap().value = Value::Color([0.0, 0.0, 0.0, 1.0]);
+        if style {
+            effectcraft_project::styles::add_style(shape, &mut effectcraft_project::build::Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+        }
+        s.p.next_id = next;
+        let mut line = s.solid([1.0; 3], 1, 61);
+        set(&mut line, "transform/position", Value::Vec3([48.5, 30.5, 0.0]));
+        s.p.comp_mut(s.cid).unwrap().layers.push(line);
+        let image = both(gpu, &s, time);
+        let covered = image.get(48, 30);
+        // a stencil keeps what is below it: there the whole line has to show, elsewhere none of it
+        let line = if mode == BlendMode::StencilAlpha { covered[0] > 0.99 } else { covered[0] < 0.02 };
+        assert!(line && covered[3] > 0.99, "{case}: the line under the shape: {covered:?}");
+        if mode == BlendMode::StencilAlpha {
+            assert!(image.get(48, 5)[3] < 1e-4, "{case}: the line is left off the layer: {:?}", image.get(48, 5));
+        }
+    }
+}
+
+#[test]
+fn a_capped_paired_smear_stays_inside_its_track_matte_on_both_backends() {
+    let Some(gpu) = gpu() else { return };
+    let (mut s, inner_id, time) = capped(20.0);
+    // a 10 px matte at x = 43.5..53.5, moved at most 2 px by the precomp
+    let mut matte = s.solid([1.0; 3], 10, 61);
+    set(&mut matte, "transform/position", Value::Vec3([48.5, 30.5, 0.0]));
+    matte.switches.video = false;
+    let inner = s.p.comp_mut(inner_id).unwrap();
+    inner.layers[0].track_matte = Some(effectcraft_project::TrackMatte { layer: matte.id, kind: effectcraft_project::MatteKind::Alpha });
+    inner.layers.push(matte);
+    let image = both(gpu, &s, time);
+    assert!(image.get(48, 30)[3] > 0.99, "the matte keeps the shape: {:?}", image.get(48, 30));
+    for x in (0..=40).chain(57..97) {
+        assert!(image.get(x, 30)[3] < 1e-4, "light past the matte at {x}: {:?}", image.get(x, 30));
+    }
+}
+
+/// Samples that land past the frame's edge are drawn and spread back into it, alike on both.
+#[test]
+fn a_capped_paired_smear_across_the_frame_edge_matches_on_both_backends() {
+    let Some(gpu) = gpu() else { return };
+    // its centre goes from 72 to 124 in a 97 px frame
+    let (mut s, inner_id, time) = capped(70.0);
+    set(&mut s.p.comp_mut(inner_id).unwrap().layers[0], "transform/scale", Value::Vec3([10.0, 100.0, 100.0]));
+    let image = both(gpu, &s, time);
+    assert!(image.get(96, 30)[3] > 0.005, "the streak reaches the edge: {:?}", image.get(96, 30));
+}

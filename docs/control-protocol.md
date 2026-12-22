@@ -263,7 +263,8 @@ free of its preset), `viewer.pane.<pos>.anchor.<layer>` and
 registers `<menu>.item.<view id>`, `<menu>.item.camera<layer>`, `<menu>.item.preset<id>`, `<menu>.flat`,
 `<menu>.presets` and `<menu>.saveAs`, where `<menu>` is `viewer.pane.<pos>.menu` in a pane and
 `viewer.view3d` in the bottom bar. The active pane's gizmo adds `viewer.gizmo.<layer>.ring.<x|y|z>` and
-`viewer.gizmo.<layer>.scale.<x|y|z>`; the
+`viewer.gizmo.<layer>.scale.<x|y|z>` (with the Rotation tool the gizmo is the rings, whatever
+the Move | Rotate | Scale switch says); the
 Graph Editor adds `timeline.graph.transformBox[.<i>]`,
 `timeline.graph.snap` and `timeline.graph.reference`. Use `ui.elements` to see what is on screen.
 

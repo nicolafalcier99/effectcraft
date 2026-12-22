@@ -59,7 +59,7 @@ pub enum Item {
     /// The Plug-in Library (`library.*`): the community catalog's packages, installed ones,
     /// install / update / remove.
     PluginLibrary,
-    /// Nick's saved view presets: rename, delete (`view.presets`, `view.renamePreset`, `view.deletePreset`).
+    /// The saved view presets: rename, delete (`view.presets`, `view.renamePreset`, `view.deletePreset`).
     ViewPresets,
 }
 
@@ -358,7 +358,7 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.showReferenceAxes", "Show 3D Reference Axes", B, true),
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
-                s("threeD.navigation", "Navigation", Kind::Choice(&[("EffectCraft", "effectcraft"), ("After Effects + Blender keys", "aeBlender")]), true),
+                s("threeD.navigation", "Navigation", Kind::Choice(&[("EffectCraft", "effectcraft"), ("Held keys and mouse buttons", "aeBlender")]), true),
                 s("threeD.axisSpace", "Axes", Kind::Choice(&[("World", "world"), ("Object", "object")]), true),
                 s("threeD.gizmoMode", "3D Gizmo", Kind::Choice(&[("Move", "move"), ("Rotate", "rotate"), ("Scale", "scale"), ("All together", "all")]), true),
                 ViewPresets,

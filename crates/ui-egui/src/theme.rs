@@ -106,6 +106,8 @@ pub struct Tokens {
     pub switch_well: Color32,
     pub tl_nav_bar: Color32,
     pub tl_work_area_bar: Color32,
+    /// Timeline: the edge round every layer's bar, transparent in themes that draw none.
+    pub layer_bar_edge: Color32,
     /// The Timeline's expression field and the colour of enabled expressions (their text and
     /// the names of properties that have one).
     pub expr_bg: Color32,
@@ -195,6 +197,7 @@ impl Tokens {
             switch_well: Color32::from_rgb(0x19, 0x19, 0x19),
             tl_nav_bar: Color32::from_rgb(0x55, 0x55, 0x55),
             tl_work_area_bar: Color32::from_rgb(0x5c, 0x5c, 0x5c),
+            layer_bar_edge: Color32::TRANSPARENT,
             expr_bg: Color32::from_rgb(0x1a, 0x1a, 0x1a),
             expr_text: Color32::from_rgb(0xe8, 0x7c, 0x5c),
             labels: default_labels(),
@@ -227,8 +230,8 @@ impl Tokens {
                 focus: Color32::from_rgb(0x56, 0xa0, 0xff),
                 accent: Color32::from_rgb(0x2a, 0x63, 0xd4),
                 accent_hover: Color32::from_rgb(0x35, 0x6f, 0xdc),
-                accent_text: Color32::from_rgb(0x56, 0xa0, 0xff),
-                accent_text_hover: Color32::from_rgb(0x56, 0xa0, 0xff),
+                accent_text: Color32::from_rgb(0x6a, 0xac, 0xff),
+                accent_text_hover: Color32::from_rgb(0x6a, 0xac, 0xff),
                 text: Color32::from_rgb(0xe8, 0xe8, 0xe8),
                 text_dim: Color32::from_rgb(0xc6, 0xc6, 0xc6),
                 text_faint: Color32::from_rgb(0xa7, 0xa7, 0xa7),
@@ -242,7 +245,7 @@ impl Tokens {
                 row: Color32::from_rgb(0x1b, 0x1b, 0x1b),
                 row_alt: Color32::from_rgb(0x20, 0x20, 0x20),
                 row_selected: Color32::from_rgb(0x3a, 0x3a, 0x3a),
-                hot_text: Color32::from_rgb(0x56, 0xa0, 0xff),
+                hot_text: Color32::from_rgb(0x6a, 0xac, 0xff),
                 tl_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
                 tl_ruler_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
                 tl_ruler_tick: Color32::from_rgb(0x70, 0x70, 0x70),
@@ -251,12 +254,17 @@ impl Tokens {
                 keyframe: Color32::from_rgb(0xc6, 0xc6, 0xc6),
                 keyframe_selected: Color32::from_rgb(0x56, 0xa0, 0xff),
                 pasteboard: Color32::from_rgb(0x1b, 0x1b, 0x1b),
-                timecode: Color32::from_rgb(0x56, 0xa0, 0xff),
+                timecode: Color32::from_rgb(0x6a, 0xac, 0xff),
                 fx_header: Color32::from_rgb(0x26, 0x26, 0x26),
                 fx_header_active: Color32::from_rgb(0x1c, 0x2b, 0x47),
                 tl_graph_selected: Color32::from_rgb(0x29, 0x29, 0x29),
                 switch_well: Color32::from_rgb(0x11, 0x11, 0x11),
+                layer_bar_edge: Color32::from_white_alpha(40),
                 expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
+                // Lighter than Dark's: names and values with an expression show on a selected row too.
+                expr_text: Color32::from_rgb(0xf0, 0x8f, 0x72),
+                // Lighter than Dark's, for the same reason (Failed and Needs Output).
+                danger: Color32::from_rgb(0xff, 0x87, 0x7a),
                 ..dark
             },
             ThemeKind::Light => Tokens {
@@ -933,12 +941,24 @@ mod tests {
         }
         assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
         assert_ne!(t.app_bg, t.panel_bg, "panel gaps are darker than the panels");
-        // Accent text (links, Reset, Change Renderer…) is readable on the panel and on both row
-        // greys, resting and hovered; white text stays readable on the accent fill.
-        for (name, fg) in [("accent text", t.accent_text), ("hovered accent text", t.accent_text_hover)] {
-            for bg in [t.panel_bg, t.row, t.row_alt] {
+        // Text drawn in the accent colour (links, Reset, Change Renderer…), the scrubbable values,
+        // the timecodes and expression-driven text are readable on the panel, on both row greys and
+        // on a selected row, resting and hovered; so are the three text levels on a selected row.
+        // White text stays readable on the accent fill.
+        let colored = [
+            ("accent text", t.accent_text),
+            ("hovered accent text", t.accent_text_hover),
+            ("value text", t.hot_text),
+            ("timecodes", t.timecode),
+            ("expression text", t.expr_text),
+        ];
+        for (name, fg) in colored {
+            for bg in [t.panel_bg, t.row, t.row_alt, t.row_selected] {
                 assert!(contrast_ratio(fg, bg) >= 4.5, "{name} {fg:?} on {bg:?}");
             }
+        }
+        for level in levels {
+            assert!(contrast_ratio(level, t.row_selected) >= 4.5, "{level:?} on a selected row");
         }
         assert!(contrast_ratio(Color32::WHITE, t.accent) >= 4.5, "white text on the accent fill");
     }

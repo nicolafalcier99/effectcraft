@@ -300,3 +300,26 @@ fn composition_tabs_and_scrolling_preview() {
     assert!(!h.state().session.state.open_comps.contains(&shown));
     assert!(h.state().ui.dock.is_docked(PanelKind::Timeline));
 }
+
+/// With Spacebar held a Mesh Warp vertex leaves the drag to the Hand tool.
+#[test]
+fn a_hand_drag_on_a_mesh_vertex_warps_nothing() {
+    let (s0, l, fx) = with_effect("Mesh Warp");
+    let mut h = harness(s0);
+    h.state_mut().toggle_maximize(PanelKind::EffectControls);
+    h.state_mut().session.state.selected_props = vec![(LayerId(l), fx)];
+    for _ in 0..6 {
+        h.step();
+    }
+    let at = rect(&h, &format!("viewer.meshWarp.{fx}.0.0")).center();
+    let space = |pressed| Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    h.event(Event::PointerMoved(at));
+    h.event(space(true));
+    h.run_steps(2);
+    let pan = h.state().ui.viewer.pan;
+    drag(&mut h, at, at + egui::vec2(40.0, 0.0));
+    h.event(space(false));
+    h.run_steps(2);
+    assert_eq!(s(value(&h, l, fx, "mesh")), "", "the mesh stays");
+    assert_ne!(h.state().ui.viewer.pan, pan, "the picture panned");
+}

@@ -197,6 +197,9 @@ pub(crate) fn space_hand(ctx: &egui::Context) -> bool {
 pub(crate) struct ViewerScroll {
     /// Points to pan by: a two-finger trackpad scroll.
     pub pan: egui::Vec2,
+    /// What the fingers moved this frame, both ways, from the wheel events themselves (egui turns
+    /// `pan` sideways while Shift is held).
+    pub raw: egui::Vec2,
     /// Factor to zoom by around the pointer: a pinch, Ctrl/Cmd+scroll, a mouse wheel, or
     /// Alt + a trackpad scroll.
     pub zoom: f32,
@@ -286,7 +289,18 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     ctx.data_mut(|d| d.insert_temp(latch, (momentum, shift)));
     let shift = shift || ctx.input(|i| i.modifiers.shift);
     let pinch = ctx.input(|i| i.multi_touch().is_some() || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))));
-    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift, pinch }
+    let line = ctx.options(|o| o.input_options.line_scroll_speed);
+    let raw = ctx.input(|i| {
+        i.events.iter().fold(egui::Vec2::ZERO, |sum, e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, phase: egui::TouchPhase::Move, .. }
+                if !(modifiers.alt || modifiers.ctrl || modifiers.command) && delta.x.is_finite() && delta.y.is_finite() =>
+            {
+                sum + if *unit == egui::MouseWheelUnit::Point { *delta } else { *delta * line }
+            }
+            _ => sum,
+        })
+    });
+    ViewerScroll { pan, raw, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift, pinch }
 }
 
 /// A panel of options laid out top-down from `rect.min`, which returns where they end: they

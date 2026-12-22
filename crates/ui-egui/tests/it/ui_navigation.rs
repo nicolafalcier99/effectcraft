@@ -578,6 +578,8 @@ fn a_swipe_orbits_every_view_and_momentum_does_nothing() {
     assert_eq!(views(&h).view_at(0), View3D::Top, "Shift + swipe pans: still Top");
     let top = views(&h).cam(View3D::Top, 640.0, 360.0);
     assert_ne!(top, start, "Shift + swipe panned Top");
+    // The swipe was vertical: the pan is too (egui's own scroll turns it sideways under Shift).
+    assert!((top.eye[0] - start.eye[0]).abs() < 1e-6 && (top.eye[2] - start.eye[2]).abs() > 1.0, "{start:?} -> {top:?}");
     wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
     assert_eq!(views(&h).view_at(0), View3D::Scratch(0), "a swipe orbits Top into this pane's Custom view");
     assert_eq!(views(&h).cam(View3D::Top, 640.0, 360.0).eye, top.eye, "Top itself keeps its angle");
@@ -1089,5 +1091,171 @@ fn a_z_tap_runs_a_shortcut_bound_to_the_key_s_position() {
         h.event(z(false));
         h.run_steps(2);
         assert_eq!(h.state().ui.tool, Tool::Zoom, "{nav}: tapped");
+    }
+}
+
+/// A tap's release that never reached the shortcuts (here: it came with the Escape that closed a
+/// dialog) must not stay armed through a later plain Z press that is no tap: that press's shortcut
+/// would run again on its release.
+#[test]
+fn a_z_release_lost_to_a_dialog_never_runs_a_later_shortcut_twice() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let z = |pressed| egui::Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.event(z(true));
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    // Escape and the release in one frame (`event` would give each its own): the shortcuts stop at
+    // the Escape, so the release is lost.
+    let escape = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([escape, z(false)]);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "Escape closed the dialog");
+    h.state_mut().session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "effectcraft"})).unwrap();
+    // Duplicate makes one more layer each time it runs.
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "edit.duplicate", "keys": "Z"})).unwrap();
+    h.run_steps(2);
+    let n = layer_count(&h);
+    h.event(z(true));
+    h.run_steps(2);
+    assert_eq!(layer_count(&h), n + 1, "the press runs the shortcut");
+    h.event(z(false));
+    h.run_steps(2);
+    assert_eq!(layer_count(&h), n + 1, "the release runs nothing more");
+}
+
+/// The viewer as the focused widget still leaves Z and X to navigation and the layer drag.
+#[test]
+fn z_and_the_axis_keys_work_with_the_viewer_focused() {
+    use craft_ui::runtime::focus::{FocusTarget, request};
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let viewer = egui::Id::unique("viewer-interact");
+    request(&h.ctx, FocusTarget::Id(viewer));
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(viewer));
+    let c = empty_point(&h, 3);
+    let e0 = eye(&h, View3D::Custom1);
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[Key::Z], &[]);
+    assert_ne!(eye(&h, View3D::Custom1), e0, "Z + drag dollied");
+    assert_eq!(h.state().ui.tool, Tool::Selection, "a Z drag is no tap");
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, a, a + egui::vec2(40.0, 30.0), PointerButton::Primary, Modifiers::NONE, &[], &[Key::X]);
+    let p1 = pos3(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() < 1e-6, "X held the drag to X: {p0:?} -> {p1:?}");
+    request(&h.ctx, FocusTarget::Id(viewer));
+    h.run_steps(2);
+    h.key_press(Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool, Tool::Zoom, "a Z tap picks the Zoom tool");
+}
+
+/// With Composition in a window of its own only the keys reach the main window: Z dolly, Y in a
+/// layer drag and F still read that window's pointer.
+#[test]
+fn held_keys_work_with_composition_in_its_own_window() {
+    use crate::native_menu_text_keys::{Host, native_windows, to_window};
+    use egui::Event;
+    let (mut h, solid) = harness(1, "aeBlender");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panelWindow", json!({"panel": "Composition", "window": true})).unwrap();
+    let host = native_windows(&mut h);
+    settle(&mut h);
+    let send = |h: &mut Harness<'_, EffectcraftApp>, host: &Host, e: Event| {
+        to_window(host, e);
+        h.run_steps(2);
+    };
+    let key = |key: Key, pressed: bool| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let button = |pos: egui::Pos2, pressed: bool| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+
+    let c = empty_point(&h, 3);
+    let e0 = eye(&h, View3D::Custom1);
+    send(&mut h, &host, Event::PointerMoved(c));
+    send(&mut h, &host, key(Key::Z, true));
+    send(&mut h, &host, button(c, true));
+    for i in 1..=4 {
+        send(&mut h, &host, Event::PointerMoved(c + egui::vec2(0.0, 10.0 * i as f32)));
+    }
+    send(&mut h, &host, button(c + egui::vec2(0.0, 40.0), false));
+    send(&mut h, &host, key(Key::Z, false));
+    assert_ne!(eye(&h, View3D::Custom1), e0, "Z + drag dollied");
+    assert_eq!(h.state().ui.tool, Tool::Selection, "the dolly did not end as a Z tap");
+
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    send(&mut h, &host, Event::PointerMoved(a));
+    send(&mut h, &host, button(a, true));
+    send(&mut h, &host, Event::PointerMoved(a + egui::vec2(20.0, 15.0)));
+    send(&mut h, &host, key(Key::Y, true));
+    send(&mut h, &host, Event::PointerMoved(a + egui::vec2(40.0, 30.0)));
+    send(&mut h, &host, button(a + egui::vec2(40.0, 30.0), false));
+    send(&mut h, &host, key(Key::Y, false));
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Y was the drag's axis key, not the Anchor Point tool's");
+
+    let e1 = eye(&h, View3D::Custom1);
+    let c = empty_point(&h, 3);
+    send(&mut h, &host, Event::PointerMoved(c));
+    send(&mut h, &host, key(Key::F, true));
+    send(&mut h, &host, key(Key::F, false));
+    assert_ne!(eye(&h, View3D::Custom1), e1, "F framed the layer");
+}
+
+/// Navigation from the Active Camera view starts the pane's Custom view from the camera: a
+/// locked Custom view is left as it is, while the picture still pans.
+#[test]
+fn a_locked_custom_view_is_not_written_over() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    assert_eq!(views(&h).current, View3D::Scratch(3));
+    h.state_mut().session.execute("view.lock", json!({"value": true})).unwrap();
+    let locked = views(&h).cam(View3D::Scratch(3), 640.0, 360.0);
+    h.state_mut().session.execute("view.set3DView", json!({"view": "activeCamera"})).unwrap();
+    settle(&mut h);
+    let c = empty_point(&h, 3);
+    let check = |h: &mut Harness<'_, EffectcraftApp>, what: &str| {
+        assert_eq!(views(h).current, View3D::ActiveCamera, "{what}");
+        assert_eq!(views(h).cam(View3D::Scratch(3), 640.0, 360.0), locked, "{what}");
+        assert_eq!(h.state().ui.status, "This pane's Custom view is locked", "{what}");
+        h.state_mut().ui.status.clear();
+    };
+    drag_with(&mut h, c, c + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    check(&mut h, "orbit");
+    wheel(&mut h, c, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
+    check(&mut h, "swipe");
+    h.event(egui::Event::PointerMoved(c));
+    h.key_press(Key::F);
+    h.run_steps(2);
+    check(&mut h, "F");
+    drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Middle, Modifiers::NONE, &[], &[]);
+    assert_eq!(h.state().ui.viewer.pan, [40.0, 0.0], "the picture still pans");
+}
+
+/// Z held is the Zoom tool: a double-click over a text layer starts no text editing.
+#[test]
+fn a_double_click_with_z_held_edits_no_text() {
+    let z = |pressed| egui::Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    for held in [true, false] {
+        let (mut h, _) = harness(1, "aeBlender");
+        h.state_mut().session.execute("layer.newText", json!({"text": "HHHHHHHH", "size": 80, "position": [200, 200], "justify": "left"})).unwrap();
+        h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
+        settle(&mut h);
+        let at = effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [220.0, 180.0]).unwrap();
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        if held {
+            h.event(z(true));
+            h.step();
+        }
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                h.input_mut().events.push(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.step();
+        }
+        h.run_steps(5);
+        assert_eq!(h.state().session.state.text_edit.is_some(), !held, "Z held {held}: a zoom edits no text");
     }
 }

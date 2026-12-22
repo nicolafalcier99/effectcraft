@@ -18,7 +18,7 @@ use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::render::text::{range_bars, range_value_of, source_text};
 use effectcraft_engine::text::kurbo::Point;
 use effectcraft_engine::text::layout_doc;
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use serde_json::json;
 
 use super::fx_widgets as fw;
@@ -109,7 +109,7 @@ pub fn viewer_hook(
                 let id = egui::Id::unique(("viewer-text-range", pr.uid));
                 let on_box_handle = ctx.pointer_latest_pos().is_some_and(|p| box_handles.iter().any(|c| c.distance(p) < 9.0));
                 let free = ctx.is_being_dragged(id) || !on_box_handle;
-                let resp = (interactive && free).then(|| ui.interact(hr, id, Sense::drag()));
+                let resp = (interactive && free).then(|| crate::panels::viewer::navigate::handle_drag(app, ui, hr, id, ectx.comp_id, map));
                 if interactive {
                     app.auto.add(&format!("viewer.textRange.{}", pr.uid), hr, &pr.name);
                 }
@@ -124,17 +124,17 @@ pub fn viewer_hook(
                 }
                 // Keep the grab point's distance from the bar, so the bar doesn't jump to the pointer.
                 let grab = id.with("grab");
-                if resp.drag_started()
+                if resp.drag_started_by(egui::PointerButton::Primary)
                     && let Some(pos) = ctx.input(|i| i.pointer.press_origin())
                 {
                     ctx.data_mut(|d| d.insert_temp(grab, pos - sp));
                 }
-                if resp.dragged()
+                if resp.dragged_by(egui::PointerButton::Primary)
                     && let Some(pos) = resp.interact_pointer_pos()
                     && let Some(lp) = fw::comp_to_layer(&m, map.to_comp(pos - ctx.data(|d| d.get_temp::<Vec2>(grab)).unwrap_or_default()))
                     && let Some(f) = lay.range_fraction_at(based, Point::new(lp[0], lp[1]))
                 {
-                    let key = super::effect_controls::gesture_key(ui, id, resp.drag_started());
+                    let key = super::effect_controls::gesture_key(ui, id, resp.drag_started_by(egui::PointerButton::Primary));
                     let value = range_value_of(f, r.offset, index, n);
                     actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": pr.uid, "value": value, "merge": key, "editAllSelected": true})));
                 }

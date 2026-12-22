@@ -268,7 +268,10 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2) {
 
 /// A selected 3D solid (`w` x `h`) in an empty 640x360 comp seen by the default camera.
 fn gizmo_harness(w: u32, h: u32) -> (Harness<'static, EffectcraftApp>, u64) {
-    let mut s = Session::default();
+    gizmo_harness_in(Session::default(), w, h)
+}
+
+fn gizmo_harness_in(mut s: Session, w: u32, h: u32) -> (Harness<'static, EffectcraftApp>, u64) {
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": w, "height": h})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
@@ -510,4 +513,206 @@ fn a_far_selected_3d_layer_follows_another_layers_arrow_along_the_axis() {
     assert_eq!(&f2[1..], &f1[1..], "only x changes: {f1:?} -> {f2:?}");
     let travelled = centre(&h, &format!("viewer.gizmo.{far}.x")).x - tip.x;
     assert!((travelled - 40.0).abs() < 8.0, "the far layer follows the pointer's 40 points on screen, it moved {travelled}");
+}
+
+fn run_app(s: Session) -> Harness<'static, EffectcraftApp> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    h
+}
+
+/// X held in a drag that began on the Y arrow does not take the arrow's place.
+#[test]
+fn an_axis_key_leaves_an_arrow_drag_on_its_axis() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let y = centre(&h, &format!("viewer.gizmo.{solid}.y"));
+    crate::ui_multiview::drag_with(&mut h, y, y + egui::vec2(20.0, 40.0), egui::PointerButton::Primary, egui::Modifiers::NONE, &[], &[egui::Key::X]);
+    let p1 = transform(&mut h, solid, "position");
+    assert!((p1[1] - p0[1]).abs() > 10.0, "moved along Y: {p0:?} -> {p1:?}");
+    assert_eq!((p1[0], p1[2]), (p0[0], p0[2]), "only along Y");
+}
+
+/// A drag whose release the viewer never saw (a dialog opened under it) is over: the axis keys
+/// run their shortcuts again.
+#[test]
+fn an_axis_key_runs_its_shortcut_after_a_lost_release() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    // X is Scroll to Layer by default: clear that, so the key has one thing to do that shows.
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "timeline.scrollToLayer", "keys": null})).unwrap();
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "edit.duplicate", "keys": "X"})).unwrap();
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    h.event(egui::Event::PointerMoved(a));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(a + egui::vec2(30.0, 20.0)));
+    h.step();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    h.run_steps(2);
+    h.event(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    let n = h.state().session.active_comp().unwrap().layers.len();
+    h.key_press(egui::Key::X);
+    h.run_steps(3);
+    assert_eq!(h.state().session.active_comp().unwrap().layers.len(), n + 1, "X is a shortcut again");
+}
+
+/// Shift takes nothing off a drag on a slanted arrow (Z in the default view is a diagonal).
+#[test]
+fn shift_leaves_an_arrow_drag_its_whole_travel() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let mut moved = vec![];
+    for mods in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+        let z = centre(&h, &format!("viewer.gizmo.{solid}.z"));
+        crate::ui_multiview::drag_with(&mut h, z, z + egui::vec2(30.0, -30.0), egui::PointerButton::Primary, mods, &[], &[]);
+        moved.push(transform(&mut h, solid, "position")[2] - p0[2]);
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+    }
+    assert!(moved[0] > 10.0 && (moved[0] - moved[1]).abs() < 1e-6, "{moved:?}");
+}
+
+/// Layers left and right of the view's centre have mirrored Z arrows on screen: the grabbed one's
+/// arrow moves both the same way.
+#[test]
+fn a_z_arrow_moves_layers_on_both_sides_of_the_centre_the_same_way() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut solid = |x: f64| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, 180.0, 0.0]})).unwrap();
+        id
+    };
+    let (a, b) = (solid(40.0), solid(600.0));
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let mut h = run_app(s);
+    let (a0, b0) = (transform(&mut h, a, "position"), transform(&mut h, b, "position"));
+    let z = centre(&h, &format!("viewer.gizmo.{a}.z"));
+    let along = (z - centre(&h, &format!("viewer.anchor.{a}"))).normalized();
+    drag(&mut h, z, z + along * 20.0);
+    let (da, db) = (transform(&mut h, a, "position")[2] - a0[2], transform(&mut h, b, "position")[2] - b0[2]);
+    assert!(da.abs() > 1.0 && (da - db).abs() < 1e-6, "the same way and as far: {da} {db}");
+}
+
+/// A parent with a Scale of 0 on an axis has no way into its space: its child is left alone.
+#[test]
+fn an_arrow_drag_leaves_a_child_of_a_flattened_parent() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut solid = |x: f64, y: f64| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 60, "height": 40})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, y, 0.0]})).unwrap();
+        id
+    };
+    let (free, child, parent) = (solid(120.0, 90.0), solid(420.0, 250.0), solid(320.0, 180.0));
+    s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/scale", "value": [100.0, 100.0, 0.0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [free, child]})).unwrap();
+    let mut h = run_app(s);
+    let (f0, c0) = (transform(&mut h, free, "position"), transform(&mut h, child, "position"));
+    let x = centre(&h, &format!("viewer.gizmo.{free}.x"));
+    drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+    assert!(transform(&mut h, free, "position")[0] - f0[0] > 10.0, "the free layer moves");
+    assert_eq!(transform(&mut h, child, "position"), c0, "the child is left alone");
+}
+
+/// World arrows of a layer scaled to 15% stay apart, and a drag on one moves a 100% layer selected
+/// with it by the same amount, about as far as the pointer goes.
+#[test]
+fn the_arrows_of_a_small_layer_stay_apart_and_move_the_others_alike() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut solid = |x: f64, scale: f64| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, 180.0, 0.0]})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/scale", "value": [scale, scale, scale]})).unwrap();
+        id
+    };
+    let (small, large) = (solid(200.0, 15.0), solid(440.0, 100.0));
+    s.execute("layer.select", json!({"layers": [small, large]})).unwrap();
+    let mut h = run_app(s);
+    let [x, y, z] = ["x", "y", "z"].map(|a| centre(&h, &format!("viewer.gizmo.{small}.{a}")));
+    assert!(x.distance(y) > 10.0 && x.distance(z) > 5.0 && y.distance(z) > 5.0, "three arrows: {x:?} {y:?} {z:?}");
+    let px = |h: &Harness<'_, EffectcraftApp>, x: f32| effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [x, 0.0]).unwrap().x;
+    let zoom = f64::from((px(&h, 100.0) - px(&h, 0.0)) / 100.0);
+    let (a0, b0) = (transform(&mut h, small, "position"), transform(&mut h, large, "position"));
+    drag(&mut h, y, y + egui::vec2(0.0, 40.0));
+    let (a1, b1) = (transform(&mut h, small, "position"), transform(&mut h, large, "position"));
+    assert_eq!((a1[0], b1[0]), (a0[0], b0[0]), "along Y only");
+    assert!(((a1[1] - a0[1]) - 40.0 / zoom).abs() < 6.0 / zoom, "as far as the pointer: {a0:?} -> {a1:?}, zoom {zoom}");
+    assert!(((a1[1] - a0[1]) - (b1[1] - b0[1])).abs() < 1e-6, "both alike: {a0:?} -> {a1:?}, {b0:?} -> {b1:?}");
+}
+
+/// The value stored in `transform/rotation` of `layer`, before any expression.
+fn stored_rotation(h: &Harness<'_, EffectcraftApp>, layer: u64) -> f64 {
+    let comp = h.state().session.active_comp().unwrap();
+    comp.layer(effectcraft_engine::project::LayerId(layer)).unwrap().props.prop("transform/rotation").unwrap().value.as_f64()
+}
+
+/// A ring drag whose release was lost under a dialog is over: a later press turns nothing.
+#[test]
+fn a_ring_drag_is_forgotten_after_a_lost_release() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let to = a + (ring - a).rot90();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(ring));
+    h.step();
+    h.event(button(ring, true));
+    h.step();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(ring + (to - ring) * (k as f32 / 4.0)));
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    h.run_steps(2);
+    h.event(button(to, false));
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    let turned = stored_rotation(&h, solid);
+    assert!(turned.abs() > 1.0, "the ring drag turned it: {turned}");
+    let p = a - (ring - a);
+    h.event(egui::Event::PointerMoved(p));
+    h.step();
+    h.event(button(p, true));
+    h.step();
+    h.event(button(p, false));
+    h.run_steps(3);
+    assert_eq!(stored_rotation(&h, solid), turned);
+}
+
+/// A ring drag of a property with an expression starts from the value the drag writes, not from
+/// what the expression makes of it.
+#[test]
+fn a_ring_on_a_property_with_an_expression_does_not_jump() {
+    // (a session that evaluates expressions)
+    let (mut h, solid) = gizmo_harness_in(effectcraft_host::session(), 200, 200);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": solid, "path": "transform/rotation", "expression": "value + 90"})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    // A short way round the ring: 10 degrees.
+    let (s, c) = 10.0_f32.to_radians().sin_cos();
+    let v = ring - a;
+    drag(&mut h, ring, a + egui::vec2(v.x * c - v.y * s, v.x * s + v.y * c));
+    let r = stored_rotation(&h, solid);
+    assert!(r.abs() > 2.0 && r.abs() < 30.0, "turned about 10 degrees from 0, not from 90: {r}");
 }

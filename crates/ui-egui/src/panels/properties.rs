@@ -146,7 +146,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         divider(&p, x0, w, y - 4.0, &t);
         y = paragraph_section(app, ui, &p, &layer, &doc, x0, w, y + 4.0, &mut actions);
         divider(&p, x0, w, y - 4.0, &t);
-        y = background_section(app, ui, &p, &layer, &ectx, x0, w, y + 4.0, &mut actions);
+        let cx = SectionCx { p: &p, layer: &layer, ectx: &ectx, x0, w };
+        y = background_section(app, ui, &cx, y + 4.0, &mut actions);
         divider(&p, x0, w, y - 4.0, &t);
         section_header(app, &p, x0, w, y + 4.0, "Text Animation", "properties.textAnimation");
         y += ROW_H + 10.0;
@@ -205,21 +206,20 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     watch.end(app, &ctx);
 }
 
+/// What a section of the panel is drawn for, and where across the panel.
+struct SectionCx<'a, 'e> {
+    p: &'a egui::Painter,
+    layer: &'a Layer,
+    ectx: &'a EvalCtx<'e>,
+    x0: f32,
+    w: f32,
+}
+
 /// Background section of a text layer (a box behind the text that follows the text's size): a
 /// check box that turns it on and off, a line that says why it is not drawn when it can't be,
 /// and, while it is on, its Fit To choice and its numbers. Returns the y below it.
-#[allow(clippy::too_many_arguments)]
-fn background_section(
-    app: &mut EffectcraftApp,
-    ui: &mut egui::Ui,
-    p: &egui::Painter,
-    layer: &Layer,
-    ectx: &EvalCtx,
-    x0: f32,
-    w: f32,
-    mut y: f32,
-    actions: &mut Actions,
-) -> f32 {
+fn background_section(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &SectionCx, mut y: f32, actions: &mut Actions) -> f32 {
+    let &SectionCx { p, layer, ectx, x0, w } = cx;
     let t = app.tokens;
     let group = layer.props.group("text/background");
     let on = group.is_some_and(|g| g.get("enabled").is_none_or(|q| q.value.as_bool()));
@@ -230,7 +230,7 @@ fn background_section(
     let resp = widgets::checkbox(ui, cr, on, &t, egui::Id::unique("props-text-background"));
     crate::a11y::check_box(&resp, title, on, true);
     if resp.changed() {
-        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on})));
+        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on, "selected": true})));
     }
     app.auto.add("properties.textBackground.show", cr, title);
     p.text(pos2(cr.max.x + 8.0, y + ROW_H / 2.0), Align2::LEFT_CENTER, title, Tokens::semibold(12.0), t.text);
@@ -326,6 +326,30 @@ fn row_name(ui: &mut egui::Ui, p: &egui::Painter, pr: &Property, label: Rect, vx
     if cut { resp.on_hover_text(tr(&pr.name)) } else { resp }
 }
 
+/// The keyframe navigator's arrows and diamond to a screen reader: what it does and to which
+/// property, the diamond with whether there is a key here.
+fn navigator_name(resp: &egui::Response, what: &str, property: &str, on_key: bool) {
+    let action = match what {
+        "prev" => "Previous keyframe",
+        "next" => "Next keyframe",
+        _ => "Add or remove keyframe",
+    };
+    let name = format!("{}: {}", tr(action), tr(property));
+    if what == "key" {
+        crate::a11y::toggle_button(resp, &name, on_key);
+    } else {
+        crate::a11y::button(resp, &name, true);
+    }
+}
+
+/// The focus outline of `resp`, cut to `within` as well as to the current clip.
+fn focus_outline_within(ui: &mut egui::Ui, resp: &egui::Response, t: &crate::theme::Tokens, within: Rect) {
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.intersect(within));
+    widgets::focus_outline(ui, resp, t);
+    ui.set_clip_rect(clip);
+}
+
 /// One transform row: keyframe navigator or stopwatch, name, value fields.
 #[allow(clippy::too_many_arguments)]
 fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, layer: &Layer, pr: &Property, ectx: &EvalCtx, r: Rect, actions: &mut Actions) {
@@ -346,6 +370,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         for (what, cx) in cells {
             let cr = Rect::from_center_size(pos2(cx, cy), vec2(18.0, 20.0));
             let resp = ui.interact(cr, egui::Id::unique(("props-nav", uid, what)), Sense::click());
+            navigator_name(&resp, what, &pr.name, on_key);
             let col = if resp.hovered() { t.text } else { t.text_dim };
             match what {
                 "prev" => triangle(p, cr.center(), true, col),
@@ -364,6 +389,8 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                     }
                 }
             }
+            // After the glyph, cut where the panel's rows are.
+            focus_outline_within(ui, &resp, &t, p.clip_rect());
             app.auto.add(&format!("{base}.{what}Key"), cr, &pr.name);
             if resp.clicked() {
                 match what {
@@ -449,7 +476,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                 // Constrain Proportions toggle, left of the values.
                 let lr = Rect::from_center_size(pos2(x - 12.0, cy), vec2(12.0, 12.0));
                 let resp = ui.interact(lr, egui::Id::unique(("props-link", uid)), Sense::click()).on_hover_text(tr("Constrain Proportions"));
-                icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
+                icons::paint(p, lr, Icon::Link, if linked { t.accent_text } else { t.text_faint });
                 app.auto.add(&format!("{base}.constrain"), lr, "Constrain Proportions");
                 if resp.clicked() && !app.ui.timeline.unlinked.remove(&uid) {
                     app.ui.timeline.unlinked.insert(uid);

@@ -18,7 +18,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, comp_id, f_p, fit, has_comp, int_p, str_p, uint_fit, uint_of, uint_p};
-use crate::render_queue::RunPlace;
+use crate::render_queue::{RunPlace, next_item_id};
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn can_add(s: &Session) -> std::result::Result<(), String> {
@@ -778,7 +778,7 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
     }
     let floor = s.queue_id_floor();
     let id = s.edit("Add to Render Queue", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1;
+        it.id = next_item_id(&proj.render_queue, floor);
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)
@@ -969,7 +969,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let floor = s.queue_id_floor();
     let id = s.edit("Duplicate Render Item", None, |proj, _| {
         let mut it = proj.render_queue[i].clone();
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1;
+        it.id = next_item_id(&proj.render_queue, floor);
         it.render = true;
         it.status = RenderStatus::Queued;
         it.started = None;
@@ -1169,7 +1169,7 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
     it.post_render = PostRenderAction::ImportAndReplace;
     let floor = s.queue_id_floor();
     let id = s.edit("Pre-render", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0).max(floor) + 1;
+        it.id = next_item_id(&proj.render_queue, floor);
         let id = it.id;
         proj.render_queue.push(it);
         Ok(id)

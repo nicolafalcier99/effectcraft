@@ -338,9 +338,13 @@ fn hold_keys(ctx: &egui::Context, waiting: Vec<KeyEvent>) {
 
 /// X, Y and Z held back by the frame's pass ([`crate::panels::viewer::axis_key_waits`]): after the
 /// panels, the viewer has started the layer drag this frame's pointer move may start, so a key
-/// that keeps that drag on an axis runs no shortcut and any other runs its shortcut now.
+/// that keeps that drag on an axis runs no shortcut and any other runs its shortcut now. A Delete
+/// or Backspace a panel took out of the input meanwhile is done: it deleted something there.
 pub fn handle_waiting_axis_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    if let Some(keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+    if let Some(mut keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+        keys.retain(|(key, mods, ..)| {
+            !matches!(key, egui::Key::Delete | egui::Key::Backspace) || mods.any() || ctx.input(|i| i.events.iter().any(|e| plain_press(e, *key)))
+        });
         handle_shortcuts_impl(app, ctx, Pass::Waiting(keys));
     }
 }
@@ -359,7 +363,7 @@ fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: &KeyEvent, f
     if !matches!(key, egui::Key::X | egui::Key::Y | egui::Key::Z) || mods.command || mods.ctrl || mods.alt {
         return false;
     }
-    if pressed && crate::panels::viewer::dragging_layers(app, ctx) {
+    if pressed && crate::panels::viewer::dragging_layers(app, ctx, key) {
         return true;
     }
     if frame_pass && crate::panels::viewer::axis_key_waits(app, ctx) {
@@ -415,6 +419,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         crate::panels::purge_confirm::close(app, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
+    } else if app.dialog == Some(crate::Dialog::CraftLinkImport) {
+        crate::panels::craft_link::close(app, ctx);
     } else {
         if app.dialog == Some(crate::Dialog::Settings)
             && let Some(p) = app.dialog_state.prefs_snapshot.take()
@@ -451,6 +457,10 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
     if app.dialog == Some(crate::Dialog::CommandPalette) {
         crate::panels::dialogs::close_palette(app, ctx);
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::CraftLinkImport) {
+        crate::panels::craft_link::close(app, ctx);
         return;
     }
     // Escape in Settings is Cancel: restore the settings from when it opened.
@@ -671,13 +681,17 @@ fn panel_owns_enter(kind: PanelKind) -> bool {
 /// when the event is only the tap's press or an unarmed release; otherwise Z runs as it goes
 /// down, as before, and a release is no shortcut.
 fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
-    if key != egui::Key::Z || (pressed && mods.any()) {
+    if key != egui::Key::Z {
         return false;
     }
     if !pressed {
         return !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false);
     }
-    if !crate::panels::viewer::navigate::z_taps(app) {
+    // Every press starts afresh: a tap armed by an earlier press whose release never reached here
+    // is over, so this press's release can't complete it and run the shortcut a second time.
+    ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    // (Cmd+Z and the like, a 2D comp or the default setting: no tap.)
+    if mods.any() || !crate::panels::viewer::navigate::z_taps(app) {
         return false;
     }
     if app.dialog.is_none() {
@@ -695,8 +709,7 @@ fn drop_stale_z_tap(ctx: &egui::Context) {
 }
 
 /// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs): the
-/// axis keys ([`axis_key_taken`]; `frame_pass`: the pass before the panels); Z with a modifier
-/// (Cmd+Z) is no tap, so its release won't pick the Zoom tool; F frames the selected layers in the
+/// axis keys ([`axis_key_taken`]; `frame_pass`: the pass before the panels); F frames the selected layers in the
 /// view under the pointer with the After Effects + Blender keys.
 fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, event: &KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
     let (key, mods, pressed, _, _) = *event;
@@ -705,9 +718,6 @@ fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, event: &KeyEvent, f
     }
     if !pressed {
         return false;
-    }
-    if key == egui::Key::Z && mods.any() {
-        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
     key == egui::Key::F && !mods.any() && app.dialog.is_none() && crate::panels::viewer::navigate::frame_under_pointer(app, ctx)
 }
@@ -763,7 +773,10 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
     }
     // A drag while Z is held navigates (After Effects + Blender keys): its release won't pick the
     // Zoom tool. A click doesn't count, a tap being a press and release with no drag between.
-    if ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.egui_wants_keyboard_input() {
+    // (The viewer's pointer too: its window hands only the keys to this one.)
+    let viewer = crate::panels::viewer::pointer_viewport(ctx);
+    let dragging = ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.input_for(viewer, |i| i.pointer.is_decidedly_dragging());
+    if dragging || crate::framework::widget_has_keyboard(ctx) {
         ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
     drop_stale_z_tap(ctx);

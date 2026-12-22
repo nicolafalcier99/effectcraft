@@ -602,7 +602,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.label(RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
             ui.add_space(18.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = ui.add(egui::Button::new(RichText::new(tr("  Delete  ")).color(Color32::WHITE)).fill(t.danger));
+                let r = ui.add(egui::Button::new(RichText::new(tr("  Delete  ")).color(t.on_danger)).fill(t.danger));
                 app.auto.add("dialog.deletePreset.delete", r.rect, "Delete");
                 if r.clicked() {
                     answer = Some(true);

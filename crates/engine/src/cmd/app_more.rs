@@ -40,7 +40,11 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let before_id = s.history.current_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
+    // The undo states `saved` holds are not in the history while `f` runs: the 3D views set
+    // aside for comps only they have must stay until it is back.
+    s.state.views3d_batches += 1;
     let r = f(s);
+    s.state.views3d_batches = s.state.views3d_batches.saturating_sub(1);
     let changed = !s.history.undo.is_empty();
     let interim_revision = s.ime_revision;
     s.history.undo = saved;
@@ -60,6 +64,10 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
                     let extra = s.history.undo.len() - levels;
                     s.history.undo.drain(..extra);
                 }
+                // The interim states the batch made are not in the history: a comp only they
+                // had can't come back.
+                let current = s.project.clone();
+                s.state.release_views3d(&s.history, &current);
             }
             Ok(())
         }
@@ -138,7 +146,11 @@ fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
         _ => s.prefs.recent_footage.first().cloned().ok_or_else(|| bad("file.importRecent", "no recent footage"))?,
     };
-    super::file::import(s, &json!({"paths": [path]}))
+    let mut q = json!({"paths": [path]});
+    if let Some(skip) = p.get("skipImported") {
+        q["skipImported"] = skip.clone();
+    }
+    super::file::import(s, &q)
 }
 
 fn has_recent_footage(s: &Session) -> std::result::Result<(), String> {
@@ -780,7 +792,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_history,
             history
         ),
-        cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
+        cmd!(
+            "file.importRecent",
+            "Import Recent Footage",
+            [],
+            None,
+            "{index? | path?, skipImported?: bool (as in file.import)}",
+            has_recent_footage,
+            import_recent
+        ),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(
             "anim.applyRecentPreset",

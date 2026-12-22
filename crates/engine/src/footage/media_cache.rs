@@ -3,9 +3,13 @@
 //!
 //! A summary is stored as `Peaks/<hash>_<bins>.ecpk` (raw little-endian `f32` quadruples
 //! `[min L, max L, min R, max R]` per bin), named by a hash of the footage path, its size and
-//! modification time, so an edited file is summarised again.
+//! modification time, so an edited file is summarised again. A Craft Link file does not change
+//! when its project is saved, so the project's size and time name its summary too.
 
 use std::path::{Path, PathBuf};
+
+use craft_link::Stamp;
+use craft_link::linkfile::{self, LinkFile};
 
 /// The peak file of footage `path` at `bins` bins per second in the media cache `folder`
 /// (`None` when the file can't be inspected).
@@ -13,17 +17,29 @@ pub fn peaks_path(folder: &Path, path: &str, bins: u32) -> Option<PathBuf> {
     peaks_path_with_origin(folder, path, bins, false)
 }
 
-/// A footage file's version on disk: its size and modification time.
+/// A footage file's version on disk: its size and modification time, and for a Craft Link file
+/// those of the project it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Source {
     len: u64,
     modified: Option<std::time::SystemTime>,
+    linked: Option<Stamp>,
 }
 
 /// The current version of footage `path` (`None` when the file can't be inspected).
 pub fn source(path: &str) -> Option<Source> {
     let meta = std::fs::metadata(path).ok()?;
-    Some(Source { len: meta.len(), modified: meta.modified().ok() })
+    Some(Source { len: meta.len(), modified: meta.modified().ok(), linked: linked_stamp(Path::new(path)) })
+}
+
+/// The stamp of the project the link file `file` points to (`None`: not a link file, or the
+/// project is not there).
+fn linked_stamp(file: &Path) -> Option<Stamp> {
+    if !linkfile::is_link_file(file) {
+        return None;
+    }
+    let project = LinkFile::read(file).ok()?.project_path(file);
+    project.is_file().then(|| linkfile::stamp_of(&project)).flatten()
 }
 
 /// Peak summaries follow the same audio clock as the conformed sound.
@@ -36,6 +52,9 @@ pub fn peaks_path_of(folder: &Path, path: &str, bins: u32, mpeg_picture_clock: b
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (path, source.len, source.modified).hash(&mut h);
+    if let Some(linked) = source.linked {
+        linked.hash(&mut h);
+    }
     if mpeg_picture_clock {
         "mpeg-picture-clock".hash(&mut h);
     }
@@ -69,6 +88,23 @@ pub fn store_peaks(file: &Path, peaks: &[[f32; 4]]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaks_of_a_link_follow_the_linked_project() {
+        let d = std::env::temp_dir().join(format!("ec-media-cache-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let project = d.join("film.fcproj");
+        std::fs::write(&project, b"one").unwrap();
+        let link = d.join("film - Sequence.craftlink");
+        LinkFile::new_for(craft_link::App::Filmcraft, &project, &link, "1", "Sequence").write(&link).unwrap();
+        let link = link.to_str().unwrap();
+        let before = peaks_path(&d, link, 200).unwrap();
+        // Another length: the stamp moves whatever the clock's resolution is.
+        std::fs::write(&project, b"saved again").unwrap();
+        assert_ne!(peaks_path(&d, link, 200).unwrap(), before, "a save in the other application");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn peaks_round_trip_and_follow_the_file() {
