@@ -15,6 +15,8 @@
 //! The files a project reads change without the project being saved: a picture replaced, a movie
 //! exported again, a linked FilmCraft project saved. [`Loaded::refresh_footage`] looks at them, at
 //! most once every [`FOOTAGE_CHECK_EVERY`], and lets go of what was made from a changed one.
+//! After each load it also reads the linked sequences once, as the window does when a project
+//! opens: one saved while the project was closed may have another size or length now.
 //! Nothing is written, and the stamp of the answers stays the project file's.
 
 use std::collections::HashMap;
@@ -49,6 +51,8 @@ pub struct Loaded {
     pub session: Session,
     /// What was last seen of the files the engine's own footage check leaves out.
     seen: Seen,
+    /// The linked sequences have not been read since the project was last loaded.
+    links_unread: bool,
 }
 
 /// The last look at a loaded project's files. The engine keeps the stamps of the footage files
@@ -89,9 +93,37 @@ impl Loaded {
     /// [`FOOTAGE_CHECK_EVERY`] ago: footage that changed is read again, and what was decoded and
     /// drawn from it is dropped, so the next render shows the files as they are now.
     pub fn refresh_footage(&mut self) {
+        // Here and not at the load: `open` only lists compositions and must not wait for
+        // FilmCraft's helper.
+        if std::mem::take(&mut self.links_unread) {
+            self.read_links();
+        }
         if self.seen.at.is_none_or(|at| at.elapsed() >= FOOTAGE_CHECK_EVERY) {
             self.look();
         }
+    }
+
+    /// Read the items of the link files again: the project file holds the size and length they
+    /// had when it was saved. An item that cannot be read keeps what it says.
+    fn read_links(&mut self) {
+        let session = &mut self.session;
+        let links: Vec<String> = session
+            .project
+            .items
+            .values()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Footage(f) if !f.missing && is_link_file(Path::new(&f.path)) => Some(f.path.clone()),
+                _ => None,
+            })
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        if let Err(e) = effectcraft_engine::footage_reload::reload_links(session, &links) {
+            log::warn!("Craft Link: a linked sequence could not be read again: {e}");
+        }
+        session.drain_events();
+        session.journal.clear();
     }
 
     /// The look of [`Loaded::refresh_footage`]. The first one of a file only remembers it.
@@ -314,7 +346,7 @@ impl ProjectCache {
             match attempt(&mut session, project) {
                 Ok(stamp) => {
                     self.refused = None;
-                    let mut loaded = Loaded { stamp, session, seen: Seen::default() };
+                    let mut loaded = Loaded { stamp, session, seen: Seen::default(), links_unread: true };
                     // The files as they are when the project is loaded.
                     loaded.look();
                     return Ok(Entry { path: project.to_path_buf(), loaded, gave_up: None });
@@ -405,6 +437,7 @@ fn reload(entry: &mut Entry, wait: Duration) {
         match attempt(&mut entry.loaded.session, &entry.path) {
             Ok(stamp) => {
                 entry.loaded.stamp = stamp;
+                entry.loaded.links_unread = true;
                 entry.gave_up = None;
                 // The files the new save names.
                 entry.loaded.look();
@@ -462,6 +495,62 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
+    }
+
+    /// Finds every linked sequence larger and longer than any project here saved it.
+    struct Longer;
+
+    impl effectcraft_engine::Importer for Longer {
+        fn probe(&self, path: &str) -> Result<effectcraft_engine::project::Footage, String> {
+            Ok(effectcraft_engine::project::Footage {
+                path: path.to_string(),
+                kind: effectcraft_engine::project::FootageKind::Video,
+                has_video: true,
+                width: 32,
+                height: 18,
+                frame_rate: effectcraft_engine::time::FrameRate::new(25, 1),
+                duration: effectcraft_engine::time::Tick::from_seconds_f64(2.0),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_linked_sequence_is_read_again_at_the_first_request_after_a_load() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::{Footage, FootageKind};
+        use effectcraft_engine::time::{FrameRate, Tick};
+        let dir = folder("links").canonicalize().unwrap();
+        let link = dir.join("cut.craftlink");
+        std::fs::write(&link, "{}").unwrap();
+        let path = dir.join("a.ecproj");
+        let mut s = Session::default();
+        let saved = Footage {
+            path: link.to_string_lossy().into_owned(),
+            kind: FootageKind::Video,
+            has_video: true,
+            width: 16,
+            height: 9,
+            frame_rate: FrameRate::new(25, 1),
+            duration: Tick::from_seconds_f64(1.0),
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut s.project).add_item("cut", Label::Red, None, ItemKind::Footage(saved));
+        s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+
+        let mut cache = ProjectCache::with_setup(|s| s.importer = Some(std::sync::Arc::new(Longer)));
+        let size = |loaded: &Loaded| {
+            loaded.session.project.items.values().find_map(|i| match &i.kind {
+                ItemKind::Footage(f) => Some((f.width, f.height, f.duration)),
+                _ => None,
+            })
+        };
+        let loaded = cache.get(&path).unwrap();
+        assert_eq!(size(loaded).map(|(w, ..)| w), Some(16), "loading alone asks nobody");
+        loaded.refresh_footage();
+        assert_eq!(size(loaded), Some((32, 18, Tick::from_seconds_f64(2.0))));
+        assert!(!loaded.session.is_dirty(), "the project is as saved");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

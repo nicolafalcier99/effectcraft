@@ -396,7 +396,12 @@ composition or sequence. To change it, open it in its own app (Edit Original) an
   was made without the picture meanwhile is not kept in the layer or disk cache. The preview does
   not wait. An export waits out the pause and asks once more, for picture and for sound; if that
   fails too, the item ends as Failed with the helper's reason, also when missing files are allowed
-  (a stopped render stops waiting at once). While a link does not open, the footage says why (FilmCraft was not found, has no
+  (a stopped render stops waiting at once, and the item ends as stopped). This holds for what an
+  expression's `sampleImage` reads too. The EffectCraft helper reads a linked sequence inside a
+  composition the same way: a frame or sound that would lack it is answered with `error` and the
+  reason, after the same short pause and second try, never sent as the composition's picture or as
+  silence. A link nested too deep (a link that contains itself) is not waited for or refused: the
+  innermost copy is left out. While a link does not open, the footage says why (FilmCraft was not found, has no
   Craft Link or refused the project) until an open succeeds. A damaged link file, a missing
   sequence or project, and two applications with different Craft Link versions are shown as the
   footage's problem; a linked project that is missing follows the missing-footage rule.
@@ -404,6 +409,8 @@ composition or sequence. To change it, open it in its own app (Edit Original) an
   EffectCraft. The item asks for frames under the project file's newest stamp, so its own frames
   follow a save; a new length or size arrives when the item is read again (on a save: see "See a
   change" above, not proven with the real applications yet).
+  The EffectCraft helper reads the linked sequences of a project once after loading it (at the
+  first frame or sound asked for), so the size and length saved in the `.ecproj` may be older.
   EffectCraft keeps at most 256 MiB of frames per linked sequence.
 - **Both apps must have Craft Link.** A build without it does not answer `hello`.
 - **Paths are local.** The helper opens the path it is given, on the same machine.
