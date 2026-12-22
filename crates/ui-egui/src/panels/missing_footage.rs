@@ -1,4 +1,4 @@
-//! A project opened while some of its footage cannot be found (a drive left unplugged, Nick 2026-12-16): once the
+//! A project opened while some of its footage cannot be found (a drive left unplugged): once the
 //! background footage check of the open is done, a window lists every footage item whose file is missing, with
 //! Reload (`footage.check` in the background: look again where the files were), Find in Folder…
 //! (`file.relinkFootage`) and Close. The footage watcher looks again by itself every few seconds, so plugging the

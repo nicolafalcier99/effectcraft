@@ -1,4 +1,4 @@
-//! A project opened while its drive is unplugged (Nick, 2026-12-16): a window lists the footage it cannot find, with
+//! A project opened while its drive is unplugged: a window lists the footage it cannot find, with
 //! Reload, Find in Folder… and Close. Plugging the drive back in brings the files back where they were, without a
 //! button, and the window closes; nothing in the project changes.
 

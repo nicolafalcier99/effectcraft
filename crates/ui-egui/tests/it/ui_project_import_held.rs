@@ -1,4 +1,4 @@
-//! Importing a file the project holds already makes no second copy (Nick, 2026-12-16): the Project panel opens the
+//! Importing a file the project holds already makes no second copy: the Project panel opens the
 //! folders holding it, selects it and scrolls to it, and Back puts the folders, selection and scroll back.
 
 use std::sync::Arc;
@@ -78,6 +78,38 @@ fn importing_a_held_file_shows_it_and_back_returns() {
     assert_eq!(h.state().session.state.project_selection, [main], "Back put the selection back");
     assert_eq!(h.state().ui.project_scroll, scroll, "Back put the scroll back");
     assert!(h.state().auto.find("project.back").is_none(), "Back goes once used");
+}
+
+/// Adding a held file to a composition shows it in the Project panel without moving the focus there, so the next
+/// Delete or Duplicate is still for the composition.
+#[test]
+fn adding_a_held_file_to_a_composition_keeps_the_focus() {
+    for params in [json!({"addToComp": true}), json!({"addToComp": true, "background": true}), json!({"newComp": true})] {
+        let (mut h, _, _, folder) = harness();
+        h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
+        let mut p = params.clone();
+        // with a new file too, a background import answers before its job is done
+        p["paths"] = json!(["/drop/a.png", "/drop/b.png"]);
+        let ctx = h.ctx.clone();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.import", p).unwrap();
+        h.run_steps(4);
+        // (not its row: a background job selects the file it adds, and the list follows that)
+        assert!(h.state().ui.project_open_folders.contains(&folder.0), "{params}: the premise: it is shown");
+        assert_eq!(h.state().ui.focused, effectcraft_ui_egui::dock::PanelKind::Timeline, "{params}");
+    }
+}
+
+#[test]
+fn import_recent_footage_shows_a_held_file_too() {
+    let (mut h, _, held, folder) = harness();
+    let n = h.state().session.project.items.len();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.importRecent", json!({"index": 0})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().session.project.items.len(), n, "no second copy");
+    assert!(h.state().ui.project_open_folders.contains(&folder.0), "its folder opened");
+    assert_eq!(h.state().session.state.project_selection, [held], "it is selected");
+    assert!(h.state().auto.find("project.back").is_some(), "Back returns");
 }
 
 #[test]

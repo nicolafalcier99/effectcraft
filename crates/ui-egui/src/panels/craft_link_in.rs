@@ -19,6 +19,9 @@
 //! panel = the Project panel only. Other files on the clipboard (a movie, a still) are left out
 //! and the status line says how many. A link file to one of THIS app's compositions (what Copy in
 //! the Project panel puts there) is left to the usual paste: it is not footage from FilmCraft.
+//! Dropped, it is left out with a note, which tells a composition of the open project from one of
+//! another EffectCraft project. Paste leaves the system clipboard alone behind a dialog, for
+//! agents and control requests, and in the frame of an in-app copy ([`paste_if_allowed`]).
 
 use std::path::{Path, PathBuf};
 
@@ -43,27 +46,67 @@ pub struct Place {
 /// footage (the composition is in a project already); the usual paste runs. A file that cannot be
 /// read is not one: the import says what is wrong with it.
 fn links_effectcraft(path: &Path) -> bool {
+    own_app_link(path).is_some()
+}
+
+/// The content of the link file at `path`, when it points at an EffectCraft composition.
+fn own_app_link(path: &Path) -> Option<Value> {
     use std::io::Read as _;
     // A pipe or a device named `x.craftlink` could block the frame: regular, small files only.
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
-        return false;
+        return None;
     }
-    let Ok(file) = std::fs::File::open(path) else { return false };
+    let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
-        return false;
-    }
-    serde_json::from_slice::<Value>(&bytes).ok().is_some_and(|v| v.get("app").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case("effectcraft")))
+    file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok().filter(|v| v.get("app").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case("effectcraft")))
 }
 
-/// Take the Craft Link files to EffectCraft compositions out of a drop; how many there were.
-pub fn take_own_links(paths: &mut Vec<String>) -> usize {
-    let before = paths.len();
+/// `path` with `.` and `..` worked out by name, as a link file's project path is read.
+fn by_name(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Whether `linked` (a link file's project) is the open project saved at `own`.
+fn is_open_project(linked: &Path, own: Option<&str>) -> bool {
+    let Some(own) = own.and_then(|p| std::path::absolute(p).ok()) else { return false };
+    let (linked, own) = (by_name(linked), by_name(&own));
+    // A link is a file from anywhere: a network path it names is not looked at.
+    let network = linked.to_string_lossy().starts_with(r"\\") || linked.to_string_lossy().starts_with("//");
+    linked == own || (!network && std::fs::canonicalize(&linked).ok().is_some_and(|l| std::fs::canonicalize(&own).ok() == Some(l)))
+}
+
+/// Take the Craft Link files to EffectCraft compositions out of a drop: how many point into the
+/// open project (saved at `own`), and the projects the others point into.
+pub fn take_own_links(paths: &mut Vec<String>, own: Option<&str>) -> (usize, Vec<String>) {
+    let (mut here, mut elsewhere) = (0, Vec::new());
     paths.retain(|p| {
         let p = Path::new(p);
-        !(crate::craft_link_clipboard::is_link_file(p) && links_effectcraft(p))
+        if !crate::craft_link_clipboard::is_link_file(p) {
+            return true;
+        }
+        let Some(link) = own_app_link(p) else { return true };
+        let project = link.get("project").and_then(Value::as_str).unwrap_or_default();
+        let project = p.parent().map_or_else(|| PathBuf::from(project), |dir| dir.join(project));
+        if is_open_project(&project, own) {
+            here += 1;
+        } else {
+            elsewhere.push(by_name(&project).to_string_lossy().into_owned());
+        }
+        false
     });
-    before - paths.len()
+    (here, elsewhere)
 }
 
 /// Whether `path` names a FilmCraft project (`.fcproj`, any case).
@@ -198,7 +241,8 @@ pub fn paste_ready(app: &EffectcraftApp) -> bool {
 
 /// [`paste_ready`] with the clipboard opened by `open` (when the stamp changed).
 pub fn paste_ready_with(app: &EffectcraftApp, open: impl FnOnce() -> Box<dyn FileClipboard>) -> bool {
-    if app.session.state.text_edit.is_some() {
+    // Behind an open dialog nothing is brought in.
+    if app.session.state.text_edit.is_some() || super::precomp::modal_open(app) {
         return false;
     }
     let Some(stamp) = app.hooks.clipboard_stamp.as_ref().map(|f| f()) else { return false };
@@ -210,6 +254,26 @@ pub fn paste_ready_with(app: &EffectcraftApp, open: impl FnOnce() -> Box<dyn Fil
     let ready = has_pasteable(&mut *open());
     PASTE_READY.with(|c| c.set(Some((stamp, ready))));
     ready
+}
+
+/// Set in the context while a control request runs Paste: the system clipboard is not read.
+pub(crate) fn in_app_only() -> egui::Id {
+    egui::Id::unique("craft-link-paste-in-app-only")
+}
+
+/// [`paste`] when this Paste may read the system clipboard at all (`open`ed only then). `None`
+/// while text is edited or a dialog is open, for an agent's request or input and a control
+/// request, and in the frame of an in-app copy, which the system clipboard does not hold yet.
+pub(crate) fn paste_if_allowed(app: &mut EffectcraftApp, ctx: &egui::Context, open: impl FnOnce() -> Box<dyn FileClipboard>) -> Option<Result<Value, String>> {
+    if app.session.state.text_edit.is_some()
+        || app.session.command_gate.is_some()
+        || ctx.data(|d| d.get_temp::<bool>(in_app_only())).unwrap_or(false)
+        || app.clipboard_copy_frame == Some(ctx.cumulative_frame_nr())
+        || super::precomp::modal_open(app)
+    {
+        return None;
+    }
+    paste(app, ctx, &mut *open())
 }
 
 /// Edit ▸ Paste with Craft Link files or FilmCraft projects on `clipboard` (see the module's
@@ -372,10 +436,69 @@ mod tests {
         assert!(paste(&mut app, &ctx, &mut c).is_none());
         // Dropped, it is taken out of the drop; the FilmCraft link and other files stay.
         let mut dropped = vec![own.to_string_lossy().into_owned(), film.to_string_lossy().into_owned(), "/a/clip.mov".to_string()];
-        assert_eq!(take_own_links(&mut dropped), 1);
+        let project = dir.parent().expect("the temporary folder").join("Graphics.ecproj");
+        assert_eq!(take_own_links(&mut dropped, project.to_str()), (1, vec![]));
         assert_eq!(dropped.len(), 2);
         assert!(!dropped.iter().any(|p| p.contains("Graphics - Intro")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_into_another_project_is_told_apart_from_one_into_the_open_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("Other - Intro.craftlink");
+        std::fs::write(&link, r#"{"craftLink":1,"app":"effectcraft","project":"Other.ecproj","target":"12","name":"Intro"}"#).unwrap();
+        let link = link.to_string_lossy().into_owned();
+        let own = dir.path().join("Mine.ecproj");
+        for own in [None, own.to_str()] {
+            let mut dropped = vec![link.clone()];
+            let (here, elsewhere) = take_own_links(&mut dropped, own);
+            assert_eq!(here, 0, "not in the open project");
+            assert!(matches!(elsewhere.as_slice(), [one] if one.ends_with("Other.ecproj")), "{elsewhere:?}");
+            assert!(dropped.is_empty());
+        }
+        assert_eq!(take_own_links(&mut vec![link], dir.path().join("Other.ecproj").to_str()), (1, vec![]));
+    }
+
+    #[test]
+    fn paste_keeps_off_the_system_clipboard_when_it_may_not_read_it() {
+        let (mut app, _) = app_with_comp();
+        let ctx = egui::Context::default();
+        let unread = || -> Box<dyn FileClipboard> { panic!("the clipboard was read") };
+
+        app.clipboard_copy_frame = Some(ctx.cumulative_frame_nr());
+        assert!(paste_if_allowed(&mut app, &ctx, unread).is_none(), "a copy of this frame is not on the clipboard yet");
+        app.clipboard_copy_frame = None;
+
+        app.session.command_gate = Some(std::sync::Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &Value| Ok(())));
+        assert!(paste_if_allowed(&mut app, &ctx, unread).is_none(), "an agent's paste");
+        app.session.command_gate = None;
+
+        ctx.data_mut(|d| d.insert_temp(in_app_only(), true));
+        assert!(paste_if_allowed(&mut app, &ctx, unread).is_none(), "a control request");
+        ctx.data_mut(|d| d.remove_temp::<bool>(in_app_only()));
+
+        app.hooks.clipboard_stamp = Some(Box::new(|| 7_000));
+        app.dialog = Some(crate::Dialog::CraftLinkImport);
+        assert!(paste_if_allowed(&mut app, &ctx, unread).is_none(), "a dialog is open");
+        assert!(!paste_ready_with(&app, unread), "nor is Paste offered behind it");
+        app.dialog = None;
+
+        let fc = || -> Box<dyn FileClipboard> { Box::new(clip(&["/m/Edit.fcproj"])) };
+        assert!(paste_if_allowed(&mut app, &ctx, fc).is_some(), "the premise: otherwise the project is brought in");
+    }
+
+    #[test]
+    fn an_agent_is_not_shown_the_sequences_of_a_project_outside_its_folders() {
+        let (mut app, _) = app_with_comp();
+        let ctx = egui::Context::default();
+        app.session.command_gate = Some(std::sync::Arc::new(
+            |_: &mut effectcraft_engine::Session, id: &str, _: &Value| {
+                if id == "link.listTargets" { Err("outside the agent's folders".to_string()) } else { Ok(()) }
+            },
+        ));
+        assert!(crate::menus::invoke(&mut app, &ctx, "link.importSequence", json!({"project": "/m/Edit.fcproj"})).is_err());
+        assert!(app.dialog.is_none(), "no dialog lists it");
     }
 
     #[test]

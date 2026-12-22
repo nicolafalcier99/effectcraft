@@ -380,8 +380,12 @@ fn execute_command(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, 
     {
         execute_engine(app, id, params)
     } else if id == "edit.paste" {
+        // A control request pastes what was copied in the app, never the user's system clipboard.
         let clipboard = app.hooks.clipboard_svg.take();
+        let in_app_only = crate::panels::craft_link_in::in_app_only();
+        ctx.data_mut(|d| d.insert_temp(in_app_only, true));
         let result = crate::menus::invoke(app, ctx, id, params).map(script_outcome);
+        ctx.data_mut(|d| d.remove_temp::<bool>(in_app_only));
         app.hooks.clipboard_svg = clipboard;
         result
     } else {

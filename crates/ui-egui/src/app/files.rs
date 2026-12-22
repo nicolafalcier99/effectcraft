@@ -14,7 +14,7 @@ impl EffectcraftApp {
     /// project held already. The import itself selects the files it adds, so this is the Project panel as it was
     /// before it. `None` for a command that imports nothing.
     pub(crate) fn held_back_point(&self, command: &str) -> Option<crate::state::ProjectBack> {
-        matches!(command, "file.import" | "file.importMultiple" | "mediaBrowser.import").then(|| crate::panels::project::back_point(self))
+        matches!(command, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import").then(|| crate::panels::project::back_point(self))
     }
 
     /// Command `command` ran with `result`: show the files an import found in the project already, Back returning to
