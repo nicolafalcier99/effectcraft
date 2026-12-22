@@ -218,6 +218,80 @@ pub trait FootageSource: Send + Sync {
     }
 }
 
+thread_local! {
+    /// The last read on this thread that failed in a way that can pass ([`note_link_failure`]).
+    static LINK_FAILURE: std::cell::RefCell<Option<LinkFailure>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Why a read of linked footage failed, and how long until it is worth asking again.
+struct LinkFailure {
+    why: String,
+    wait: std::time::Duration,
+}
+
+/// A [`FootageSource`] notes that the read it is answering (on this thread) of linked footage (a
+/// `.craftlink` file) failed in a way that can pass: the other application did not answer. An
+/// export then waits `wait` and asks again ([`LinkedReads`]).
+pub fn note_link_failure(why: &str, wait: std::time::Duration) {
+    LINK_FAILURE.set(Some(LinkFailure { why: why.to_string(), wait }));
+}
+
+/// An export's rule for linked footage, whether or not it may render without missing files: a
+/// read that failed in a way that can pass is asked once more after the pause, and one that fails
+/// again fails the export. A preview has none: it neither waits nor fails.
+#[derive(Clone, Copy)]
+pub struct LinkedReads<'a> {
+    /// The export's first failure.
+    pub failure: &'a std::sync::OnceLock<String>,
+    /// Set when the export is to stop: a waiting read gives up at once.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+impl LinkedReads<'_> {
+    /// Whether the export was asked to stop.
+    pub fn stopped(&self) -> bool {
+        self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    /// `read`, a read of the footage at `path`, under this rule. `called_off`: the render's own
+    /// reads were called off.
+    pub fn read<R>(&self, path: &str, called_off: impl Fn() -> bool, read: impl Fn() -> Option<R>) -> Option<R> {
+        LINK_FAILURE.take();
+        let out = read();
+        if out.is_some() {
+            return out;
+        }
+        let Some(first) = LINK_FAILURE.take() else { return out };
+        // (the export fails already: no more waiting)
+        if self.failure.get().is_some() || !self.pause(first.wait, &called_off) {
+            return None;
+        }
+        let out = read();
+        if out.is_none()
+            && let Some(again) = LINK_FAILURE.take()
+        {
+            self.failure.get_or_init(|| format!("Could not read the linked footage {path}: {}", again.why));
+        }
+        out
+    }
+
+    /// Wait `wait`; `false` when the export stops meanwhile.
+    fn pause(&self, wait: std::time::Duration, called_off: &impl Fn() -> bool) -> bool {
+        // (a web page's thread cannot sleep, and it starts no helper)
+        if cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        loop {
+            if self.stopped() || called_off() {
+                return false;
+            }
+            let Some(left) = wait.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else { return true };
+            std::thread::sleep(left.min(std::time::Duration::from_millis(20)));
+        }
+    }
+}
+
 /// A known offline source, without filesystem access while painting or querying.
 fn missing_problem(f: &Footage, remedy: &str) -> Option<String> {
     (f.missing && !f.path.is_empty() && f.kind != effectcraft_project::FootageKind::Data).then(|| format!("Missing footage: {}. {remedy}", f.path))

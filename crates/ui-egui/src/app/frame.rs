@@ -927,8 +927,14 @@ impl EffectcraftApp {
         use effectcraft_link::watch;
         use effectcraft_project::ItemKind;
         let epoch = self.session.script_ui.project_epoch;
-        let epoch_seen = egui::Id::unique("craft-link-project-epoch");
-        let opened = ctx.data(|d| d.get_temp::<u64>(epoch_seen)) != Some(epoch);
+        let work = self.link_watcher.get_or_insert_with(Default::default);
+        let opened = work.epoch != Some(epoch);
+        if opened {
+            // Another project: what was being read for the last one is nobody's.
+            (work.epoch, work.answers, work.retry) = (Some(epoch), None, Default::default());
+            work.queue.clear();
+        }
+        work.wake = Some(ctx.clone());
         // Which link files are watched follows the project, not the frame.
         if opened || self.link_watch_revision != Some(self.session.revision) {
             self.link_watch_revision = Some(self.session.revision);
@@ -941,32 +947,32 @@ impl EffectcraftApp {
                 }
             }
             if opened {
-                ctx.data_mut(|d| d.insert_temp(epoch_seen, epoch));
-                if !links.is_empty() {
-                    if let Err(e) = self.session.without_gate(|s| effectcraft_engine::footage_reload::reload_links(s, &links)) {
-                        self.ui.status = e.to_string();
-                    }
-                    ctx.request_repaint();
-                }
+                // Saved while this application was closed: read once, away from this thread.
+                work.queue.extend(links.iter().cloned());
             }
-            if self.link_watcher.is_none() && !links.is_empty() {
+            if work.watcher.is_none() && !links.is_empty() {
                 let wake = ctx.clone();
-                self.link_watcher = watch::Watcher::start(move || wake.request_repaint());
+                work.watcher = watch::Watcher::start(move || wake.request_repaint());
             }
-            if let Some(watcher) = &mut self.link_watcher {
+            if let Some(watcher) = &mut work.watcher {
                 watcher.set_watched(links);
             }
         }
-        let Some(watcher) = &mut self.link_watcher else { return };
-        watcher.set_focused(self.focused);
-        let saved = watcher.take();
+        let saved = match &mut work.watcher {
+            Some(watcher) => {
+                watcher.set_focused(self.focused);
+                watcher.take()
+            }
+            None => Vec::new(),
+        };
         if !saved.is_empty() {
             self.reload_saved_links(&saved);
         }
+        self.poll_link_reads();
     }
 
-    /// The link files `saved` whose project was saved: read their items again, and let go of the
-    /// old pictures of every one, read or not.
+    /// The link files `saved` whose project was saved: let go of the old pictures of every one at
+    /// once, and have their items (no other footage) read again.
     #[cfg(not(target_arch = "wasm32"))]
     fn reload_saved_links(&mut self, saved: &[String]) {
         // The media pool notes a linked frame as read from the LINK file (`media/src/pool.rs`
@@ -976,31 +982,95 @@ impl EffectcraftApp {
             Some(dc) => dc.drop_files(saved.iter().map(String::as_str)),
             None => self.session.pending_disk_drops.extend(saved.iter().cloned()),
         }
-        // The engine reloads a footage file whose stamp is not the one it remembers
-        // (`footage_reload::apply_stamps`); a stamp no file has makes it reload these items.
+        effectcraft_engine::footage_reload::forget_links(&mut self.session, saved);
+        let work = self.link_watcher.get_or_insert_with(Default::default);
         for path in saved {
-            self.session.footage_stamps.insert(path.clone(), (0, 0));
+            work.retry.forget(path);
+            work.queue.insert(path.clone());
         }
-        // (The app's own reload, not an agent's request: an agent's gate doesn't apply.)
-        if let Err(e) = self.session.without_gate(|s| s.execute("footage.reloadChanged", serde_json::json!({}))) {
-            self.ui.status = e.to_string();
-        }
-        // What was read again was forgotten with it and is in `reloaded_paths`. The others
-        // (FilmCraft is still writing, or its helper did not answer) keep their size and length,
-        // but pictures of the old save still go.
-        let missed: Vec<String> = {
-            let done = self.session.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner());
-            saved.iter().filter(|p| !done.contains(*p)).cloned().collect()
-        };
-        if !missed.is_empty() {
-            for path in &missed {
-                self.session.footage.forget(path);
+        self.start_link_reads();
+    }
+
+    /// Take what the worker has read, queue what is due again, and start the next reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_link_reads(&mut self) {
+        use effectcraft_engine::footage_reload;
+        use effectcraft_project::ItemKind;
+        use std::sync::mpsc::TryRecvError;
+        let now = std::time::Instant::now();
+        // Pictures asked for that the helper did not answer: their items are asked about again.
+        let unanswered = effectcraft_link::footage::take_unanswered();
+        let Some(work) = &mut self.link_watcher else { return };
+        if !unanswered.is_empty() {
+            for item in self.session.project.items.values() {
+                if let ItemKind::Footage(f) = &item.kind
+                    && effectcraft_link::watch::is_link_path(&f.path)
+                    && effectcraft_link::watch::project_of(std::path::Path::new(&f.path)).is_some_and(|p| unanswered.contains(&p))
+                {
+                    work.retry.failed(&f.path, now);
+                }
             }
-            self.session.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // (The purge below then refreshes these clips' waveforms and keeps the others.)
-            self.session.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner()).extend(missed);
-            self.session.layer_cache.clear();
-            self.session.events.push(effectcraft_engine::Event::PurgeCaches);
+        }
+        while let Some(answers) = &work.answers {
+            let answer = match answers.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    work.answers = None;
+                    break;
+                }
+            };
+            let path = answer.path.clone();
+            match footage_reload::apply_link(&mut self.session, answer) {
+                Ok(Some(changed)) => {
+                    // A link that answers again: ask for its pictures anew, once.
+                    if work.retry.done(&path) && !changed {
+                        footage_reload::forget_links(&mut self.session, std::slice::from_ref(&path));
+                    }
+                }
+                Ok(None) => work.retry.failed(&path, now),
+                Err(e) => self.ui.status = e.to_string(),
+            }
+        }
+        work.queue.extend(work.retry.take_due(now));
+        if let (Some(wait), Some(wake)) = (work.retry.next_in(now), &work.wake) {
+            wake.request_repaint_after(wait);
+        }
+        self.start_link_reads();
+    }
+
+    /// Read the queued link files on a worker, one batch at a time (the helper answers one
+    /// request at a time).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_link_reads(&mut self) {
+        let Some(work) = &mut self.link_watcher else { return };
+        if work.answers.is_some() || work.queue.is_empty() {
+            return;
+        }
+        let Some(importer) = self.session.importer.clone() else {
+            work.queue.clear();
+            return;
+        };
+        let reads = effectcraft_engine::footage_reload::link_reads(&self.session, &work.queue);
+        work.queue.clear();
+        if reads.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = work.wake.clone();
+        let spawned = std::thread::Builder::new().name("craft-link-read".into()).spawn(move || {
+            for read in reads {
+                if tx.send(read.read(&*importer)).is_err() {
+                    return;
+                }
+                if let Some(wake) = &wake {
+                    wake.request_repaint();
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => work.answers = Some(rx),
+            Err(e) => self.ui.status = format!("Craft Link: cannot read the linked footage: {e}"),
         }
     }
 
@@ -1421,9 +1491,19 @@ mod tests {
             Some(ItemKind::Footage(f)) => f.width,
             _ => 0,
         };
+        // Until the worker is done.
+        let read = |app: &mut EffectcraftApp| {
+            let t0 = std::time::Instant::now();
+            while app.link_watcher.as_ref().is_some_and(|w| w.answers.is_some() || !w.queue.is_empty()) {
+                assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the worker reads within 10 s");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_link_reads();
+            }
+        };
         app.reload_saved_links(&paths);
         let gone = forgot.0.lock().unwrap().clone();
-        assert!(paths.iter().all(|p| gone.contains(p)), "both lose their old pictures: {gone:?}");
+        assert!(paths.iter().all(|p| gone.contains(p)), "both lose their old pictures at once: {gone:?}");
+        read(&mut app);
         assert_eq!((width(&app, 0), width(&app, 1)), (32, 16), "the unreadable one keeps its size");
 
         // As the project says after a save this application did not see.
@@ -1432,8 +1512,55 @@ mod tests {
         }
         app.session.mark_saved();
         app.tick_craft_links(&egui::Context::default());
+        read(&mut app);
         assert_eq!(width(&app, 0), 32, "read on the first look after the project opened");
         assert!(!app.session.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FilmCraft save reads the saved link's item again, also with Reload Footage Changed on
+    /// Disk set to Off, and no other footage.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_saved_link_reads_no_other_footage() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_project::{Footage, FootageKind, ItemKind};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Probes(Mutex<Vec<String>>);
+        impl effectcraft_engine::Importer for Probes {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                self.0.lock().unwrap().push(path.to_string());
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 32, height: 18, has_video: true, ..Default::default() })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("ec-ui-craft-links-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let probes = Arc::new(Probes::default());
+        let mut session = effectcraft_engine::Session { importer: Some(probes.clone()), ..Default::default() };
+        session.prefs.import.auto_reload_footage = "off".into();
+        let mut paths = Vec::new();
+        for name in ["cut.craftlink", "clip.mov"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"one").unwrap();
+            let path = file.to_string_lossy().into_owned();
+            let footage = Footage { path: path.clone(), kind: FootageKind::Video, width: 16, height: 9, has_video: true, ..Default::default() };
+            Arc::make_mut(&mut session.project).add_item(name, Label::Red, None, ItemKind::Footage(footage));
+            // As seen before the file below changed.
+            session.footage_stamps.insert(path.clone(), (1, 1));
+            paths.push(path);
+        }
+        let mut app = EffectcraftApp::new(session);
+        app.reload_saved_links(&paths[..1]);
+        let t0 = std::time::Instant::now();
+        while app.link_watcher.as_ref().is_some_and(|w| w.answers.is_some()) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the worker reads within 10 s");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.poll_link_reads();
+        }
+        assert_eq!(*probes.0.lock().unwrap(), paths[..1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

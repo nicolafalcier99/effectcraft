@@ -914,6 +914,9 @@ struct Inner {
     /// deadlocking.
     #[cfg(test)]
     hold: Mutex<Option<Hold>>,
+    /// Answers every movie or audio open in place of the file's reader (tests).
+    #[cfg(test)]
+    open_gate: Mutex<Option<OpenGate>>,
     /// Settings ▸ Disk ▸ Conformed Audio Folder: decoded audio tracks written once per file and
     /// rate, read back instead of decoding again (`None` = off).
     conform: Mutex<Option<std::path::PathBuf>>,
@@ -925,6 +928,10 @@ struct Inner {
 /// [`Inner::gate`].
 #[cfg(test)]
 type Gate = Arc<dyn Fn() -> Option<Result<Image>> + Send + Sync>;
+
+/// [`Inner::open_gate`].
+#[cfg(test)]
+type OpenGate = Arc<dyn Fn() -> Result<MediaSource> + Send + Sync>;
 
 /// The hook in [`Inner`]'s `hold` (tests).
 #[cfg(test)]
@@ -1090,6 +1097,8 @@ impl MediaPool {
                 gate: Mutex::default(),
                 #[cfg(test)]
                 hold: Mutex::default(),
+                #[cfg(test)]
+                open_gate: Mutex::default(),
                 opened: AtomicU64::new(0),
                 conform: Mutex::default(),
                 aux_footage: Mutex::default(),
@@ -1229,6 +1238,10 @@ impl MediaPool {
         }
         match Inner::frame_px(&self.inner, footage, t, true, size, float, true, None, None) {
             Ok(Pixels::Q8(f)) => Some(f),
+            Err(MediaError::Io(why)) => {
+                link_failed(&footage.path, &why);
+                None
+            }
             _ => None,
         }
     }
@@ -1244,6 +1257,9 @@ impl MediaPool {
             Err(MediaError::Cancelled) => None,
             // (a movie's failure is logged once per file and clock, when it is recorded)
             Err(e) => {
+                if let MediaError::Io(why) = &e {
+                    link_failed(&footage.path, why);
+                }
                 if !lock(&self.inner.sources).findings.problems[usize::from(footage.mpeg_picture_clock)].contains_key(footage.path.as_str()) {
                     log::warn!("media: frame of {} at {:?}: {e}", footage.path, t);
                 }
@@ -1358,9 +1374,10 @@ impl MediaPool {
             // stall, and every footage's frames and problems wait for the lock `forget` takes. Put
             // in place even when the path was forgotten meanwhile, as on main: it is the sound of
             // the file it is named after.
-            let written = written.and_then(|()| {
+            let written = written.and_then(|current| {
                 pool.inner.hold();
-                std::fs::rename(&tmp, &file)
+                // (sound of an older save of a linked project is not kept under the newer one's name)
+                if current { std::fs::rename(&tmp, &file) } else { std::fs::remove_file(&tmp) }
             });
             // A failed decode leaves no file: one written silent would keep the footage silent
             // in every later session (#324).
@@ -1374,7 +1391,8 @@ impl MediaPool {
             // kept only while the slot is still the path's (`Findings::conform_failed`).
             let mut sources = lock(&pool.inner.sources);
             sources.conforming.remove(&file);
-            if written.is_err()
+            // (a helper that did not answer says nothing about the sound: conformed later)
+            if written.as_ref().is_err_and(|e| !(effectcraft_link::watch::is_link_path(&path) && e.to_string().starts_with(IO_ERROR)))
                 && let Some(findings) = sources.findings_of(&path, &slot)
             {
                 findings.conform_failed.insert(file, path);
@@ -1388,21 +1406,26 @@ impl MediaPool {
     /// Write `frames` sample frames of the audio of `opened` (a footage's source, `None` when it
     /// can't be opened) at `rate` to `path` (raw interleaved stereo `f32`) a chunk at a time: the
     /// whole track was held in memory before it was written. Fails when there is no source or any
-    /// chunk doesn't decode.
+    /// chunk doesn't decode. `false`: a linked project's helper answered from an older save than
+    /// the one on disk, so what was written is not this file's sound.
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_conformed(opened: Option<Opened>, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<()> {
+    fn write_conformed(opened: Option<Opened>, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<bool> {
         use std::io::Write;
         let opened = opened.ok_or_else(|| std::io::Error::other("the file can't be opened"))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
         let mut at = 0usize;
+        let _ = effectcraft_link::footage::take_stale();
         while at < frames {
             let n = (frames - at).min(1 << 16);
             for v in Self::read_audio(opened.clone(), sample_time(at, rate), n, rate).map_err(std::io::Error::other)? {
                 out.write_all(&v.to_le_bytes())?;
             }
+            if effectcraft_link::footage::take_stale() {
+                return Ok(false);
+            }
             at += n;
         }
-        out.flush()
+        out.flush().map(|()| true)
     }
 
     /// `frames` stereo sample frames of `footage`'s audio starting at source time `start`, at
@@ -1419,6 +1442,15 @@ impl MediaPool {
     /// [`MediaPool::audio_samples`], failing where the decoder can't open or read the source
     /// instead of answering silence, so a caller can tell silent audio from a failed read.
     pub fn try_audio_samples(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
+        self.read_samples(footage, start, frames, rate).inspect_err(|e| {
+            if let Some(why) = e.strip_prefix(IO_ERROR) {
+                link_failed(&footage.path, why);
+            }
+        })
+    }
+
+    /// [`MediaPool::try_audio_samples`], from the conformed file or the decoder.
+    fn read_samples(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         if !footage.has_audio || footage.missing || rate == 0 || frames == 0 {
             return Ok(vec![0.0; frames * 2]);
         }
@@ -1432,12 +1464,12 @@ impl MediaPool {
                 // was saved over the one it was conformed from (same size and time, so the same
                 // name) plays none of it: the source is checked first, once per open, as the frames are.
                 let path: Arc<str> = footage.path.as_str().into();
-                let (opened, opened_as, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
+                let (opened, opened_as, transient) = self.inner.opened(&path, footage.mpeg_picture_clock);
                 if opened.is_none() {
                     // A failed open is an error here, as without a conform (`try_decode_audio`):
                     // answering silence would let a waveform store it as the file's sound
                     // instead of retrying. Playback's `audio_samples` still answers silence.
-                    return Err("the file can't be opened".into());
+                    return Err(self.inner.audio_not_open(&path, transient, footage.mpeg_picture_clock));
                 }
                 // The conform is named after the file now at the path, but the pool may
                 // still hold the decoder of the file it replaced: that decoder is what a
@@ -1468,8 +1500,14 @@ impl MediaPool {
     /// footage not at the mix rate stuttered in previews and exports (#274).
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
-        let (opened, _, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
-        Self::read_audio(opened.ok_or("the file can't be opened")?, start, frames, rate)
+        let (opened, _, transient) = self.inner.opened(&path, footage.mpeg_picture_clock);
+        let opened = opened.ok_or_else(|| self.inner.audio_not_open(&path, transient, footage.mpeg_picture_clock))?;
+        let _ = effectcraft_link::footage::take_stale();
+        let samples = Self::read_audio(opened, start, frames, rate);
+        if effectcraft_link::footage::take_stale() {
+            reads::note_incomplete();
+        }
+        samples
     }
 
     /// [`MediaPool::try_decode_audio`] from the source `opened`.
@@ -1635,12 +1673,25 @@ impl Inner {
         // whole; in-memory files (`add_bytes`) and wasm32 builds open from bytes.
         let in_memory = lock(&self.files).contains_key(&**path);
         let file = std::path::Path::new(&**path);
+        #[cfg(test)]
+        let gate = lock(&self.open_gate).clone();
+        // (a gate stands in for the reader: a test's link file never starts a real helper)
+        #[cfg(test)]
+        let in_memory = in_memory || gate.is_some();
         let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
         let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, &mut timing) };
         let in_place = in_place.map(|(src, stamp)| {
             let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
             (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
         });
+        #[cfg(test)]
+        let in_place = match gate {
+            Some(gate) => {
+                let stamp = std::fs::metadata(file).map_or(FileStamp::Missing, |m| FileStamp::of_metadata(&m));
+                Some((gate().map(|src| Opened::new(src, None, None)), ReadFile::new(path.clone(), stamp)))
+            }
+            None => in_place,
+        };
         let (opened, read) = in_place.unwrap_or_else(|| {
             let (bytes, read) = self.read_file(path);
             let opened = bytes.and_then(|bytes| {
@@ -1679,10 +1730,39 @@ impl Inner {
     /// decoder problems and are left to the missing-footage handling.
     fn note_problem(&self, path: &Arc<str>, slot: &SourceSlot, work: Work, mpeg_picture_clock: bool, codec: &str, e: &MediaError) {
         // A decode called off for a newer frame (#329) says nothing about the file either.
+        // A link that does not open says why all the same (FilmCraft is missing or refuses the
+        // project), until an open succeeds; it stays one to try again.
+        if let MediaError::Io(why) = e
+            && matches!(work, Work::Open)
+            && effectcraft_link::watch::is_link_path(path)
+        {
+            self.remember_problem(path, slot, work, mpeg_picture_clock, why.clone());
+            return;
+        }
         if matches!(e, MediaError::Io(_) | MediaError::Cancelled) {
             return;
         }
         self.remember_problem(path, slot, work, mpeg_picture_clock, describe_problem(codec, e));
+    }
+
+    /// Why a picture of `path`, which did not open, cannot be made. For a link: the reason its
+    /// open gave, and an I/O error only while the open is one to try again.
+    fn not_open(&self, path: &str, transient: bool, mpeg_picture_clock: bool) -> MediaError {
+        let why = effectcraft_link::watch::is_link_path(path).then(|| lock(&self.sources).findings.problem(path, mpeg_picture_clock)).flatten();
+        match why {
+            Some(why) if transient => MediaError::Io(why),
+            Some(why) => MediaError::Decode(why),
+            None => MediaError::Io(format!("{path}: cannot open")),
+        }
+    }
+
+    /// [`Inner::not_open`] for sound.
+    fn audio_not_open(&self, path: &str, transient: bool, mpeg_picture_clock: bool) -> String {
+        match self.not_open(path, transient, mpeg_picture_clock) {
+            e @ MediaError::Io(_) if effectcraft_link::watch::is_link_path(path) => e.to_string(),
+            MediaError::Decode(why) => why,
+            _ => "the file can't be opened".into(),
+        }
     }
 
     /// [`Inner::note_problem`] with the reason already worded (a saved MPEG picture clock the
@@ -2288,8 +2368,8 @@ impl Inner {
             }
             Some(mt) => {
                 let slot = source.cloned().unwrap_or_else(|| lock(&self.sources).slot(path));
-                let (opened, _, _) = self.opened_in(path, &slot, footage.mpeg_picture_clock);
-                let Opened { src, turn, .. } = opened.ok_or_else(|| MediaError::Io(format!("{path}: cannot open")))?;
+                let (opened, _, transient) = self.opened_in(path, &slot, footage.mpeg_picture_clock);
+                let Opened { src, turn, .. } = opened.ok_or_else(|| self.not_open(path, transient, footage.mpeg_picture_clock))?;
                 // A movie shown turned a quarter (a phone held upright): the footage's size and
                 // the render's are the turned picture's, the decoded frame's are the file's.
                 let side = |(w, h): (u32, u32)| if crate::probe::swaps_sides(turn) { (h, w) } else { (w, h) };
@@ -2301,8 +2381,12 @@ impl Inner {
                 } else {
                     1.0
                 };
+                let _ = effectcraft_link::footage::take_stale();
                 let vf =
                     src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
+                if effectcraft_link::footage::take_stale() {
+                    reads::note_incomplete();
+                }
                 if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
                     // (8-bit levels of the float frame at that size, to the bit, #4782)
                     if loc.key.q8
@@ -2490,7 +2574,7 @@ impl FootageSource for MediaPool {
                 })
                 .map(ToString::to_string);
         }
-        if footage.kind != FootageKind::Video {
+        if footage.kind != FootageKind::Video && !effectcraft_link::watch::is_link_path(&footage.path) {
             return None;
         }
         lock(&self.inner.sources).findings.problem(&footage.path, footage.mpeg_picture_clock)
@@ -2635,6 +2719,26 @@ fn read_stereo(src: &MediaSource, order: &Order, s0: i64, frames: usize, rate: u
     Ok(out)
 }
 
+/// How [`MediaError::Io`] (and the readers' own I/O error) begins as text.
+const IO_ERROR: &str = "I/O error: ";
+
+/// A read of the footage at `path` failed with an I/O error. For a link whose files are there
+/// that can pass: the helper did not answer. What is made without it is kept nowhere, and an
+/// export waits and asks again. A linked project that is missing is missing footage.
+fn link_failed(path: &str, why: &str) {
+    if !effectcraft_link::watch::is_link_path(path) {
+        return;
+    }
+    let file = std::path::Path::new(path);
+    if !matches!(effectcraft_link::watch::link_stamp(file), Some((_, Some(_)))) {
+        return;
+    }
+    reads::note_partial();
+    let pause = effectcraft_link::watch::project_of(file).and_then(|project| effectcraft_link::footage::pause_left(&project));
+    let wait = pause.unwrap_or(std::time::Duration::from_millis(200)).saturating_add(std::time::Duration::from_millis(50));
+    effectcraft_render::note_link_failure(why, wait);
+}
+
 /// A `.craftlink` file shows a project of the other application, which is saved with the link
 /// file left as it was: what is made of the link read that project too, so it is noted with its
 /// identity (see [`crate::reads`]), and a disk cache entry made before a save is not used after it.
@@ -2691,6 +2795,150 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A linked sequence as FilmCraft's helper may answer: its first `silent` pictures are not
+    /// answered, and with `older` every answer is of another save than the project's.
+    struct Linked {
+        info: craft_media_source::MediaInfo,
+        silent: AtomicU64,
+        older: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    }
+
+    impl Linked {
+        fn answer(&self) {
+            if let Some((project, other)) = &self.older {
+                effectcraft_link::footage::note_answer(project, effectcraft_link::watch::link_stamp(other).unwrap().0);
+            }
+        }
+    }
+
+    impl craft_media_source::MediaSource for Linked {
+        fn info(&self) -> &craft_media_source::MediaInfo {
+            &self.info
+        }
+
+        fn video_frame(&self, _: craft_media_source::FrameRequest) -> craft_media_source::Result<Arc<craft_frame::VideoFrame>> {
+            if self.silent.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(craft_media_source::MediaError::Io("FilmCraft did not answer".into()));
+            }
+            self.answer();
+            Ok(Arc::new(craft_frame::VideoFrame::rgba8(2, 2, vec![255; 16]).unwrap()))
+        }
+
+        fn audio(&self, _: i64, frames: usize, sample_rate: u32) -> craft_media_source::Result<craft_audio::AudioBuffer> {
+            self.answer();
+            Ok(craft_audio::AudioBuffer { sample_rate, channels: vec![vec![0.5; frames]; 2] })
+        }
+    }
+
+    fn linked_source(silent: u64, older: Option<(std::path::PathBuf, std::path::PathBuf)>) -> MediaSource {
+        let rate = FrameRate::new(10, 1);
+        let info = craft_media_source::MediaInfo {
+            name: "Sequence".into(),
+            kind: craft_media_source::MediaKind::Movie,
+            duration: Tick::from_seconds_f64(1.0),
+            video: Some(craft_media_source::VideoStreamInfo {
+                width: 2,
+                height: 2,
+                frame_rate: rate,
+                par: (1, 1),
+                codec: "test".into(),
+                pixel_format: "rgba8".into(),
+                color: craft_color::ColorInfo::SRGB_FULL,
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                dolby_vision: None,
+            }),
+            audio_streams: vec![craft_media_source::AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "test".into(), bits_per_sample: Some(32) }],
+            container: "craftlink".into(),
+            start_timecode: None,
+            file_size: None,
+        };
+        MediaSource::Craft(Arc::new(Linked { info, silent: AtomicU64::new(silent), older }))
+    }
+
+    /// A project, the link file that names it, and the footage item of the link.
+    fn linked_item(dir: &std::path::Path) -> (std::path::PathBuf, Footage) {
+        let project = dir.join("film.fcproj");
+        std::fs::write(&project, b"one").unwrap();
+        let link = dir.join("film - Sequence.craftlink");
+        std::fs::write(&link, r#"{"craftLink":1,"app":"filmcraft","project":"film.fcproj","target":"1","name":"Sequence"}"#).unwrap();
+        let footage = Footage {
+            path: link.to_string_lossy().into_owned(),
+            kind: FootageKind::Video,
+            has_video: true,
+            has_audio: true,
+            width: 2,
+            height: 2,
+            frame_rate: FrameRate::new(10, 1),
+            duration: Tick::from_seconds_f64(1.0),
+            ..Default::default()
+        };
+        (project, footage)
+    }
+
+    fn set_gate(pool: &MediaPool, gate: impl Fn() -> Result<MediaSource> + Send + Sync + 'static) {
+        *lock(&pool.inner.open_gate) = Some(Arc::new(gate));
+    }
+
+    /// What is made while the helper does not answer is marked as lacking a picture, so neither
+    /// the layer cache nor the disk cache keeps it; the next request shows the picture.
+    #[test]
+    fn a_picture_the_helper_did_not_answer_is_kept_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, footage) = linked_item(dir.path());
+        let pool = MediaPool::new();
+        let source = linked_source(1, None);
+        set_gate(&pool, move || Ok(source.clone()));
+        let log = ReadLog::new();
+        pool.recording(&log, &mut || assert!(FootageSource::frame(&pool, ItemId(1), &footage, Tick::ZERO).is_none()));
+        assert!(log.files().is_partial() && !log.files().is_complete());
+        let log = ReadLog::new();
+        pool.recording(&log, &mut || assert!(FootageSource::frame(&pool, ItemId(1), &footage, Tick::ZERO).is_some()));
+        assert!(!log.files().is_partial() && log.files().is_complete());
+    }
+
+    /// The footage says why a link does not open, until it does.
+    #[test]
+    fn a_link_that_does_not_open_says_why_until_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, footage) = linked_item(dir.path());
+        let pool = MediaPool::new();
+        let source = linked_source(0, None);
+        let tries = AtomicU64::new(0);
+        set_gate(&pool, move || match tries.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(MediaError::Io("FilmCraft was not found".into())),
+            _ => Ok(source.clone()),
+        });
+        assert!(FootageSource::frame(&pool, ItemId(1), &footage, Tick::ZERO).is_none());
+        assert!(FootageSource::problem(&pool, &footage).is_some_and(|why| why.contains("FilmCraft")));
+        assert!(FootageSource::frame(&pool, ItemId(1), &footage, Tick::ZERO).is_some());
+        assert_eq!(FootageSource::problem(&pool, &footage), None);
+    }
+
+    /// An answer from an older save than the one on disk is not stored on disk, as a picture or as
+    /// conformed sound.
+    #[test]
+    fn an_answer_of_an_older_save_is_not_stored_under_the_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, footage) = linked_item(dir.path());
+        let other = dir.path().join("older");
+        std::fs::write(&other, b"an older save").unwrap();
+        for older in [Some((project.clone(), other.clone())), None] {
+            let current = older.is_none();
+            let pool = MediaPool::new();
+            pool.set_conform_folder(Some(dir.path().join("conformed")));
+            let source = linked_source(0, older);
+            set_gate(&pool, move || Ok(source.clone()));
+            let log = ReadLog::new();
+            pool.recording(&log, &mut || assert!(FootageSource::frame(&pool, ItemId(1), &footage, Tick::ZERO).is_some()));
+            assert_eq!(log.files().is_complete(), current);
+            pool.try_audio_samples(&footage, Tick::ZERO, 64, 48_000).unwrap();
+            conforms_finish(&pool);
+            assert_eq!(pool.conformed_path_for(&footage, 48_000).unwrap().exists(), current);
+        }
+    }
 
     #[test]
     fn picture_clock_preflight_retries_a_transient_open_without_reload() {

@@ -50,6 +50,28 @@ pub(crate) fn note_all(files: &ReadFiles) {
     });
 }
 
+/// What the innermost open scope makes lacks a picture it needs: it is kept nowhere
+/// ([`ReadFiles::is_partial`]).
+pub(crate) fn note_partial() {
+    mark(ReadFiles::mark_partial);
+}
+
+/// What the innermost open scope makes can't be checked against its files: it is not stored on
+/// disk.
+pub(crate) fn note_incomplete() {
+    mark(ReadFiles::mark_incomplete);
+}
+
+fn mark(how: fn(&mut ReadFiles)) {
+    let _ = SCOPES.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut()
+            && let Some(top) = s.last_mut()
+        {
+            how(top);
+        }
+    });
+}
+
 /// Closes the scope it opened, also when what runs inside panics: its files go to `out`.
 struct Scope<'a> {
     out: Out<'a>,

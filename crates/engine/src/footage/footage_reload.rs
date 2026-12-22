@@ -418,6 +418,77 @@ pub fn reload_links(s: &mut Session, links: &[String]) -> crate::Result<usize> {
     Ok(reload(s, &ids, false)?.0)
 }
 
+/// One linked file to read again away from the interface thread ([`link_reads`]): the read asks
+/// the other application's helper, which can take as long as its timeouts.
+pub struct LinkRead {
+    path: String,
+    video: bool,
+}
+
+/// What a [`LinkRead`] found, for [`apply_link`].
+pub struct LinkAnswer {
+    pub path: String,
+    probed: Result<Footage, String>,
+}
+
+/// The reads of the link files `links` that items of the project show, each file once.
+pub fn link_reads<'a>(s: &Session, links: impl IntoIterator<Item = &'a String>) -> Vec<LinkRead> {
+    links
+        .into_iter()
+        .filter_map(|path| {
+            s.project.items.values().find_map(|item| match &item.kind {
+                ItemKind::Footage(f) if f.path == *path && s.stored_paths.check(f).is_ok() => {
+                    Some(LinkRead { path: path.clone(), video: f.kind == FootageKind::Video })
+                }
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+impl LinkRead {
+    /// Read the file (on a worker thread).
+    pub fn read(self, importer: &dyn crate::Importer) -> LinkAnswer {
+        let probed = if self.video {
+            importer.probe_reload(&self.path, false).map(|(footage, _)| footage)
+        } else {
+            importer.probe_noting(&self.path).map(|(footage, _)| footage)
+        };
+        LinkAnswer { path: self.path, probed }
+    }
+}
+
+/// Put what a worker read of a link file into the items that show it, as [`reload_links`] does:
+/// no undo step, the project stays unmodified. `None`: it could not be read, and the items keep
+/// what they say. Otherwise whether an item changed (its old pictures are then let go).
+pub fn apply_link(s: &mut Session, answer: LinkAnswer) -> crate::Result<Option<bool>> {
+    let Ok(probed) = answer.probed else { return Ok(None) };
+    let updates: Vec<(ItemId, Footage)> = s
+        .project
+        .items
+        .values()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Footage(f) if f.path == answer.path && s.stored_paths.check(f).is_ok() => {
+                let new = refreshed(s, f, probed.clone());
+                (new != *f).then_some((item.id, new))
+            }
+            _ => None,
+        })
+        .collect();
+    if updates.is_empty() {
+        return Ok(Some(false));
+    }
+    apply_reloads(s, updates, false)?;
+    forget_links(s, &[answer.path]);
+    Ok(Some(true))
+}
+
+/// Let go of the pictures and sound kept of the link files `links`: their projects were saved,
+/// or they can be read again.
+pub fn forget_links(s: &mut Session, links: &[String]) {
+    forget_media(s, &links.iter().cloned().collect());
+}
+
 /// Puts reloaded footage into the project: an undoable edit, or (not undoable) a disk change
 /// that leaves the project's dirty state as it was.
 fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: bool) -> crate::Result<()> {

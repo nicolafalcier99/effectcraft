@@ -266,6 +266,7 @@ impl<'a> Renderer<'a> {
             cache: None,
             reads: None,
             vector_failure: None,
+            linked: None,
             profile: None,
             accel: None,
             depth: 0,
@@ -286,7 +287,11 @@ impl<'a> Renderer<'a> {
     /// The layer cache to keep this render's buffers in: none once its footage reads were
     /// called off, as they may have come back empty ([`FootageSource::called_off`], #329).
     pub(crate) fn cache_to_keep(&self) -> Option<&'a LayerCache> {
-        self.cache.filter(|_| !self.footage.called_off() && self.vector_failure.is_none_or(|failure| failure.get().is_none()))
+        self.cache.filter(|_| {
+            !self.footage.called_off()
+                && self.vector_failure.is_none_or(|failure| failure.get().is_none())
+                && self.linked.is_none_or(|linked| linked.failure.get().is_none() && !linked.stopped())
+        })
     }
 
     /// `read`, a read of this render's footage source, with the files it uses noted in
@@ -1281,10 +1286,23 @@ impl<'a> Renderer<'a> {
         read().or_else(|| (self.vector_failure.is_some() && !self.footage.called_off()).then(&read).flatten())
     }
 
+    /// [`Renderer::read`] of a picture of `f`, waited for and asked again in an export when `f`
+    /// is a link the other application did not answer for ([`crate::LinkedReads`]).
+    pub(crate) fn linked_read<R>(&self, f: &Footage, read: impl Fn() -> Option<R>) -> Option<R> {
+        match self.linked {
+            Some(linked) => linked.read(&f.path, || self.footage.called_off(), || self.read(&read)),
+            None => self.read(&read),
+        }
+    }
+
     /// Strict renders require the selected movie or vector picture, unless cancelled.
     fn note_picture_failure(&self, f: &Footage) {
         let Some(failure) = self.vector_failure else { return };
-        if !f.has_video || self.footage.called_off() || (f.kind != FootageKind::Video && !crate::is_vector_footage(f)) {
+        if !f.has_video
+            || self.footage.called_off()
+            || self.linked.is_some_and(|linked| linked.stopped())
+            || (f.kind != FootageKind::Video && !crate::is_vector_footage(f))
+        {
             return;
         }
         failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
@@ -1550,7 +1568,7 @@ impl<'a> Renderer<'a> {
         if f.fields != effectcraft_project::FieldOrder::Off && matches!(f.kind, FootageKind::Video | FootageKind::Sequence) {
             let field_rate = FrameRate::new(f.frame_rate.num * 2, f.frame_rate.den);
             let i = field_rate.frame_at(t).max(0);
-            let img = cineon_frame(self.read(|| self.footage.frame_with(item, f, f.frame_rate.tick_of(i / 2), None, self.pipe.float_curve(f)))?, f);
+            let img = cineon_frame(self.linked_read(f, || self.footage.frame_with(item, f, f.frame_rate.tick_of(i / 2), None, self.pipe.float_curve(f)))?, f);
             let dominant_upper = f.fields == effectcraft_project::FieldOrder::UpperFirst;
             // Upper field = even lines (0, 2, …).
             let parity = if (i % 2 == 0) == dominant_upper { 0 } else { 1 };
@@ -1588,7 +1606,8 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
+                    let frame =
+                        |i| r.required(|| r.linked_read(f, || r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
                     (frame(i), frame(i + 1))
                 });
                 if let (Some(a), Some(b)) = (&a, &b) {
@@ -1606,7 +1625,7 @@ impl<'a> Renderer<'a> {
                 }
             }
         }
-        self.read(|| self.footage.frame_with(item, f, t, size, float)).map(|img| cineon_frame(img, f))
+        self.linked_read(f, || self.footage.frame_with(item, f, t, size, float)).map(|img| cineon_frame(img, f))
     }
 
     /// Is footage layer `layer` read in part ([`Renderer::footage_rows`]).
@@ -1644,7 +1663,8 @@ impl<'a> Renderer<'a> {
             let mut total = 0.0;
             let mut complete = true;
             for (j, w) in frames {
-                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
+                let Some(img) =
+                    r.required(|| r.linked_read(f, || r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
                 else {
                     complete = false;
                     r.note_picture_failure(f);

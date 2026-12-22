@@ -50,8 +50,8 @@ mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
 pub use footage::{
-    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
-    missing_item_problem, vector_fit,
+    CancellableFootage, FloatCurve, FootageSource, LinkedReads, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised,
+    is_vector_footage, missing_item_problem, note_link_failure, vector_fit,
 };
 pub use footage_view::FootageView;
 pub use frames::{
@@ -78,6 +78,8 @@ pub struct Renderer<'a> {
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export. Preview leaves this unset.
     pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
+    /// Linked footage in an export ([`LinkedReads`]), strict or not. Preview leaves this unset.
+    pub linked: Option<LinkedReads<'a>>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,

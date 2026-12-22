@@ -597,6 +597,11 @@ impl<'a> Cx<'a> {
         self.renderer_on(self.backend())
     }
 
+    /// The job's rule for linked footage, strict or not: its failure is the job's.
+    pub(crate) fn linked_reads(&self) -> effectcraft_render::LinkedReads<'_> {
+        effectcraft_render::LinkedReads { failure: &self.vector_failure, stop: self.job.options.stop }
+    }
+
     /// [`Cx::renderer`] on compositor `on`, with that compositor's layer cache.
     fn renderer_on(&self, on: crate::JobRenderer) -> Renderer<'_> {
         let s = self.job.settings;
@@ -625,6 +630,7 @@ impl<'a> Cx<'a> {
             proxy: s.proxy_use,
         };
         let mut r = Renderer::new(&self.project, self.job.footage, opts);
+        r.linked = Some(self.linked_reads());
         if self.job.options.strict_footage {
             r.vector_failure = Some(&self.vector_failure);
         }
