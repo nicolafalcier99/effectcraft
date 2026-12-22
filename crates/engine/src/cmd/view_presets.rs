@@ -1,6 +1,7 @@
 //! Per-view locks and saved 3D view presets (Settings ▸ 3D ▸ View Presets). A lock is a viewer
 //! input check, so these commands never block `camera.*` or `view.*`. Presets live in the
-//! settings, relative to the comp, so one lands on the same angle in any comp size.
+//! settings, relative to the comp, so one lands on the same angle in any comp size. Several
+//! running copies of the app share that file, so it is read again before presets are used.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::three_d::{active_view_cam, switch_view_at, view_target, views};
 use super::{CommandSpec, always, b_p, bad, comp_id, has_comp, str_p};
-use crate::prefs::{PREFS_FILE, Prefs};
+use crate::prefs::{PREFS_FILE, Prefs, ThreeD};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// A saved view: camera in units of `u` (the default camera's zoom for the comp width) around
@@ -121,6 +122,38 @@ fn save_settings(s: &mut Session, change: fn(&mut Prefs, &Prefs)) {
     s.prefs_revision += 1;
 }
 
+/// The 3D settings in settings file text `text`, when its presets can be read.
+fn saved_three_d(text: &str) -> Option<ThreeD> {
+    // (`Prefs::from_json` gives the defaults, no presets, for what it can't read)
+    let parses = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("threeD").cloned())
+        .is_some_and(|page| page.get("viewPresets").is_some_and(Value::is_array) && serde_json::from_value::<ThreeD>(page).is_ok());
+    parses.then(|| Prefs::from_json(text).three_d)
+}
+
+/// Give `prefs` the preset list of settings file text `text`, and the larger next preset id.
+/// Nothing changes when its presets can't be read. True when something changed.
+pub(crate) fn take_saved_presets(prefs: &mut Prefs, text: &str) -> bool {
+    let Some(saved) = saved_three_d(text) else { return false };
+    let now = &mut prefs.three_d;
+    let next = now.view_preset_next_id.max(saved.view_preset_next_id);
+    let changed = now.view_presets != saved.view_presets || now.view_preset_next_id != next;
+    now.view_presets = saved.view_presets;
+    now.view_preset_next_id = next;
+    changed
+}
+
+/// Take the preset list and the next preset id from the settings file: another running copy of
+/// the app may have saved, renamed or deleted presets since this one read it. The other settings
+/// stay as they are, and so do the presets when there is no file or its presets don't parse.
+fn reload_presets(s: &mut Session) {
+    let Some(text) = s.config.as_ref().and_then(|c| c.read(PREFS_FILE)) else { return };
+    if take_saved_presets(&mut s.prefs, &text) {
+        s.prefs_revision += 1;
+    }
+}
+
 /// Store the presets (and the next preset id).
 fn save_presets(s: &mut Session) {
     save_settings(s, |saved, now| {
@@ -219,6 +252,7 @@ fn reset_preset(s: &mut Session, cid: effectcraft_project::ItemId, id: u32, cam:
 /// preset the settings no longer hold, is left as it is.
 pub(super) fn pick(s: &mut Session, cid: effectcraft_project::ItemId, v: View3D) {
     let View3D::Preset(id) = v else { return };
+    reload_presets(s);
     let (Some(i), Ok((w, h))) = (find(s, id), comp_wh(s, cid)) else { return };
     let cam = preset_cam(&s.prefs.three_d.view_presets[i], w, h);
     reset_preset(s, cid, id, cam);
@@ -258,6 +292,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.applyPreset";
     let cid = comp_id(s, p)?;
     let id = id_p(p, CMD)?;
+    reload_presets(s);
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     let (w, h) = comp_wh(s, cid)?;
     let cam = preset_cam(&s.prefs.three_d.view_presets[i], w, h);
@@ -279,6 +314,7 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         views(s, cid).cam(shown, w, h)
     };
+    reload_presets(s);
     let existing = s.prefs.three_d.view_presets.iter().position(|v| v.name == name);
     let id = match existing {
         Some(_) if !replace => return Err(bad(CMD, format!("a preset named “{name}” exists"))),
@@ -290,8 +326,9 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
             id
         }
         None => {
-            // Never an id a preset had before: views in other comps and projects name it.
-            let highest = s.prefs.three_d.view_presets.iter().map(|v| v.id).max().unwrap_or(0);
+            // Never an id a preset had before: views in other comps and projects name it, also
+            // presets a session without the settings does not hold.
+            let highest = s.prefs.three_d.view_presets.iter().map(|v| v.id).max().unwrap_or(0).max(highest_named_preset(s));
             let id = s.prefs.three_d.view_preset_next_id.max(highest.saturating_add(1));
             let next = id.checked_add(1).ok_or_else(|| bad(CMD, "no preset id is left"))?;
             let preset = preset_from_cam(id, name, &cam, w, h);
@@ -324,6 +361,7 @@ fn update_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let View3D::Preset(id) = shown else {
         return Err(bad(CMD, "the view is not a saved preset"));
     };
+    reload_presets(s);
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     let cam = views(s, cid).cam(shown, w, h);
     let name = s.prefs.three_d.view_presets[i].name.clone();
@@ -342,6 +380,7 @@ fn rename_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.renamePreset";
     let id = id_p(p, CMD)?;
     let name = name_p(p, CMD)?;
+    reload_presets(s);
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     if s.prefs.three_d.view_presets.iter().any(|v| v.id != id && v.name == name) {
         return Err(bad(CMD, format!("a preset named “{name}” exists")));
@@ -368,9 +407,25 @@ fn drop_preset(vs: &mut Views3D, id: u32) {
     vs.locks.remove(&v);
 }
 
+/// The highest preset id the views of the open project name (0: none).
+fn highest_named_preset(s: &Session) -> u32 {
+    s.state
+        .views3d
+        .values()
+        .chain(s.state.views3d_parked.values())
+        .flat_map(|vs| vs.panes.iter().chain([&vs.current, &vs.last]).chain(vs.cams.keys()).chain(vs.bases.keys()).chain(vs.locks.keys()))
+        .filter_map(|v| match v {
+            View3D::Preset(id) => Some(*id),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// [`drop_preset`] for every preset a comp's views name and the settings no longer hold: views
 /// read from a file can name one deleted since.
 pub(crate) fn drop_missing_presets(s: &mut Session) {
+    reload_presets(s);
     let presets = &s.prefs.three_d.view_presets;
     for vs in s.state.views3d.values_mut() {
         let missing: BTreeSet<u32> = (0..4)
@@ -391,6 +446,7 @@ pub(crate) fn drop_missing_presets(s: &mut Session) {
 fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.deletePreset";
     let id = id_p(p, CMD)?;
+    reload_presets(s);
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     s.prefs.three_d.view_presets.remove(i);
     // Also the views set aside for comps that are out of the project now.
@@ -402,6 +458,7 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
+    reload_presets(s);
     Ok(json!(s.prefs.three_d.view_presets.iter().map(|v| json!({"id": v.id, "name": v.name})).collect::<Vec<_>>()))
 }
 

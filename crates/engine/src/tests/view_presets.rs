@@ -628,6 +628,10 @@ fn a_save_without_a_settings_store_keeps_the_preset_panes() {
 
     let mut agent = Session::default();
     agent.execute("file.open", json!({"path": path})).unwrap();
+    // A preset the agent saves takes no id the project's views name: that would put its angle
+    // on their view and drop the move.
+    let own = agent.execute("view.savePreset", json!({"name": "Agent"})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_ne!(own, id);
     agent.execute("file.saveAs", json!({"path": path})).unwrap();
 
     let mut back = Session { config: Some(std::sync::Arc::new(MemoryConfig::default())), ..Default::default() };
@@ -657,4 +661,66 @@ fn last_view_leaves_a_locked_custom_view_as_it_is() {
     let error = s.execute("view.3d.last", json!({})).unwrap_err().to_string();
     assert!(error.contains("locked"), "{error}");
     assert_eq!(vs(&s), before, "the cameras and the current view stay");
+}
+
+/// Two running copies of the app share one settings file: each preset command works on what the
+/// other saved, and a project opened in the copy that started earlier keeps its preset panes.
+#[test]
+fn two_running_copies_keep_each_others_presets() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use crate::prefs::PREFS_FILE;
+    let (dir, path) = temp_project("preset-two-copies");
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let copy = || {
+        let mut s = session(640, 360);
+        s.config = Some(store.clone());
+        s
+    };
+    let names = |s: &mut Session| {
+        let list = s.execute("view.presets", json!({})).unwrap();
+        list.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let save = |s: &mut Session, name: &str| s.execute("view.savePreset", json!({"name": name})).unwrap()["id"].as_u64().unwrap() as u32;
+    let (mut a, mut b) = (copy(), copy());
+
+    b.execute("layer.newSolid", json!({"color": "#ff0000", "width": 50, "height": 50})).unwrap();
+    b.execute("view.3d.default", json!({})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let hero = save(&mut b, "Hero");
+    let v = View3D::Preset(hero);
+    b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    b.execute("view.lock", json!({"value": true})).unwrap();
+    b.execute("file.saveAs", json!({"path": path})).unwrap();
+    let left = vs(&b);
+
+    a.execute("view.3d.front", json!({})).unwrap();
+    let side = save(&mut a, "Side");
+    assert_ne!(side, hero);
+    assert_eq!(names(&mut a), ["Hero", "Side"]);
+    a.execute("file.open", json!({"path": path})).unwrap();
+    let views = vs(&a);
+    assert_eq!(views.current, v, "the pane is on the preset");
+    assert!(views.is_locked(v) && views.is_changed(v), "locked and moved as it was left");
+    assert!(same_cam(&views.cam(v, 640.0, 360.0), &left.cam(v, 640.0, 360.0)));
+
+    save(&mut b, "Plan");
+    a.execute("view.deletePreset", json!({"id": side})).unwrap();
+    assert_eq!(names(&mut b), ["Hero", "Plan"], "the delete leaves the other copy's new preset");
+
+    // Any other save of the settings leaves what the other copy saved since.
+    save(&mut b, "Top");
+    a.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(names(&mut b), ["Hero", "Plan", "Top"]);
+    // A preset list set by name is the new list.
+    a.execute("prefs.set", json!({"key": "threeD.viewPresets", "value": []})).unwrap();
+    assert!(names(&mut b).is_empty());
+    save(&mut b, "Hero");
+    save(&mut b, "Plan");
+
+    // A damaged settings file empties nothing.
+    assert_eq!(names(&mut a), ["Hero", "Plan"]);
+    store.write(PREFS_FILE, "{").unwrap();
+    assert_eq!(names(&mut a), ["Hero", "Plan"]);
+    let _ = std::fs::remove_dir_all(dir);
 }
