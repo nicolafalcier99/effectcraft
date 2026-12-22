@@ -445,3 +445,167 @@ fn a_preset_save_writes_no_unconfirmed_setting() {
         assert_eq!(file.three_d.show_reference_axes, committed, "{what}: the unconfirmed change is not");
     }
 }
+
+/// The Axes and Gizmo switches are stored in the settings file as they are used, without the
+/// changes an open Settings dialog has not confirmed.
+#[test]
+fn the_axes_and_gizmo_switches_reach_the_settings_file() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use crate::prefs::{PREFS_FILE, Prefs};
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.load_settings();
+    let committed = s.prefs.three_d.show_reference_axes;
+    s.prefs.three_d.show_reference_axes = !committed;
+    s.execute("view.axisSpace", json!({"value": "object"})).unwrap();
+    s.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    let file = Prefs::from_json(&store.read(PREFS_FILE).expect("the switches are saved"));
+    assert_eq!(file.three_d.axis_space, s.prefs.three_d.axis_space);
+    assert_eq!(file.three_d.gizmo_mode, s.prefs.three_d.gizmo_mode);
+    assert_eq!(file.three_d.show_reference_axes, committed, "the unconfirmed change is not stored");
+}
+
+fn temp_project(name: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("ec-test-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.ecproj").to_string_lossy().to_string();
+    (dir, path)
+}
+
+/// The setup remembered for a path belongs to the file it was remembered with: another project
+/// put at that path opens with its own views. Revert and the reload after an external edit keep
+/// the views on screen, though the file is another by then.
+#[test]
+fn a_remembered_setup_is_not_put_on_another_file_at_the_same_path() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    let (dir, path) = temp_project("view-stamp");
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let open = |path: &str| {
+        let mut s = Session { config: Some(store.clone()), ..Default::default() };
+        s.execute("file.open", json!({"path": path})).unwrap();
+        s
+    };
+    let mut s = session(640, 360);
+    s.config = Some(store.clone());
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.sync_view_setup(1.0, true);
+    assert_eq!(open(&path).state.view_layout, 2, "the same file: the latest setup");
+    // Changed on disk by another program, then reloaded.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\n")).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(s.state.view_layout, 2, "the reload keeps the views on screen");
+    // Another project (4 views) is put at the path.
+    session(1920, 1080).execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(open(&path).state.view_layout, 4, "another file opens with its own views");
+    // An entry from before stamps were kept: only for a file without views of its own.
+    let entry = json!({"projects": [{"path": path, "setup": {"viewLayout": 2, "views3d": {}}}]});
+    store.write("view-setups.json", &entry.to_string()).unwrap();
+    assert_eq!(open(&path).state.view_layout, 4, "the file has views");
+    let mut plain = Session::default();
+    plain.execute("comp.new", json!({"name": "C"})).unwrap();
+    plain.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(open(&path).state.view_layout, 2, "the file has none");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A store that can't be read is left as it is, and a full one makes room by dropping the oldest
+/// projects.
+#[test]
+fn remembering_a_setup_never_loses_the_others_to_the_size_limit() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    let (dir, path) = temp_project("view-size");
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let mut s = session(640, 360);
+    s.config = Some(store.clone());
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let limit = 4 << 20;
+    let entry = |name: &str, len: usize| json!({"path": name, "setup": {"pad": "a".repeat(len)}});
+    let too_big = json!({"projects": [entry("/old", limit)]}).to_string();
+    store.write("view-setups.json", &too_big).unwrap();
+    s.sync_view_setup(1.0, true);
+    assert_eq!(store.read("view-setups.json"), Some(too_big), "not written over");
+
+    let nearly_full = json!({"projects": [entry("/new", 10), entry("/old", limit - 200)]}).to_string();
+    assert!(nearly_full.len() <= limit);
+    store.write("view-setups.json", &nearly_full).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.sync_view_setup(3.0, true);
+    let text = store.read("view-setups.json").unwrap();
+    assert!(text.len() <= limit);
+    assert!(text.contains("p.ecproj") && text.contains("/new") && !text.contains("/old"), "the oldest goes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A pane on a preset shows, right after opening, the angle the preset has now; a preset deleted
+/// meanwhile leaves the pane on Default.
+#[test]
+fn an_opened_project_shows_presets_as_the_settings_have_them() {
+    let (dir, path) = temp_project("preset-open");
+    let (mut s, id) = hero(640, 360);
+    let v = View3D::Preset(id);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut changed = s.prefs.three_d.view_presets.clone();
+    changed[0].eye[0] += 1.0;
+    let mut s2 = Session::default();
+    s2.prefs.three_d.view_presets = changed.clone();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    let want = crate::cmd::view_presets::preset_cam(&changed[0], 640.0, 360.0);
+    assert!(same_cam(&vs(&s2).cam(v, 640.0, 360.0), &want), "before any edit");
+
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": path})).unwrap();
+    let back = vs(&s3);
+    assert_eq!(back.current, View3D::Default);
+    assert!(!back.bases.contains_key(&v) && !back.cams.contains_key(&v));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A restored camera pick whose layer is gone is let go of, so a new camera given that id does
+/// not take over the pane.
+#[test]
+fn restoring_views_lets_go_of_a_camera_that_is_gone() {
+    let mut s = session(640, 360);
+    let cid = s.active_comp_id().unwrap();
+    let mut views = vs(&s);
+    views.pick_camera(3, Some(effectcraft_project::LayerId(999)));
+    let view = effectcraft_project::SavedView { views3d: [(cid, serde_json::to_value(&views).unwrap())].into(), ..Default::default() };
+    s.restore_view(&view);
+    assert!(vs(&s).cameras.is_empty());
+}
+
+/// A preset saved from a flat view can be orbited: the pane turns into a Custom view and the
+/// preset stays as it was saved.
+#[test]
+fn orbiting_a_flat_preset_turns_the_pane_into_a_custom_view() {
+    let mut s = session(640, 360);
+    s.execute("view.3d.front", json!({})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": "Flat"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let saved = s.prefs.three_d.view_presets.clone();
+    s.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let views = vs(&s);
+    assert!(matches!(views.current, View3D::Scratch(_)));
+    let cam = views.cam(views.current, 640.0, 360.0);
+    assert!(!cam.ortho && (cam.eye[0] - cam.poi[0]).abs() > 1.0, "it turned: {cam:?}");
+    assert_eq!(s.prefs.three_d.view_presets, saved);
+}
+
+/// Switch to Last 3D View never puts one Custom view on two panes: they would move together.
+#[test]
+fn last_view_copies_another_panes_custom_view() {
+    let mut s = session(640, 360);
+    s.execute("view.activatePane", json!({"position": 0})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let first = vs(&s).current;
+    let cam = vs(&s).cam(first, 640.0, 360.0);
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.execute("view.activatePane", json!({"position": 3})).unwrap();
+    s.execute("view.3d.last", json!({})).unwrap();
+    let views = vs(&s);
+    assert!(matches!(views.current, View3D::Scratch(_)));
+    assert_ne!(views.current, first);
+    assert!(same_cam(&views.cam(views.current, 640.0, 360.0), &cam));
+}

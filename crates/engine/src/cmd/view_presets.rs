@@ -2,8 +2,10 @@
 //! input check, so these commands never block `camera.*` or `view.*`. Presets live in the
 //! settings, relative to the comp, so one lands on the same angle in any comp size.
 
+use std::collections::BTreeSet;
+
 use effectcraft_render::three_d::View3D;
-use effectcraft_render::three_d::camera::{ViewCam, default_view_cam};
+use effectcraft_render::three_d::camera::{ViewCam, Views3D, default_view_cam};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -103,20 +105,28 @@ fn check_preset(p: &ViewPreset, cmd: &str) -> Result<()> {
     if p.is_valid() { Ok(()) } else { Err(bad(cmd, "this view can't be saved as a preset: its camera has no direction that can be shown")) }
 }
 
-/// Store the presets (and the next preset id). In the settings file only they change: the other settings stay as last
-/// saved, since an open Settings dialog may hold changes not confirmed yet (its Cancel takes them
-/// back). With no settings file yet, none was ever saved: the others are written as the defaults
-/// a start without the file loads.
-fn save_settings(s: &mut Session) {
+/// Store the settings a command changed: `change` copies them from the settings in use into the
+/// ones in the settings file. Only they change there: the other settings stay as last saved, since
+/// an open Settings dialog may hold changes not confirmed yet (its Cancel takes them back). With
+/// no settings file yet, none was ever saved: the others are written as the defaults a start
+/// without the file loads.
+fn save_settings(s: &mut Session, change: fn(&mut Prefs, &Prefs)) {
     if let Some(c) = &s.config {
         let mut saved = c.read(PREFS_FILE).map_or_else(Prefs::default, |t| Prefs::from_json(&t));
-        saved.three_d.view_presets = s.prefs.three_d.view_presets.clone();
-        saved.three_d.view_preset_next_id = saved.three_d.view_preset_next_id.max(s.prefs.three_d.view_preset_next_id);
+        change(&mut saved, &s.prefs);
         if let Err(e) = c.write(PREFS_FILE, &saved.to_json()) {
-            log::warn!("saving view presets: {e}");
+            log::warn!("saving the 3D view settings: {e}");
         }
     }
     s.prefs_revision += 1;
+}
+
+/// Store the presets (and the next preset id).
+fn save_presets(s: &mut Session) {
+    save_settings(s, |saved, now| {
+        saved.three_d.view_presets = now.three_d.view_presets.clone();
+        saved.three_d.view_preset_next_id = saved.three_d.view_preset_next_id.max(now.three_d.view_preset_next_id);
+    });
 }
 
 fn find(s: &Session, id: u32) -> Option<usize> {
@@ -147,7 +157,7 @@ fn axis_space(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if v != cur {
         s.prefs.three_d.axis_space = v.clone();
-        save_settings(s);
+        save_settings(s, |saved, now| saved.three_d.axis_space.clone_from(&now.three_d.axis_space));
     }
     Ok(json!({"axisSpace": v}))
 }
@@ -171,7 +181,7 @@ fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if v != cur {
         s.prefs.three_d.gizmo_mode = v.clone();
-        save_settings(s);
+        save_settings(s, |saved, now| saved.three_d.gizmo_mode.clone_from(&now.three_d.gizmo_mode));
     }
     Ok(json!({"gizmoMode": v}))
 }
@@ -302,7 +312,7 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         reset_preset(s, cid, id, saved);
     }
-    save_settings(s);
+    save_presets(s);
     Ok(json!({"id": id}))
 }
 
@@ -324,7 +334,7 @@ fn update_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let vs = views(s, cid);
     vs.bases.insert(shown, cam);
     vs.cams.remove(&shown);
-    save_settings(s);
+    save_presets(s);
     Ok(json!({"id": id}))
 }
 
@@ -337,8 +347,45 @@ fn rename_preset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("a preset named “{name}” exists")));
     }
     s.prefs.three_d.view_presets[i].name = name.to_string();
-    save_settings(s);
+    save_presets(s);
     Ok(Value::Null)
+}
+
+/// Take preset `id` out of a comp's views: a pane on it shows Default, and what was kept for the
+/// preset's view (its cameras, its lock) goes.
+fn drop_preset(vs: &mut Views3D, id: u32) {
+    let v = View3D::Preset(id);
+    for pos in 0..4 {
+        if vs.view_at(pos) == v {
+            vs.set_view_at(pos, View3D::Default);
+        }
+    }
+    if vs.last == v {
+        vs.last = View3D::Default;
+    }
+    vs.cams.remove(&v);
+    vs.bases.remove(&v);
+    vs.locks.remove(&v);
+}
+
+/// [`drop_preset`] for every preset a comp's views name and the settings no longer hold: views
+/// read from a file can name one deleted since.
+pub(crate) fn drop_missing_presets(s: &mut Session) {
+    let presets = &s.prefs.three_d.view_presets;
+    for vs in s.state.views3d.values_mut() {
+        let missing: BTreeSet<u32> = (0..4)
+            .map(|pos| vs.view_at(pos))
+            .chain([vs.last])
+            .chain(vs.cams.keys().chain(vs.bases.keys()).chain(vs.locks.keys()).copied())
+            .filter_map(|v| match v {
+                View3D::Preset(id) if !presets.iter().any(|p| p.id == id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in missing {
+            drop_preset(vs, id);
+        }
+    }
 }
 
 fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -346,22 +393,11 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id_p(p, CMD)?;
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     s.prefs.three_d.view_presets.remove(i);
-    let v = View3D::Preset(id);
     // Also the views set aside for comps that are out of the project now.
     for vs in s.state.views3d.values_mut().chain(s.state.views3d_parked.values_mut()) {
-        for pos in 0..4 {
-            if vs.view_at(pos) == v {
-                vs.set_view_at(pos, View3D::Default);
-            }
-        }
-        if vs.last == v {
-            vs.last = View3D::Default;
-        }
-        vs.cams.remove(&v);
-        vs.bases.remove(&v);
-        vs.locks.remove(&v);
+        drop_preset(vs, id);
     }
-    save_settings(s);
+    save_presets(s);
     Ok(Value::Null)
 }
 

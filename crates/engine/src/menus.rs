@@ -212,6 +212,15 @@ pub fn dynamic_nodes(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuNode>, Op
     (out, empty)
 }
 
+/// The name of a 3D view that has no command: a preset's own name, else the view's label.
+fn view_name(s: &Session, v: effectcraft_render::three_d::View3D) -> String {
+    let preset = match v {
+        effectcraft_render::three_d::View3D::Preset(id) => s.prefs.three_d.view_presets.iter().find(|p| p.id == id),
+        _ => None,
+    };
+    preset.map_or_else(|| v.label().to_string(), |p| p.name.clone())
+}
+
 /// Display label of a submenu (the "Assign Shortcut to …" submenus name the current view or
 /// workspace, like After Effects).
 pub fn submenu_label(s: &Session, label: &str, cx: &DynCtx) -> String {
@@ -223,7 +232,7 @@ pub fn submenu_label(s: &Session, label: &str, cx: &DynCtx) -> String {
             let picked = cid.and_then(|c| s.project.comp(c)).and_then(|comp| vs.picked_camera_name(comp, vs.active()));
             let name = match picked {
                 Some(n) => n.to_string(),
-                None => crate::commands::find(crate::commands::view_command(vs.current)).map_or("Active Camera", |c| c.label).to_string(),
+                None => crate::commands::find(crate::commands::view_command(vs.current)).map_or_else(|| view_name(s, vs.current), |c| c.label.to_string()),
             };
             format!("Assign Shortcut to “{name}”")
         }

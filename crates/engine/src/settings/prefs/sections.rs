@@ -278,7 +278,7 @@ page!(ThreeD {
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
     realtime_shadows: bool = true,
-    /// Viewer navigation: `effectcraft` or `aeBlender` (After Effects + Blender keys).
+    /// Viewer navigation: `effectcraft` or `aeBlender` (held keys and mouse buttons).
     navigation: String = "effectcraft".into(),
     /// Axes the X/Y/Z hold-key lock and the move arrows follow: `world` or `object`.
     axis_space: String = "world".into(),

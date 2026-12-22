@@ -390,10 +390,22 @@ impl Session {
                 open.push(id);
             }
         }
-        let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) else { return corrected };
-        self.state.open_comps = open;
-        self.open_comp(active);
+        if let Some(active) = view.active_comp.filter(|id| self.project.comp(*id).is_some()).or_else(|| open.first().copied()) {
+            self.state.open_comps = open;
+            self.open_comp(active);
+        }
+        self.check_restored_views();
         corrected
+    }
+
+    /// Views read from a file may name what is gone since: a deleted preset, a camera layer that
+    /// is no more (its id can be given to a new camera). A preset not moved in its view shows its
+    /// angle as the settings have it now.
+    fn check_restored_views(&mut self) {
+        commands::view_presets::drop_missing_presets(self);
+        let project = self.project.clone();
+        self.retain_camera_picks_in(&project);
+        commands::view_presets::fit_bases_to_comps(self);
     }
 
     /// The 3D view camera of a comp's viewer (None = the active camera). A picked camera layer is
