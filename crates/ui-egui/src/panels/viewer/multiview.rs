@@ -70,6 +70,8 @@ struct Panes {
     comp: u64,
     /// The egui pass that laid them out (`cumulative_pass_nr`).
     pass: u64,
+    /// The window it was drawn in: each counts its own passes.
+    viewport: egui::ViewportId,
     active: usize,
     /// Every shown pane: its layout position and its rectangle.
     panes: Vec<(usize, Rect)>,
@@ -91,9 +93,15 @@ fn panes_id() -> egui::Id {
 /// The panes the viewer laid out in this pass or the one before. Older ones are nobody's: the
 /// viewer is not drawn any more (closed, or another tab in its dock slot), and egui hands a
 /// press only to widgets of the last pass.
+/// The passes counted are those of the window that drew them: keys reach the main window also
+/// while the viewer floats in its own, and egui numbers each window's passes apart.
 fn published(ctx: &egui::Context) -> Option<Panes> {
-    let now = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<Panes>(panes_id())).filter(|p| now.saturating_sub(p.pass) <= 1)
+    ctx.data(|d| d.get_temp::<Panes>(panes_id())).filter(|p| ctx.cumulative_pass_nr_for(p.viewport).saturating_sub(p.pass) <= 1)
+}
+
+/// The window that drew the panes in its last pass or the one before, else the main window.
+pub(super) fn viewport(ctx: &egui::Context) -> egui::ViewportId {
+    published(ctx).map_or(egui::ViewportId::ROOT, |p| p.viewport)
 }
 
 fn drawn_id() -> egui::Id {
@@ -112,8 +120,9 @@ pub(super) fn take_drawn(ctx: &egui::Context) -> bool {
 /// ([`take_drawn`]).
 pub(super) fn publish(ctx: &egui::Context, comp: ItemId, active: usize, panes: Vec<(usize, Rect)>, corners: Vec<Rect>) {
     let pass = ctx.cumulative_pass_nr();
+    let viewport = ctx.viewport_id();
     ctx.data_mut(|d| {
-        d.insert_temp(panes_id(), Panes { comp: comp.0, pass, active, panes, corners });
+        d.insert_temp(panes_id(), Panes { comp: comp.0, pass, viewport, active, panes, corners });
         d.insert_temp(drawn_id(), true);
     });
 }

@@ -13,15 +13,15 @@ struct State {
     pending: Option<(Pos2, Pos2)>,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
     closes_undo: bool,
-    /// The gesture runs on the middle button.
-    middle: bool,
+    /// The button the gesture runs on (`None`: the primary one).
+    held: Option<PointerButton>,
     #[cfg(any(not(target_arch = "wasm32"), test))]
     disabled: bool,
 }
 
 impl State {
     fn button(&self) -> PointerButton {
-        if self.middle { PointerButton::Middle } else { PointerButton::Primary }
+        self.held.unwrap_or(PointerButton::Primary)
     }
 
     /// Move an event's position onto the continuous drag line. Rebase first when the OS has
@@ -95,7 +95,7 @@ fn track_with(response: &Response, button: PointerButton, closes_undo: bool) {
         response.ctx.data_mut(|d| {
             let state = d.get_temp_mut_or_default::<State>(state_id());
             state.numeric = Some((response.id, pass));
-            state.middle = button == PointerButton::Middle;
+            state.held = Some(button);
             state.closes_undo = closes_undo;
         });
     }
@@ -132,8 +132,8 @@ pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
 /// window does not release it either.
 pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -> bool {
     let lost_focus = !raw.focused || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
-    let (primary_down, middle_down, last_pos, modifiers) =
-        ctx.input(|i| (i.pointer.primary_down(), i.pointer.middle_down(), i.pointer.latest_pos(), i.modifiers));
+    let held = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default().button();
+    let (down, last_pos, modifiers) = ctx.input(|i| (i.pointer.button_down(held), i.pointer.latest_pos(), i.modifiers));
     // A typed field that no longer has the focus, or was not drawn in the pass before, has ended
     // its typed value (#4894): a hidden field can keep the focus.
     let typing = ctx.data(|d| d.get_temp::<Id>(typing_id()));
@@ -148,7 +148,6 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
         }
         let state = d.get_temp_mut_or_default::<State>(state_id());
         let (button, was_active, closes_undo) = (state.button(), state.numeric.is_some(), state.closes_undo);
-        let down = if state.middle { middle_down } else { primary_down };
         if lost_focus
             && !injected
             && down

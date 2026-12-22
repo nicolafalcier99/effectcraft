@@ -623,3 +623,92 @@ fn an_arrow_drag_leaves_a_child_of_a_flattened_parent() {
     assert!(transform(&mut h, free, "position")[0] - f0[0] > 10.0, "the free layer moves");
     assert_eq!(transform(&mut h, child, "position"), c0, "the child is left alone");
 }
+
+/// World arrows of a layer scaled to 15% stay apart, and a drag on one moves a 100% layer selected
+/// with it by the same amount, about as far as the pointer goes.
+#[test]
+fn the_arrows_of_a_small_layer_stay_apart_and_move_the_others_alike() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut solid = |x: f64, scale: f64| {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, 180.0, 0.0]})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/scale", "value": [scale, scale, scale]})).unwrap();
+        id
+    };
+    let (small, large) = (solid(200.0, 15.0), solid(440.0, 100.0));
+    s.execute("layer.select", json!({"layers": [small, large]})).unwrap();
+    let mut h = run_app(s);
+    let [x, y, z] = ["x", "y", "z"].map(|a| centre(&h, &format!("viewer.gizmo.{small}.{a}")));
+    assert!(x.distance(y) > 10.0 && x.distance(z) > 5.0 && y.distance(z) > 5.0, "three arrows: {x:?} {y:?} {z:?}");
+    let px = |h: &Harness<'_, EffectcraftApp>, x: f32| effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [x, 0.0]).unwrap().x;
+    let zoom = f64::from((px(&h, 100.0) - px(&h, 0.0)) / 100.0);
+    let (a0, b0) = (transform(&mut h, small, "position"), transform(&mut h, large, "position"));
+    drag(&mut h, y, y + egui::vec2(0.0, 40.0));
+    let (a1, b1) = (transform(&mut h, small, "position"), transform(&mut h, large, "position"));
+    assert_eq!((a1[0], b1[0]), (a0[0], b0[0]), "along Y only");
+    assert!(((a1[1] - a0[1]) - 40.0 / zoom).abs() < 6.0 / zoom, "as far as the pointer: {a0:?} -> {a1:?}, zoom {zoom}");
+    assert!(((a1[1] - a0[1]) - (b1[1] - b0[1])).abs() < 1e-6, "both alike: {a0:?} -> {a1:?}, {b0:?} -> {b1:?}");
+}
+
+/// The value stored in `transform/rotation` of `layer`, before any expression.
+fn stored_rotation(h: &Harness<'_, EffectcraftApp>, layer: u64) -> f64 {
+    let comp = h.state().session.active_comp().unwrap();
+    comp.layer(effectcraft_engine::project::LayerId(layer)).unwrap().props.prop("transform/rotation").unwrap().value.as_f64()
+}
+
+/// A ring drag whose release was lost under a dialog is over: a later press turns nothing.
+#[test]
+fn a_ring_drag_is_forgotten_after_a_lost_release() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let to = a + (ring - a).rot90();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(ring));
+    h.step();
+    h.event(button(ring, true));
+    h.step();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(ring + (to - ring) * (k as f32 / 4.0)));
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    h.run_steps(2);
+    h.event(button(to, false));
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    let turned = stored_rotation(&h, solid);
+    assert!(turned.abs() > 1.0, "the ring drag turned it: {turned}");
+    let p = a - (ring - a);
+    h.event(egui::Event::PointerMoved(p));
+    h.step();
+    h.event(button(p, true));
+    h.step();
+    h.event(button(p, false));
+    h.run_steps(3);
+    assert_eq!(stored_rotation(&h, solid), turned);
+}
+
+/// A ring drag of a property with an expression starts from the value the drag writes, not from
+/// what the expression makes of it.
+#[test]
+fn a_ring_on_a_property_with_an_expression_does_not_jump() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": solid, "path": "transform/rotation", "expression": "value + 90"})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    // A short way round the ring: 10 degrees.
+    let (s, c) = 10.0_f32.to_radians().sin_cos();
+    let v = ring - a;
+    drag(&mut h, ring, a + egui::vec2(v.x * c - v.y * s, v.x * s + v.y * c));
+    let r = stored_rotation(&h, solid);
+    assert!(r.abs() > 2.0 && r.abs() < 30.0, "turned about 10 degrees from 0, not from 90: {r}");
+}

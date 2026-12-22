@@ -18,6 +18,8 @@ struct Scrub {
     /// Where the `object` drag last read the pointer (`interact_pointer_pos`), the release frame
     /// included.
     place: Option<Pos2>,
+    /// The button the `object` drag runs on.
+    button: PointerButton,
 }
 
 impl Scrub {
@@ -37,6 +39,7 @@ impl Scrub {
             modifiers: Modifiers::NONE,
             injected: false,
             place: None,
+            button: PointerButton::Primary,
         }
     }
 
@@ -56,7 +59,7 @@ impl Scrub {
                 // A viewer gesture: the drag's travel moves the object, and it opts in as the
                 // viewer does for the gestures that follow a wrapped pointer.
                 let resp = ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("object"), egui::Sense::drag());
-                track_viewer(&resp, PointerButton::Primary);
+                track_viewer(&resp, self.button);
                 self.value += f64::from(resp.drag_delta().x);
                 if resp.dragged() || resp.drag_stopped() {
                     self.place = resp.interact_pointer_pos();
@@ -104,10 +107,7 @@ impl Scrub {
     fn begin(&mut self) {
         self.frame(vec![], true);
         let p = pos2(105.0, 108.0);
-        self.frame(
-            vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
-            true,
-        );
+        self.frame(vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: self.button, pressed: true, modifiers: Modifiers::NONE }], true);
         self.move_to(p + vec2(10.0, 0.0));
     }
 }
@@ -167,6 +167,24 @@ fn numeric_drag_wraps_repeatedly_without_counting_the_teleport() {
     let before = s.value;
     s.move_to(target - vec2(3.0, 0.0));
     assert_eq!(s.value, before - 3.0, "coalesced movement after a left-edge warp is preserved");
+}
+
+/// A right-button drag (Alt + right-drag dollies a 3D view) goes on past the screen's edge too,
+/// and ends like any other when the window loses the focus with the button down.
+#[test]
+fn a_right_button_drag_wraps_and_ends_on_its_own_button() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.button = PointerButton::Secondary;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let target = *s.warps.last().expect("a right-button drag wraps at the screen's edge");
+    s.move_to(target);
+    let before = s.value;
+    s.move_to(target + vec2(20.0, 0.0));
+    assert_eq!(s.value, before + 20.0, "the drag carries on");
+    s.frame(vec![Event::WindowFocused(false)], false);
+    assert!(!s.ctx.input(|i| i.pointer.button_down(PointerButton::Secondary)), "the right button is let go");
 }
 
 /// An agent's `ui.drag` over the control channel scrubs the value but never moves the user's
@@ -896,4 +914,25 @@ fn pressing_primary_during_a_wrapped_middle_button_pan_does_not_jump_the_view() 
     rig.button(target + vec2(30.0, 0.0), PointerButton::Primary, true);
     let after = rig.app.ui.viewer.pan[0];
     assert!((after - before).abs() < 1.0, "pressing Primary with Middle held keeps the pan continuous: {before} -> {after}");
+}
+
+/// A mask vertex drag does not wrap: at the edge of the view it pans the view, and a wrap would
+/// add to that.
+#[test]
+fn a_vertex_drag_does_not_wrap_at_the_screen_edge() {
+    use serde_json::json;
+    let (mut session, solid) = viewer_session();
+    let mask =
+        session.execute("mask.new", json!({"layer": solid, "vertices": [[50, 50], [150, 50], [150, 150]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    session.execute("mask.selectVertices", json!({"vertices": [{"layer": solid, "mask": mask, "index": 0}]})).unwrap();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = crate::state::Tool::Selection;
+    rig.step(vec![]);
+    // (The solid's corner is at comp (220, 80).)
+    let press = rig.at([270.0, 130.0]);
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Primary, true);
+    rig.step(vec![Event::PointerMoved(press + vec2(30.0, 6.0))]);
+    assert_eq!(rig.step(vec![Event::PointerMoved(pos2(1599.0, press.y))]), None);
 }

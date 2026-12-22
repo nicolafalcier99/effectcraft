@@ -789,3 +789,40 @@ fn a_ring_or_scale_drag_takes_every_selected_3d_layer() {
     assert!(pos3(&mut h, other, "scale")[0] > 130.0, "the other selected layer scaled");
     assert_eq!(pos3(&mut h, locked, "scale")[0], 100.0);
 }
+
+/// A ring over a mask's outline takes the press, as the pointer there says: the layer turns and
+/// the mask stays.
+#[test]
+fn a_ring_over_a_mask_outline_takes_the_press() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    // The mask's left edge runs through that point of the ring (the solid's corner is at comp
+    // (220, 80), and with no camera layer the view shows its plane as the comp does).
+    let q = effectcraft_ui_egui::panels::viewer::screen_to_comp(&h.ctx, ring).unwrap();
+    let (x, y) = (q[0] - 220.0, q[1] - 80.0);
+    let corners = [[x, y - 30.0], [x + 60.0, y - 30.0], [x + 60.0, y + 30.0], [x, y + 30.0]];
+    let mask = h.state_mut().session.execute("mask.new", json!({"layer": solid, "vertices": corners, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    let points = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layer(effectcraft_engine::project::LayerId(solid)).unwrap();
+        l.masks().unwrap().groups().find(|g| g.uid == mask).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
+    };
+    let before = points(&h);
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(points(&h), before, "the mask stays");
+    assert!(rot(&mut h, solid, "rotation").abs() > 20.0, "the ring turned the layer");
+}

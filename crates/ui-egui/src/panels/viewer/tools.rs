@@ -3,7 +3,7 @@ use super::gesture::{Gesture, HANDLE, pen_id};
 use super::gizmo3d::{ARROW_GRAB, segment_distance, size_for_distance};
 use super::pen::PenAction;
 use super::{
-    CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov, three_d, vec2, vt,
+    CameraState, Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov, three_d, vec2, vt,
 };
 use effectcraft_engine::geom::vec3;
 
@@ -20,19 +20,27 @@ pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)], 
     hits.iter().filter(|h| dist(h.1) < ARROW_GRAB).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
 }
 
-/// The mask outline a press at `p` takes, with the comp point of it nearest `p`: none where a gizmo arrow (`axes`) or
-/// a box handle (`handles`) is drawn over it, as those take the press.
+/// The mask outline a press at `p` takes, with the comp point of it nearest `p`: none where a gizmo arrow (`axes`),
+/// scale handle or ring (`parts`) or a box handle (`handles`) is drawn over it, as those take the press. Locked masks
+/// and the masks of locked layers of `comp` have none to take.
 pub(super) fn outline_at<'a>(
     paths: &'a [ov::PathInfo],
+    comp: &Comp,
     map: &ViewerMap,
     axes: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3], usize)],
+    parts: &[super::gizmo3d::Part],
     mut handles: impl Iterator<Item = Pos2>,
     p: Pos2,
 ) -> Option<(&'a ov::PathInfo, [f64; 2])> {
-    if axis_at(axes, p).is_some() || handles.any(|h| h.distance(p) < HANDLE + 2.0) {
+    if axis_at(axes, p).is_some() || super::gizmo3d::part_at(parts, p).is_some() || handles.any(|h| h.distance(p) < HANDLE + 2.0) {
         return None;
     }
-    ov::mask_edge_at(paths, map, p, 6.0)
+    ov::mask_edge_at(paths.iter().filter(|path| !on_locked_layer(comp, path)), map, p, 6.0)
+}
+
+/// `path` is on a locked layer of `comp`.
+pub(super) fn on_locked_layer(comp: &Comp, path: &ov::PathInfo) -> bool {
+    comp.layer(path.layer).is_some_and(|l| l.switches.locked)
 }
 
 /// World to parent space for a 3D layer (identity without a parent).

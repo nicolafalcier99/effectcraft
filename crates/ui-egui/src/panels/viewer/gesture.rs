@@ -237,9 +237,10 @@ pub(super) enum Gesture {
 impl Gesture {
     /// Whether the drag follows the pointer's travel, so it may carry on past the screen's edge
     /// (the pointer reappears on the opposite side, `pointer_wrap`): moving (a layer or a light),
-    /// scaling, rotating, turning the camera, panning, and dragging vertices, tangents, pins and the anchor. A drag
+    /// scaling, rotating, turning the camera, panning, and dragging pins and the anchor. A drag
     /// that draws a box or a shape, places a point, or is sampled against the clock stays put:
-    /// its end is where the pointer is.
+    /// its end is where the pointer is. Vertex and tangent drags stay put too: at the edge of the
+    /// view it pans under them, which already takes them on without end (a wrap would add to it).
     pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
         match self {
             Self::Move { .. }
@@ -251,8 +252,6 @@ impl Gesture {
             | Self::ScaleAxis { .. }
             | Self::Anchor { .. }
             | Self::Pan { .. }
-            | Self::Vertices { .. }
-            | Self::Tangent { .. }
             | Self::PuppetPin { .. }
             | Self::PuppetRotate { .. }
             | Self::PuppetScale { .. } => true,
@@ -262,6 +261,8 @@ impl Gesture {
             | Self::ObjectMatteBox { .. }
             | Self::PuppetRecord { .. }
             | Self::Pen { .. }
+            | Self::Vertices { .. }
+            | Self::Tangent { .. }
             | Self::Track { .. }
             | Self::Overlay(_) => false,
         }

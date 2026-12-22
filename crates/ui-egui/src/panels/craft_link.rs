@@ -521,6 +521,15 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     finish(app, ctx, d, &answer);
 }
 
+/// Cancel the dialog from outside its own pass (Escape in the shortcuts): what the Cancel button
+/// does. A running import is stopped, and what already came in is placed.
+pub(crate) fn close(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    let mut d = app.dialog_state.craft_link.clone();
+    // (An answer that arrived since the dialog's last pass is taken in first.)
+    poll(app, &mut d);
+    finish(app, ctx, d, &Answer { close: true, ..Answer::default() });
+}
+
 /// Act on the pass's answer: read the list again, import, close, or pick another project.
 fn finish(app: &mut EffectcraftApp, ctx: &egui::Context, mut d: ImportState, answer: &Answer) {
     if answer.refresh {
@@ -607,6 +616,24 @@ mod tests {
         let mut d = ImportState { path: "/p/film.fcproj".into(), job: Some("task:999".into()), ..ImportState::default() };
         assert!(!poll(&app, &mut d));
         assert!(d.job.is_none() && d.listed && !d.errors.is_empty(), "neither running nor in the log: an error, not a spinner for ever");
+    }
+
+    /// Escape in the shortcuts is the Cancel button: it stops the job and places what came in.
+    #[test]
+    fn escape_stops_the_import_and_places_what_came_in() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        open(&mut app, "/p/film.fcproj");
+        let d = &mut app.dialog_state.craft_link;
+        d.listed = true;
+        d.job = Some("task:999".into());
+        d.importing = true;
+        d.linked = vec![999_999];
+        d.place = Some(crate::panels::craft_link_in::Place { comp: 999_999, position: None });
+        close(&mut app, &ctx);
+        assert!(app.dialog.is_none());
+        assert!(app.dialog_state.craft_link.path.is_empty() && app.dialog_state.craft_link.job.is_none(), "the dialog's state is dropped");
+        assert!(!app.ui.status.is_empty(), "what came in went to be placed (in a comp that is gone: it says so)");
     }
 
     #[test]

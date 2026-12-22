@@ -29,6 +29,8 @@ const ROTATIONS: [&str; 3] = ["rotationX", "rotationY", "rotation"];
 /// The arrows' length: 60 points where the view shows the layer at its size (`60 / zoom` comp
 /// pixels along its axis). The rings and scale handles are sized in the same units.
 const ARROW: f64 = 60.0;
+/// The shortest a small Scale makes a world arrow (points).
+const LEAST_ARROW: f64 = 16.0;
 /// How near (points) a press must come to an arrow's grabbed stretch to take it.
 pub(super) const ARROW_GRAB: f32 = 6.0;
 /// The share of an arrow, from the anchor point, that is the anchor point's: a free drag.
@@ -90,14 +92,32 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
             let own = w.apply_vec(axis);
             let (pc, from, to, world_dir) =
                 if object { (proj * w, a3, a3 + axis, own) } else { (proj, wp, wp + axis * (own.length() / len), axis * (own.length() / len)) };
-            let [o, e] = project_segment(&pc, from, to)?;
-            let mut s = [e[0] - o[0], e[1] - o[1]];
-            if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
-                let k = 24.0 / zoom;
-                s = [k, -k];
-            }
+            let points = |v: [f64; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt() * zoom;
+            let stub = [24.0 / zoom, -24.0 / zoom];
+            // `shown`: the arrow as drawn; `s` and `world_dir`: the step a drag along it takes.
+            let (o, s, shown, world_dir) = if object {
+                let [o, e] = project_segment(&pc, from, to)?;
+                let mut s = [e[0] - o[0], e[1] - o[1]];
+                if points(s) < 12.0 {
+                    s = stub;
+                }
+                (o, s, s, world_dir)
+            } else {
+                // Whether a world axis points at the camera is a matter of the axis itself, not of
+                // the layer's Scale: a small one shortens the arrow, down to a length that still
+                // tells the three apart and can be grabbed.
+                let [o, e] = project_segment(&pc, wp, wp + axis)?;
+                let full = [e[0] - o[0], e[1] - o[1]];
+                if points(full) < 12.0 {
+                    (o, stub, stub, axis)
+                } else {
+                    let scaled = project_segment(&pc, from, to).map_or(0.0, |[a, b]| points([b[0] - a[0], b[1] - a[1]]));
+                    let k = scaled.max(points(full).min(LEAST_ARROW)) / points(full);
+                    (o, full, [full[0] * k, full[1] * k], axis)
+                }
+            };
             let dir = pinv.apply_vec(world_dir);
-            let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
+            let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + shown[0], o[1] + shown[1]]));
             Some(Arrow { axis: axis_index, name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
         .collect()
@@ -511,7 +531,7 @@ pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], a
 /// the copy and the drag are one undo step, and the layers themselves turn if the copy fails.
 pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, part: &Part, press: Pos2, alt: bool) -> Option<Gesture> {
     let l = ectx.comp.layer(part.layer)?;
-    let tr = l.transform()?;
+    l.transform()?;
     let rotation = ROTATIONS.get(part.axis)?;
     let property = match part.kind {
         PartKind::Ring { .. } => *rotation,
@@ -529,6 +549,10 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
         let n = ids.len();
         ids = alt_copies(app, ui, &ids).filter(|copies| copies.len() == n).unwrap_or(ids);
     }
+    // A drag writes the value before the expression, so it starts from that one.
+    let keyed = |o: &Layer, name: &str| o.transform().and_then(|tr| tr.get(name)).map(|p| p.value_at(o.layer_time(ectx.time)));
+    let turned_from = |o: &Layer| keyed(o, rotation).map_or(0.0, |v| v.as_f64());
+    let scaled_from = |o: &Layer| keyed(o, "scale").map_or([100.0; 3], |v| v.as_vec3());
     let layer = LayerId(*ids.first()?);
     let rest = ids.iter().skip(1).map(|id| LayerId(*id)).zip(others);
     Some(match &part.kind {
@@ -539,16 +563,16 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
             last: press,
             last_angle: plane_angle_at(plane, press),
             turned: 0.0,
-            start: ectx.f(l, tr, rotation, 0.0),
-            others: rest.filter_map(|(id, o)| Some((id, ectx.f(o, o.transform()?, rotation, 0.0)))).collect(),
+            start: turned_from(l),
+            others: rest.map(|(id, o)| (id, turned_from(o))).collect(),
             plane: *plane,
             free: *free,
         },
         PartKind::Scale { dir, .. } => Gesture::ScaleAxis {
             layer,
             axis: part.axis,
-            start_scale: ectx.v3(l, tr, "scale", [100.0; 3]),
-            others: rest.filter_map(|(id, o)| Some((id, ectx.v3(o, o.transform()?, "scale", [100.0; 3])))).collect(),
+            start_scale: scaled_from(l),
+            others: rest.map(|(id, o)| (id, scaled_from(o))).collect(),
             dir: [dir.x, dir.y],
             press,
         },

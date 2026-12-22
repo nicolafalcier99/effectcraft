@@ -1382,9 +1382,8 @@ fn shift_drag_snaps_a_mask_vertex_along_its_axis_only() {
     assert!((v[1] - 143.0).abs() < 1e-6, "and stays on the axis: {v:?}");
 }
 
-/// Nick, 2026-12-12 (layer "two cakes", Mask 1 and Mask 2: "I can't select mask 1"): a click on any
-/// mask's outline selects that mask's points and a drag from the outline moves the whole mask, as in
-/// After Effects; it works for every mask of the layer, not only the one drawn last.
+/// A click on any mask's outline selects that mask's points and a drag from the outline moves the
+/// whole mask, as in After Effects; it works for every mask of the layer, not only the one drawn last.
 #[test]
 fn a_mask_outline_selects_and_moves_that_mask() {
     let mut h = harness();
@@ -5396,4 +5395,29 @@ fn a_handle_drag_only_shows_the_snap_it_took() {
     assert!(shown.iter().any(|[a, b]| (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5), "{shown:?}");
     h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.run_steps(2);
+}
+
+/// The outline of a locked mask, or of a mask on a locked layer, is neither selected nor dragged.
+#[test]
+fn a_locked_mask_outline_stays() {
+    for lock_layer in [false, true] {
+        let mut h = harness();
+        let plate = layer_id(&h, "Plate");
+        let uid = long_edge_mask(&mut h);
+        let s = &mut h.state_mut().session;
+        if lock_layer {
+            s.execute("layer.setSwitch", json!({"layers": [plate], "switch": "locked", "value": true})).unwrap();
+        } else {
+            s.execute("layer.mask.lock", json!({"layer": plate, "mask": uid, "value": true})).unwrap();
+        }
+        s.state.selected_layers = vec![effectcraft_engine::project::LayerId(plate)];
+        h.run_steps(2);
+        let before = mask_points(&h, uid);
+        let at = screen(&h, [320.0, 100.0]);
+        click(&mut h, at);
+        assert!(h.state().session.state.selected_vertices.is_empty(), "locked layer {lock_layer}: nothing selected");
+        h.run_steps(5);
+        drag(&mut h, at, at + vec2(0.0, 30.0));
+        assert_eq!(mask_points(&h, uid), before, "locked layer {lock_layer}: the mask stays");
+    }
 }

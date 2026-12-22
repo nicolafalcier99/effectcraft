@@ -107,10 +107,16 @@ pub(crate) fn insert_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32
 
 /// The mask (not a shape path) whose outline passes within `tol` points of `pos`, and the comp point
 /// of the outline nearest `pos`: a press there selects that mask and a drag moves it. Every mask of
-/// the layer counts, the nearest outline wins.
-pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(&'a PathInfo, [f64; 2])> {
-    let (layer, uid, i, t) = segment_at(paths.iter().filter(|p| p.is_mask), map, pos, tol)?;
-    let p = paths.iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)?;
+/// the layer counts, the nearest outline wins; a locked mask's doesn't (the caller leaves out the
+/// masks of locked layers).
+pub(crate) fn mask_edge_at<'a>(
+    paths: impl IntoIterator<Item = &'a PathInfo> + Clone,
+    map: &ViewerMap,
+    pos: Pos2,
+    tol: f32,
+) -> Option<(&'a PathInfo, [f64; 2])> {
+    let (layer, uid, i, t) = segment_at(paths.clone().into_iter().filter(|p| p.is_mask && !p.locked), map, pos, tol)?;
+    let p = paths.into_iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)?;
     let c = segment(&p.sp, i)?;
     let q = cubic(c[0], c[1], c[2], c[3], t);
     let at = p.m.apply(gv2(q[0], q[1]));

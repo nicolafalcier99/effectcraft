@@ -419,6 +419,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         crate::panels::purge_confirm::close(app, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
+    } else if app.dialog == Some(crate::Dialog::CraftLinkImport) {
+        crate::panels::craft_link::close(app, ctx);
     } else {
         if app.dialog == Some(crate::Dialog::Settings)
             && let Some(p) = app.dialog_state.prefs_snapshot.take()
@@ -455,6 +457,10 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
     if app.dialog == Some(crate::Dialog::CommandPalette) {
         crate::panels::dialogs::close_palette(app, ctx);
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::CraftLinkImport) {
+        crate::panels::craft_link::close(app, ctx);
         return;
     }
     // Escape in Settings is Cancel: restore the settings from when it opened.
@@ -767,7 +773,10 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
     }
     // A drag while Z is held navigates (After Effects + Blender keys): its release won't pick the
     // Zoom tool. A click doesn't count, a tap being a press and release with no drag between.
-    if ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.egui_wants_keyboard_input() {
+    // (The viewer's pointer too: its window hands only the keys to this one.)
+    let viewer = crate::panels::viewer::pointer_viewport(ctx);
+    let dragging = ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.input_for(viewer, |i| i.pointer.is_decidedly_dragging());
+    if dragging || crate::framework::widget_has_keyboard(ctx) {
         ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
     }
     drop_stale_z_tap(ctx);

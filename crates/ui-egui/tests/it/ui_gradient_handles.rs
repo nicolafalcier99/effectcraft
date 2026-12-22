@@ -147,3 +147,44 @@ fn handles_show_only_for_a_selected_gradient() {
     h.run_steps(3);
     assert!(handle(&h, ids.end).is_none(), "View ▸ Show Layer Controls off hides them");
 }
+
+/// A drag of `button` from `from` by `by`, with Spacebar held or not.
+fn drag_button(h: &mut Harness<'_, EffectcraftApp>, button: egui::PointerButton, space: bool, from: Pos2, by: egui::Vec2) {
+    let key = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    h.event(egui::Event::PointerMoved(from));
+    if space {
+        h.event(key(true));
+    }
+    h.run_steps(2);
+    h.event(egui::Event::PointerButton { pos: from, button, pressed: true, modifiers: Default::default() });
+    h.step();
+    for k in 1..=8 {
+        h.event(egui::Event::PointerMoved(from + by * (k as f32 / 8.0)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: from + by, button, pressed: false, modifiers: Default::default() });
+    h.step();
+    if space {
+        h.event(key(false));
+    }
+    h.run_steps(3);
+}
+
+/// A handle leaves the navigation drags alone: Spacebar and the middle button pan the picture
+/// from on top of it, and the right button moves nothing.
+#[test]
+fn navigation_drags_on_a_handle_do_not_move_the_point() {
+    let (mut s, ids) = setup(false, |_, _, _| {});
+    s.state.selected_props = vec![(LayerId(ids.layer), ids.gfill)];
+    let mut h = harness(s);
+    let end = point(&h, &ids, ids.end);
+    for (button, space, pans) in
+        [(egui::PointerButton::Primary, true, true), (egui::PointerButton::Middle, false, true), (egui::PointerButton::Secondary, false, false)]
+    {
+        let at = handle(&h, ids.end).unwrap();
+        let pan = h.state().ui.viewer.pan;
+        drag_button(&mut h, button, space, at, vec2(40.0, 20.0));
+        assert_eq!(point(&h, &ids, ids.end), end, "{button:?}: the point stays");
+        assert_eq!(h.state().ui.viewer.pan != pan, pans, "{button:?}: the picture's pan");
+    }
+}

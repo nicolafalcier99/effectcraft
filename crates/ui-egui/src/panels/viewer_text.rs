@@ -1286,7 +1286,7 @@ pub fn hook(
                 exec(app, "text.setSelection", json!({"anchor": r.start, "caret": r.end}));
                 owns = true;
             }
-            _ if !on_gizmo && !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
+            _ if !on_gizmo && !nav_key && !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
                 if let Some(e) = text_layer_at(app, ectx, map, p, false, None) {
                     exec(app, "text.edit", json!({"layer": e.layer.id.0}));
                     ui.memory_mut(|m| m.request_focus(focus_id()));
