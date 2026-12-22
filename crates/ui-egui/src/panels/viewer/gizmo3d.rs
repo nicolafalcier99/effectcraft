@@ -15,8 +15,8 @@ use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde_json::json;
 
 use super::{
-    EffectcraftApp, Gesture, ViewerMap, alt_copies, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor, rotate_value, three_d,
-    turn_delta,
+    EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, anchor_in_comp, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor,
+    rotate_value, selected_others, three_d, turn_delta,
 };
 
 /// The axes' colours: X red, Y green, Z blue.
@@ -143,8 +143,12 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    /// The mode in the preferences (`move` for anything unknown).
+    /// The mode shown: the rings with the Rotation tool, whatever the preference says (which the
+    /// tool leaves as it is), else the preference's (`move` for anything unknown).
     pub(super) fn of(app: &EffectcraftApp) -> Mode {
+        if app.ui.tool == Tool::Rotate {
+            return Mode::Rotate;
+        }
         match app.session.prefs.three_d.gizmo_mode.as_str() {
             "rotate" => Mode::Rotate,
             "scale" => Mode::Scale,
@@ -178,7 +182,8 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
         // world arrows a handle that lands in an arrow's grab zone moves out along its axis.
         let own = if object { None } else { Some(axis_arrows(ectx, l, a, map, true, size)) };
         let handles = own.as_ref().unwrap_or(&arrows);
-        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g)).map(|p| clear_of_arrows(p, &arrows)));
+        let dirs = axis_dirs(ectx, l, a, map, size);
+        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g, dirs.get(g.axis).copied().flatten())).map(|p| clear_of_arrows(p, &arrows)));
         parts.extend(rings(ectx, l, a, map, size));
     }
     parts.retain(|p| match p.kind {
@@ -214,16 +219,45 @@ pub(super) fn size_for_distance(ectx: &EvalCtx, l: &Layer, a: [f64; 3], zoom: f6
 
 /// The scale handle beyond arrow `g` of layer `layer`: 72 points along the axis where the arrow
 /// reaches 60, and never nearer the tip than the arrow's reach and its own together, so a press
-/// on it is the handle's even where the axis is foreshortened.
-fn scale_handle(layer: LayerId, g: &Arrow) -> Option<Part> {
+/// on it is the handle's even where the axis is foreshortened. `axis` is the layer's own axis on
+/// screen ([`axis_dirs`]): an arrow made short by a small Scale, or none at all at 0, shows as a
+/// stub, and the handle stays on the axis all the same. Without it the arrow's direction is taken.
+fn scale_handle(layer: LayerId, g: &Arrow, axis: Option<Vec2>) -> Option<Part> {
     let along = g.tip - g.tail;
     let len = along.length();
     if !len.is_finite() || len < 1e-3 {
         return None;
     }
-    let dir = along / len;
+    let dir = axis.unwrap_or(along / len);
     let gap = (len * (SCALE_AT / ARROW - 1.0) as f32).max(ARROW_GRAB + SCALE_GRAB);
-    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tip + dir * gap, dir } })
+    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tail + dir * (len + gap), dir } })
+}
+
+/// The unit direction on screen of each of 3D layer `l`'s own axes, out from its anchor point `a`,
+/// whatever its Scale (the other way where the Scale is negative, as its arrow points). None for an
+/// axis that points at the camera or nearly (under 12 of the arrows' 60 points), and for cameras
+/// and lights, which have no Scale.
+fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> [Option<Vec2>; 3] {
+    let mut out = [None; 3];
+    if l.is_camera() || l.is_light() {
+        return out;
+    }
+    let (Some(tr), Some([_, _, frame])) = (l.transform(), rotation_frames(ectx, l)) else { return out };
+    let turned = frame * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
+    let way = ectx.v3(l, tr, "scale", [100.0; 3]).map(|s| if s < 0.0 { -1.0 } else { 1.0 });
+    let r = ARROW / (map.zoom as f64).max(1e-6) * size;
+    let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
+    let centre = ectx.world_matrix(l).apply(Vec3::from(a));
+    let parent = ectx.parents_matrix(l);
+    let units = [vec3(way[0] * r, 0.0, 0.0), vec3(0.0, way[1] * r, 0.0), vec3(0.0, 0.0, way[2] * r)];
+    for (dir, unit) in out.iter_mut().zip(units) {
+        let Some([o, e]) = project_segment(&pc, centre, centre + parent.apply_vec(turned.apply_vec(unit))) else { continue };
+        let along = map.to_screen(e) - map.to_screen(o);
+        if along.length() >= 12.0 {
+            *dir = Some(along.normalized());
+        }
+    }
+    out
 }
 
 /// Scale handle `p` pushed out along its axis until neither it nor its grab zone touches any of
@@ -470,78 +504,104 @@ pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], a
     }
 }
 
-/// The layer an Alt-drag on `id`'s gizmo turns or scales: its copy (`edit.duplicate` selects it;
-/// the copy and the drag are one undo step), or the layer itself when the copy fails, as an
-/// Alt-drag on a layer does.
-fn copy_of(app: &mut EffectcraftApp, ui: &egui::Ui, id: LayerId) -> Option<LayerId> {
-    match alt_copies(app, ui, &[id.0]) {
-        Some(copies) => copies.first().copied().map(LayerId),
-        None => Some(id),
-    }
-}
-
 /// The drag a press at `press` on `part` starts: a ring turns its Rotation about the anchor point,
-/// a scale handle scales. With `alt` (Option) the layer is copied first and the copy turns or
-/// scales, as an Option-drag on the layer or an arrow moves a copy (DESIGN §6).
+/// a scale handle scales, and every other selected, unlocked 3D layer that has the property turns
+/// or scales with it, each from its own value. With `alt` (Option) the layers are copied first and
+/// the copies turn or scale, as an Option-drag on the layer or an arrow moves copies (DESIGN §6);
+/// the copy and the drag are one undo step, and the layers themselves turn if the copy fails.
 pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, part: &Part, press: Pos2, alt: bool) -> Option<Gesture> {
     let l = ectx.comp.layer(part.layer)?;
     let tr = l.transform()?;
     let rotation = ROTATIONS.get(part.axis)?;
-    // (read off the layer as the press found it: its copy starts out the same)
-    let layer = if alt { copy_of(app, ui, l.id)? } else { l.id };
+    let property = match part.kind {
+        PartKind::Ring { .. } => *rotation,
+        PartKind::Scale { .. } => "scale",
+    };
+    // (A layer at or behind the camera stays: turning the camera the view looks through would swing
+    // the whole view.)
+    let others: Vec<&Layer> = selected_others(app, ectx.comp, l.id)
+        .into_iter()
+        .filter(|o| o.is_3d() && anchor_in_comp(ectx, o).is_some() && o.transform().is_some_and(|tr| tr.get(property).is_some()))
+        .collect();
+    // (read off the layers as the press found them: their copies start out the same)
+    let mut ids: Vec<u64> = std::iter::once(l.id).chain(others.iter().map(|o| o.id)).map(|id| id.0).collect();
+    if alt {
+        let n = ids.len();
+        ids = alt_copies(app, ui, &ids).filter(|copies| copies.len() == n).unwrap_or(ids);
+    }
+    let layer = LayerId(*ids.first()?);
+    let rest = ids.iter().skip(1).map(|id| LayerId(*id)).zip(others);
     Some(match &part.kind {
         PartKind::Ring { pivot, plane, free, .. } => Gesture::RotateAxis {
             layer,
             axis: part.axis,
             pivot: *pivot,
+            last: press,
             last_angle: plane_angle_at(plane, press),
             turned: 0.0,
             start: ectx.f(l, tr, rotation, 0.0),
+            others: rest.filter_map(|(id, o)| Some((id, ectx.f(o, o.transform()?, rotation, 0.0)))).collect(),
             plane: *plane,
             free: *free,
         },
-        PartKind::Scale { dir, .. } => {
-            Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y], press }
-        }
+        PartKind::Scale { dir, .. } => Gesture::ScaleAxis {
+            layer,
+            axis: part.axis,
+            start_scale: ectx.v3(l, tr, "scale", [100.0; 3]),
+            others: rest.filter_map(|(id, o)| Some((id, ectx.v3(o, o.transform()?, "scale", [100.0; 3])))).collect(),
+            dir: [dir.x, dir.y],
+            press,
+        },
     })
 }
 
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `pos` (screen): the
 /// turn round the anchor point in the ring's plane since the last frame is added, as the Rotation
 /// tool counts it (on past a full turn), the gesture is stored back under `gid`, and the Rotation
-/// is set (Shift snaps it to 45° steps, as with the Rotation tool). In the ring's middle the
-/// pointer's angle round the anchor point means nothing (it swings half a turn as the pointer
-/// passes the anchor point): the turn waits there, following the angle, and goes on from where the
-/// pointer comes out. A step from or to where no point of the ring's plane in front of the camera
-/// shows adds nothing either ([`turn_delta`] of an angle that is not a number).
+/// is set (Shift snaps it to 45° steps, as with the Rotation tool); the drag's other layers turn by
+/// the same amount. In the ring's middle the pointer's angle round the anchor point means nothing
+/// (it swings half a turn as the pointer passes the anchor point): a step that goes into or through
+/// the middle adds nothing, even when a fast drag crosses it between two frames; the turn waits,
+/// following the angle, and goes on from where the pointer comes out. (Past the screen's edge the
+/// drag's coordinates stay continuous, `pointer_wrap`, so a wrap is no step across.) A step from or
+/// to where no point of the ring's plane in front of the camera shows adds nothing either
+/// ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, pivot, last_angle, turned, start, plane, free } = g else { return };
+    let Gesture::RotateAxis { layer, axis, pivot, last, last_angle, turned, start, others, plane, free } = g else { return };
     let angle = plane_angle_at(&plane, pos);
-    let middle = pos.distance(pivot) < free;
+    let middle = segment_distance(pivot, [last, pos]) < free;
     let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last_angle: angle, turned, start, plane, free }));
+    ui.data_mut(|d| {
+        d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last: pos, last_angle: angle, turned, start, others: others.clone(), plane, free })
+    });
     if middle {
         return;
     }
     let Some(rotation) = ROTATIONS.get(axis) else { return };
     let value = rotate_value(start, turned, shift);
-    let _ = app
-        .session
-        .execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge, "editAllSelected": true}));
+    let path = format!("transform/{rotation}");
+    for (lid, from) in std::iter::once((layer, start)).chain(others) {
+        let v = from + (value - start);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": path, "value": v, "merge": merge, "editAllSelected": true}));
+    }
 }
 
 /// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`) with the pointer at `at` (screen
 /// points), the frame of the release included: the Scale [`scaled`] gives for the way from where
-/// the button went down.
+/// the button went down, for every layer of the drag from its own Scale.
 pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, at: Pos2, all: bool, merge: &str) {
-    let Gesture::ScaleAxis { layer, axis, start_scale, dir, press } = g else { return };
-    let value = scaled(start_scale, axis, at - press, dir, all);
-    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge, "editAllSelected": true}));
+    let Gesture::ScaleAxis { layer, axis, start_scale, others, dir, press } = g else { return };
+    for (lid, start) in std::iter::once((layer, start_scale)).chain(others) {
+        let value = scaled(start, axis, at - press, dir, all);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": value, "merge": merge, "editAllSelected": true}));
+    }
 }
 
 /// The Scale for a scale handle dragged `d` points: `start` with axis `axis` (every axis with
 /// `all`, Shift) times 1 + the travel along the handle's unit direction `dir` / 72 points, the
-/// factor never below 0.01. Non-finite input leaves `start`.
+/// factor never below 0.01. An axis at 0 has nothing to multiply: it grows from 0, by 100% per 72
+/// points of travel as an axis at 100% does, and stays 0 for a travel inward. Non-finite input
+/// leaves `start`.
 fn scaled(start: [f64; 3], axis: usize, d: Vec2, dir: [f32; 2], all: bool) -> [f64; 3] {
     let travel = (d.x * dir[0] + d.y * dir[1]) as f64;
     if !travel.is_finite() {
@@ -551,7 +611,7 @@ fn scaled(start: [f64; 3], axis: usize, d: Vec2, dir: [f32; 2], all: bool) -> [f
     let mut out = start;
     for (k, s) in out.iter_mut().enumerate() {
         if all || k == axis {
-            *s *= f;
+            *s = if s.abs() < 1e-6 { (100.0 * (f - 1.0)).max(0.0) } else { *s * f };
         }
     }
     if out.iter().all(|s| s.is_finite()) { out } else { start }

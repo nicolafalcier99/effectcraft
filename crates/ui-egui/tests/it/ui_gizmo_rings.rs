@@ -3,8 +3,10 @@
 //! three), each drag one undo step. A press takes the arrows first, then the scale handles, then
 //! the rings, then the box handles and the layer itself.
 
+use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::View3D;
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::state::Tool;
 use egui::{Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -635,4 +637,155 @@ fn a_locked_layer_keeps_its_arrows_in_every_mode() {
         assert_eq!(pieces, in_move, "a locked layer in {mode} paints its X arrow as in Move");
         assert_eq!(paths, 0, "a locked layer in {mode} shows no ring");
     }
+}
+
+/// One drag from `from` to `to` in a single step, as a fast pointer makes it between two frames.
+fn jump(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+}
+
+/// One frame can carry the pointer from one side of the anchor point to the other without a
+/// sample in the ring's middle: the way between the two counts, not only where it ends.
+#[test]
+fn a_fast_ring_drag_across_the_middle_does_not_flip_the_layer() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    jump(&mut h, ring, a - (ring - a));
+    let r = rot(&mut h, solid, "rotation");
+    assert!(r.abs() < 45.0, "no half turn: {r}");
+}
+
+/// The handle at Scale 0 lies where it lies at Scale 100 (the layer's own axis), and dragging it
+/// outward brings the axis back, one axis or (Shift) all of them.
+#[test]
+fn a_scale_handle_brings_a_layer_back_from_scale_zero() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let way = |h: &Harness<'_, EffectcraftApp>, axis: &str| {
+        (centre(h, &format!("viewer.gizmo.{solid}.scale.{axis}")) - centre(h, &format!("viewer.anchor.{solid}"))).normalized()
+    };
+    let full = [way(&h, "x"), way(&h, "y")];
+    for (scale, mods) in [([0.0, 100.0, 100.0], Modifiers::NONE), ([0.0, 0.0, 0.0], Modifiers::SHIFT)] {
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": scale})).unwrap();
+        settle(&mut h);
+        assert!(way(&h, "x").dot(full[0]) > 0.99, "{scale:?}: X stays on its axis");
+        if mods.shift {
+            assert!(way(&h, "y").dot(full[1]) > 0.99, "{scale:?}: Y stays on its axis");
+        }
+        let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+        let to = x + way(&h, "x") * 36.0;
+        drag_with(&mut h, x, to, PointerButton::Primary, mods, &[], &[]);
+        let s = pos3(&mut h, solid, "scale");
+        assert!(s[0] > 10.0, "{scale:?}: X grew: {s:?}");
+        assert!(!mods.shift || (s[1] > 10.0 && s[2] > 10.0), "{scale:?}: every axis grew: {s:?}");
+    }
+}
+
+/// With the Rotation tool the selected 3D layer shows its rings, and a drag on one turns the
+/// matching rotation; the Move | Rotate | Scale preference is left as it was.
+#[test]
+fn the_rotation_tool_shows_and_grabs_the_rings() {
+    let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    let mode = h.state().session.prefs.three_d.gizmo_mode.clone();
+    h.state_mut().ui.tool = Tool::Rotate;
+    settle(&mut h);
+    assert!(!has(&h, &format!("viewer.gizmo.{solid}.x")), "no arrow that takes no press");
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert!(rot(&mut h, solid, "rotation").abs() > 20.0, "the Z ring turned Rotation");
+    assert_eq!((rot(&mut h, solid, "rotationX"), rot(&mut h, solid, "rotationY")), (0.0, 0.0));
+    assert_eq!(h.state().session.prefs.three_d.gizmo_mode, mode, "the preference is untouched");
+}
+
+/// A click on a ring outside the layer keeps the selection; a click beside it does not.
+#[test]
+fn a_click_on_a_ring_keeps_the_selection() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    // Small enough that the rings lie outside it.
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [10.0, 10.0, 100.0]})).unwrap();
+    settle(&mut h);
+    let selected = h.state().session.state.selected_layers.clone();
+    click_id(&mut h, &format!("viewer.gizmo.{solid}.ring.z"));
+    assert_eq!(h.state().session.state.selected_layers, selected, "the ring's click");
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    jump(&mut h, a + egui::vec2(150.0, 90.0), a + egui::vec2(150.0, 90.0));
+    assert!(h.state().session.state.selected_layers.is_empty(), "a click beside the gizmo still deselects");
+}
+
+/// A double-click on a ring over a precomp opens nothing.
+#[test]
+fn a_double_click_on_a_ring_over_a_precomp_opens_nothing() {
+    let mut s = Session::default();
+    let inner = s.execute("comp.new", json!({"name": "Inner", "width": 640, "height": 360, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("layer.addItem", json!({"item": inner})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 20, "height": 20})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    let main = h.state().session.active_comp_id();
+    let at = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    // Both clicks in one frame, so they count as a double-click at the harness's long steps.
+    for pressed in [true, false, true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().session.active_comp_id(), main, "the precomp stayed closed");
+}
+
+/// A ring or scale handle drag turns or scales every selected 3D layer from its own value, as one
+/// undo step; a locked layer and a 2D layer stay.
+#[test]
+fn a_ring_or_scale_drag_takes_every_selected_3d_layer() {
+    let (mut h, solid) = harness(1, "effectcraft");
+    let s = &mut h.state_mut().session;
+    let mut add = |x: f64, three_d: bool| {
+        let id = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 60, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": three_d})).unwrap();
+        let position = if three_d { json!([x, 90.0, 0.0]) } else { json!([x, 90.0]) };
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": position})).unwrap();
+        id
+    };
+    let (other, locked, flat) = (add(100.0, true), add(540.0, true), add(320.0, false));
+    s.execute("prop.set", json!({"layer": other, "path": "transform/rotation", "value": 20.0})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": locked, "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid, other, locked, flat]})).unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    let ring = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let turned = rot(&mut h, solid, "rotation");
+    assert!(turned.abs() > 20.0, "turned {turned}");
+    assert!((rot(&mut h, other, "rotation") - turned - 20.0).abs() < 1e-6, "the difference stays");
+    assert_eq!((rot(&mut h, locked, "rotation"), rot(&mut h, flat, "rotation")), (0.0, 0.0));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((rot(&mut h, solid, "rotation"), rot(&mut h, other, "rotation")), (0.0, 20.0), "one undo step");
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    drag_with(&mut h, x, x + (x - a).normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert!(pos3(&mut h, other, "scale")[0] > 130.0, "the other selected layer scaled");
+    assert_eq!(pos3(&mut h, locked, "scale")[0], 100.0);
 }

@@ -15,6 +15,11 @@ pub(super) enum Gesture {
         snap_src: Option<[f64; 2]>,
         /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
         applied_path: Option<([f64; 2], Weak<Project>)>,
+        /// The drag began on a gizmo arrow: it keeps that arrow's axis, and X, Y and Z are not
+        /// its keys.
+        on_arrow: bool,
+        /// The layer the drag began on, whose axis on screen an X, Y or Z drag follows.
+        lead: LayerId,
     },
     /// A light source or its Point of Interest dragged in its camera-facing plane.
     Light {
@@ -86,6 +91,8 @@ pub(super) enum Gesture {
         axis: usize,
         /// The anchor point on screen as the drag began.
         pivot: Pos2,
+        /// The pointer on the last frame (screen points).
+        last: Pos2,
         /// The pointer's angle about the anchor point in the ring's plane on the last frame
         /// (degrees; not a number where no point of the plane in front of the camera shows there).
         last_angle: f64,
@@ -93,6 +100,8 @@ pub(super) enum Gesture {
         turned: f64,
         /// The Rotation as the drag began.
         start: f64,
+        /// The other layers the drag turns, with their Rotation as it began.
+        others: Vec<(LayerId, f64)>,
         /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a screen point to
         /// the point of the plane it shows, whose angle round the anchor point is the Rotation's.
         plane: [[f64; 3]; 3],
@@ -107,6 +116,8 @@ pub(super) enum Gesture {
         layer: LayerId,
         axis: usize,
         start_scale: [f64; 3],
+        /// The other layers the drag scales, with their Scale as it began.
+        others: Vec<(LayerId, [f64; 3])>,
         dir: [f32; 2],
         /// Where the button went down (screen points): the travel is counted from here, so the
         /// frame of the release, which has the pointer's place but no total drag, counts too.

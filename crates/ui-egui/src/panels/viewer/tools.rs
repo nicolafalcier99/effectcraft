@@ -62,22 +62,27 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
 }
 
-/// The Position change per comp pixel of drag (x, y) that moves `l` along axis `axis` (0 X,
-/// 1 Y, 2 Z) of the world, or of the layer itself when `object`: the axis' projection at the
-/// anchor point through the current view camera, as the gizmo arrows draw it (`zoom` is the
-/// picture magnification, which sizes the probe), turned into parent-space weights by
-/// [`axis_drag`]. An axis that points at the camera gets the arrows' diagonal stub. A 2D layer has
-/// no depth: X and Y keep the drag's horizontal or vertical part, Z does nothing.
-pub(super) fn axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32, object: bool) -> ([f64; 3], [f64; 3]) {
-    const ZERO: [f64; 3] = [0.0; 3];
-    if !l.is_3d() {
-        let (ax, ay) = drag_axes(ectx, l);
-        return match axis {
-            0 => (ax, ZERO),
-            1 => (ZERO, ay),
-            _ => (ZERO, ZERO),
-        };
-    }
+/// What every layer of a drag held to one axis takes from the layer that leads it (the one whose
+/// arrow is grabbed, or the drag began on): one direction on screen, and one step in the world.
+pub(super) struct AxisLead {
+    /// The leading layer's axis on screen (comp px): the drag counts along it.
+    screen: [f64; 2],
+    /// The world length of the step `screen` stands for, at `depth`.
+    step: f64,
+    depth: f64,
+}
+
+/// How far in front of the camera `p` is (1 in an orthographic view).
+fn view_depth(ectx: &EvalCtx, p: effectcraft_engine::geom::Vec3) -> f64 {
+    let cam = cam_state(ectx);
+    if cam.ortho { 1.0 } else { cam.depth(p).max(1.0) }
+}
+
+/// The lead of a drag along axis `axis` (0 X, 1 Y, 2 Z) of the world, or of `l` itself when
+/// `object`: the axis' projection at its anchor point through the current view camera, as the gizmo
+/// arrows draw it (`zoom` is the picture magnification, which sizes the probe). An axis that points
+/// at the camera gets the arrows' diagonal stub. None when the axis is behind the camera.
+pub(super) fn axis_lead(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32, object: bool) -> Option<AxisLead> {
     let zoom = (zoom as f64).max(1e-6);
     let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
     // The probe is as long as the arrow the gizmo draws, which grows for a layer far from the
@@ -91,14 +96,44 @@ pub(super) fn axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32, ob
     // move arrows draw it, or the world axis itself.
     let unit = if object { m.apply_vec(unit) } else { unit };
     let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
-    let Some([o, e]) = project_segment(&pc, wp, wp + unit) else { return (ZERO, ZERO) };
+    let [o, e] = project_segment(&pc, wp, wp + unit)?;
     let mut s = [e[0] - o[0], e[1] - o[1]];
     if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
         let k = 24.0 / zoom;
         s = [k, -k];
     }
-    let dir = parent_world_inverse(ectx, l).unwrap_or_default().apply_vec(unit);
-    axis_drag([dir.x, dir.y, dir.z], s)
+    Some(AxisLead { screen: s, step: unit.length(), depth: view_depth(ectx, wp) })
+}
+
+/// The Position change per comp pixel of drag (x, y) of `l` in a drag along axis `axis` led by
+/// `lead`: along the world's axis (its own when `object`), the lead's way for the same pointer, and
+/// farther or less far in proportion to its depth, so on screen it keeps up with the pointer too.
+/// A 2D layer has no depth: X and Y keep the drag's horizontal or vertical part, Z does nothing.
+/// None for a 3D layer whose parent is flattened (no way into its space): write nothing for it.
+pub(super) fn axis_weights(ectx: &EvalCtx, l: &Layer, axis: usize, lead: Option<&AxisLead>, object: bool) -> Option<([f64; 3], [f64; 3])> {
+    const ZERO: [f64; 3] = [0.0; 3];
+    if !l.is_3d() {
+        let (ax, ay) = drag_axes(ectx, l);
+        return Some(match axis {
+            0 => (ax, ZERO),
+            1 => (ZERO, ay),
+            _ => (ZERO, ZERO),
+        });
+    }
+    let pinv = parent_world_inverse(ectx, l)?;
+    let Some(lead) = lead else { return Some((ZERO, ZERO)) };
+    let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
+    let m = ectx.world_matrix(l);
+    let wp = m.apply(anchor.into());
+    let unit = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)][axis.min(2)];
+    let unit = if object { m.apply_vec(unit) } else { unit };
+    let len = unit.length();
+    let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
+    if len.is_nan() || len <= 1e-12 || project_segment(&pc, wp, wp + unit * (lead.step / len)).is_none() {
+        return Some((ZERO, ZERO));
+    }
+    let dir = pinv.apply_vec(unit * (lead.step / len * view_depth(ectx, wp) / lead.depth));
+    Some(axis_drag([dir.x, dir.y, dir.z], lead.screen))
 }
 
 /// A selected light's Position or Point of Interest in the current view.

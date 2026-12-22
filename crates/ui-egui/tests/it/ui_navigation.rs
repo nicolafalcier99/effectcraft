@@ -1091,3 +1091,33 @@ fn a_z_tap_runs_a_shortcut_bound_to_the_key_s_position() {
         assert_eq!(h.state().ui.tool, Tool::Zoom, "{nav}: tapped");
     }
 }
+
+/// A tap's release that never reached the shortcuts (here: it came with the Escape that closed a
+/// dialog) must not stay armed through a later plain Z press that is no tap: that press's shortcut
+/// would run again on its release.
+#[test]
+fn a_z_release_lost_to_a_dialog_never_runs_a_later_shortcut_twice() {
+    let (mut h, _) = harness(1, "aeBlender");
+    let z = |pressed| egui::Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.event(z(true));
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    // Escape and the release in one frame (`event` would give each its own): the shortcuts stop at
+    // the Escape, so the release is lost.
+    let escape = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([escape, z(false)]);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "Escape closed the dialog");
+    h.state_mut().session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "effectcraft"})).unwrap();
+    // Duplicate makes one more layer each time it runs.
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "edit.duplicate", "keys": "Z"})).unwrap();
+    h.run_steps(2);
+    let n = layer_count(&h);
+    h.event(z(true));
+    h.run_steps(2);
+    assert_eq!(layer_count(&h), n + 1, "the press runs the shortcut");
+    h.event(z(false));
+    h.run_steps(2);
+    assert_eq!(layer_count(&h), n + 1, "the release runs nothing more");
+}
