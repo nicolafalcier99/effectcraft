@@ -1828,10 +1828,23 @@ impl Session {
             if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
                 self.last_render_item = Some(last);
             }
+            // When each finished item's render started. The item itself may not say: an undo
+            // during the render puts back a copy from before it, and only the start time tells a
+            // later undo or redo that its copy is older than this result.
+            let starts: HashMap<u64, u64> = updates
+                .iter()
+                .filter(|u| matches!(u, ItemUpdate::Finished { .. }))
+                .filter_map(|u| Some((u.id(), self.handed_on.results.get(&u.id())?.started?)))
+                .collect();
             self.edit_without_undo(|p| {
                 for u in &updates {
                     let Some(i) = p.render_queue.iter_mut().find(|i| i.id == u.id()) else { continue };
                     u.apply(i);
+                    if let ItemUpdate::Finished { id, .. } = u
+                        && let Some(started) = starts.get(id)
+                    {
+                        i.started = Some(*started);
+                    }
                     if let ItemUpdate::Finished { status: RenderStatus::Done, output: Some(o), .. } = u
                         && !i.post_render.is_none()
                     {

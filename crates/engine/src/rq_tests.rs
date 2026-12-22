@@ -1215,3 +1215,28 @@ fn redo_of_an_add_undone_during_its_render_brings_back_the_result() {
     let item = &s.project.render_queue[0];
     assert!(!item.render && item.last_output.is_some() && item.render_time.is_some(), "{l}");
 }
+
+/// An undo during the render puts back a copy of the item from before it started. How the render
+/// ended stays through later undo and redo all the same.
+#[test]
+fn an_item_finished_after_an_undo_during_its_render_stays_done() {
+    for undos in [1, 2] {
+        let (mut s, _ex, tx) = stepped(2);
+        let a = add_out(&mut s, &format!("undone_mid_{undos}"));
+        s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
+        s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap();
+        s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+        feed(&tx, 1);
+        wait_for(&mut s, "one frame", |l| l["progress"]["done"] == 1);
+        for _ in 0..undos {
+            assert!(s.undo());
+        }
+        feed(&tx, 1);
+        wait_for(&mut s, "the end", |l| l["rendering"] == false);
+        // One more step back, or forward again after two.
+        assert!(if undos == 1 { s.undo() } else { s.redo() });
+        let l = rq_list(&mut s);
+        assert_eq!(status_of(&l, a), "Done", "{undos}: {l}");
+        assert!(!s.project.render_queue[0].render, "{undos}: {l}");
+    }
+}
