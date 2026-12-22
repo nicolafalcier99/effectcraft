@@ -833,3 +833,37 @@ fn a_mask_outline_of_a_layer_seen_edge_on_is_not_dragged() {
     h.step();
     assert_eq!(points(&h), before, "the mask stays under the arrow keys");
 }
+
+/// A layer turned a quarter turn is seen edge-on: its box handles start no scale (it wrote an
+/// absurd or flipped one), and the Pen draws nothing on it. A tilted layer's handle still scales.
+#[test]
+fn a_box_handle_or_the_pen_of_a_layer_seen_edge_on_does_nothing() {
+    let (mut h, solid) = gizmo_harness(200, 300);
+    let turn = |h: &mut Harness<'_, EffectcraftApp>, degrees: f64| {
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": degrees})).unwrap();
+        settle(h);
+    };
+    h.state_mut().session.execute("view.3d.front", json!({})).unwrap();
+    let drag_top = |h: &mut Harness<'_, EffectcraftApp>| {
+        let top = centre(h, &format!("viewer.handle.{solid}.4"));
+        drag(h, top, top + egui::vec2(3.0, -20.0));
+    };
+    turn(&mut h, 30.0);
+    let before = transform(&mut h, solid, "scale");
+    drag_top(&mut h);
+    assert_ne!(transform(&mut h, solid, "scale"), before, "a tilted layer scales");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+
+    turn(&mut h, 90.0);
+    let before = transform(&mut h, solid, "scale");
+    drag_top(&mut h);
+    assert_eq!(transform(&mut h, solid, "scale"), before, "seen edge-on");
+
+    let off = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(60.0, 30.0);
+    h.state_mut().ui.tool = Tool::Pen;
+    settle(&mut h);
+    drag(&mut h, off, off);
+    let comp = h.state().session.active_comp().unwrap();
+    let layer = comp.layer(effectcraft_engine::project::LayerId(solid)).unwrap();
+    assert_eq!(layer.masks().map_or(0, |m| m.groups().count()), 0, "no mask at a far-off point");
+}

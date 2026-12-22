@@ -5,9 +5,11 @@
 //! effect selected, off the layer, or with another tool, the viewer behaves as before.
 
 use crate::ui_crypto_pick::{chip, crypto_exr, settle, wait_probe};
+use crate::ui_multiview::{drag_with, views};
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::LayerId;
+use effectcraft_engine::render::three_d::View3D;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::{self, PanelKind, SplitSize};
 use effectcraft_ui_egui::panels::viewer::comp_to_screen;
@@ -324,4 +326,33 @@ fn a_touch_that_arrives_and_presses_in_one_pass_picks() {
     assert_eq!((position(&h, ids.plate), undo_steps(&h)), (before, steps + 2), "the layer stays put");
     assert_eq!(selection(&h, &ids), "c1_1, c3_3");
     let _ = std::fs::remove_dir_all(&ids.dir);
+}
+
+/// Option + right-drag (After Effects + Blender keys) from the layer to well outside it dollies a
+/// custom 3D view as far with the effect selected as without: the overlay holds the drag.
+#[test]
+fn an_alt_right_drag_leaving_the_layer_dollies_all_the_way() {
+    let dollied = |tag: &str, effect_selected: bool| {
+        let (mut s, ids) = session(tag);
+        s.execute("layer.setSwitch", json!({"layer": ids.side, "switch": "threeD", "value": true})).unwrap();
+        if !effect_selected {
+            s.state.selected_props = Vec::new();
+        }
+        s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "aeBlender"})).unwrap();
+        s.execute("view.3d.custom1", json!({})).unwrap();
+        let mut h = harness(s);
+        let a = on_plate(&h, 50.0, 40.0);
+        assert_eq!(hover(&mut h, a).is_some(), effect_selected, "the overlay is over the layer");
+        let eye = |h: &Harness<'_, EffectcraftApp>| views(h).cam(View3D::Custom1, 480.0, 180.0).eye;
+        let before = eye(&h);
+        // Up and left, past the plate's left and top edges.
+        drag_with(&mut h, a, a + vec2(-200.0, -200.0), PointerButton::Secondary, Modifiers::ALT, &[], &[]);
+        let after = eye(&h);
+        assert_eq!(selection(&h, &ids), "", "nothing picked");
+        let _ = std::fs::remove_dir_all(&ids.dir);
+        [0, 1, 2].map(|i| after[i] - before[i])
+    };
+    let (with, without) = (dollied("dolly-with", true), dollied("dolly-without", false));
+    assert!(without.iter().any(|v| v.abs() > 1.0), "it dollied: {without:?}");
+    assert!(with.iter().zip(without).all(|(a, b)| (a - b).abs() < 1.0), "{with:?} and {without:?}");
 }

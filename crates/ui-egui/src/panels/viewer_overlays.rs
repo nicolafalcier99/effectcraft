@@ -15,7 +15,7 @@ use effectcraft_engine::{KeyRef, VertexRef};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
 
-use super::viewer::ViewerMap;
+use super::viewer::{ViewerMap, drag_inverse};
 use crate::EffectcraftApp;
 use crate::state::Tool;
 
@@ -142,7 +142,8 @@ pub(crate) fn segment_at<'a>(paths: impl IntoIterator<Item = &'a PathInfo>, map:
 /// The screen distance from `pos` to the cubic `c` (path space, `m` takes it to the comp) and the
 /// Bezier parameter of the nearest point. An affine `m` keeps it a cubic on screen, so the nearest
 /// point is exact however big or magnified the curve is. A projective one (a 3D layer) is measured to
-/// straight pieces, split until none lies more than about half a point off its chord.
+/// straight pieces, split until none lies more than about half a point off its chord; what reaches
+/// behind the camera is left out.
 fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) -> Option<(f32, f64)> {
     let screen = |q: [f64; 2]| {
         let cq = m.apply(gv2(q[0], q[1]));
@@ -177,7 +178,21 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
     work.reverse();
     while let Some((t0, p0, t1, p1, depth)) = work.pop() {
         let tm = (t0 + t1) / 2.0;
+        // Which of the piece's five samples are in front of the camera.
+        let seen = [0.0, 0.25, 0.5, 0.75, 1.0].map(|part| {
+            let q = cubic(c[0], c[1], c[2], c[3], t0 + (t1 - t0) * part);
+            super::viewer::in_front(m, q)
+        });
+        if !seen.contains(&true) {
+            continue;
+        }
         let pm = at(tm);
+        // A piece that crosses the near plane is split down to it.
+        if seen.contains(&false) && depth < MAX_DEPTH {
+            work.push((tm, pm, t1, p1, depth + 1));
+            work.push((t0, p0, tm, pm, depth + 1));
+            continue;
+        }
         let off = |part: f32| at(t0 + (t1 - t0) * f64::from(part)).distance(p0.lerp(p1, part));
         let dev = pm.distance(p0.lerp(p1, 0.5)).max(off(0.25)).max(off(0.75));
         if !(dev <= 0.25 || depth >= MAX_DEPTH) {
@@ -192,7 +207,10 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
             work.push((t0, p0, tm, pm, depth + 1));
             continue;
         }
-        for (from, to, ta, tb) in [(p0, pm, t0, tm), (pm, p1, tm, t1)] {
+        for (from, to, ta, tb, drawn) in [(p0, pm, t0, tm, seen[0] && seen[2]), (pm, p1, tm, t1, seen[2] && seen[4])] {
+            if !drawn {
+                continue;
+            }
             let piece = to - from;
             let len2 = piece.length_sq();
             let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
@@ -1037,7 +1055,7 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
 /// Start a free-transform drag on the box: a handle scales about the opposite one (corners both
 /// axes, edges one), inside moves, just outside a corner rotates about the centre.
 pub(crate) fn begin_ft_drag(f: &FtBox, press: Pos2, map: &ViewerMap) -> Option<Drag> {
-    let inv = f.m.inverse()?;
+    let inv = drag_inverse(&f.m)?;
     let c = map.to_comp(press);
     let lp = inv.apply(gv2(c[0], c[1]));
     let lp = [lp.x, lp.y];
@@ -1065,12 +1083,12 @@ pub(crate) fn begin_feather(app: &mut EffectcraftApp, ectx: &EvalCtx, paths: &[P
     let _ = ectx;
     for p in paths.iter().filter(|p| p.is_mask) {
         if let Some((i, _)) = p.feather.iter().find(|(_, h)| h.distance(press) < 7.0) {
-            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: p.m.inverse()? });
+            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: drag_inverse(&p.m)? });
         }
     }
     let masks: Vec<PathInfo> = paths.iter().filter(|p| p.is_mask).cloned().collect();
     let (layer, uid, seg, t) = segment_at(&masks, map, press, 10.0)?;
-    let inv = masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m.inverse()?;
+    let inv = drag_inverse(&masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m)?;
     let r = app.session.execute("mask.featherPoint.add", json!({"layer": layer.0, "mask": uid, "segment": seg, "t": t, "radius": 0}));
     match r {
         Ok(v) => Some(Drag::Feather { layer, mask: uid, index: v["index"].as_u64()? as usize, inv }),

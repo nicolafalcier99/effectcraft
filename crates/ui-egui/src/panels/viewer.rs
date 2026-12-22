@@ -1836,7 +1836,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     shown_anchor: [shown[0], shown[1]],
                     // From where the button went down (the drag starts a few points later).
                     start: map.to_comp(press),
-                    inv: l2c.inverse().unwrap_or(Mat3::IDENTITY),
+                    // A layer scaled to nothing has no inverse and keeps the anchor drag in comp
+                    // pixels; one seen edge-on starts none.
+                    inv: match l2c.inverse() {
+                        Some(_) => drag_inverse(&l2c)?,
+                        None => Mat3::IDENTITY,
+                    },
                     l2p,
                     own: effectcraft_engine::viewer::layer_targets(ectx, layer, false, app.session.state.snap_features),
                     anchor_only: mods.alt,
@@ -1926,7 +1931,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     layer.and_then(|layer| {
                         let tr = layer.transform()?;
                         let (l2c, _) = l2c(ectx, &layer);
-                        let inv = l2c.inverse()?;
+                        // A layer seen edge-on starts no box scale (the gizmo's handles still work).
+                        let inv = drag_inverse(&l2c)?;
                         let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
                         let lp = inv.apply(gv2(cpt[0], cpt[1]));
                         let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
@@ -2907,7 +2913,7 @@ use geometry::{
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};
-pub(crate) use geometry::{drag_inverse, from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
+pub(crate) use geometry::{drag_inverse, from_effect_space, fx2c, in_front, l2c, layer_outline, layer_quad, path_vertex_delta};
 use geometry::{stored_position, stored_value};
 use gesture::{Gesture, HANDLE, ROTO_HINT, VERTEX_GRAB, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use multiview::{close_menu as close_view_menu, toggle_menu as toggle_view_menu, view_menu};

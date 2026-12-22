@@ -49,6 +49,12 @@ fn homogeneous(m: &Mat3, p: [f64; 2]) -> [f64; 3] {
     [r(0), r(1), r(2)]
 }
 
+/// Whether the layer (or path) point `p` lies in front of the near plane through `m`: one that
+/// does not is drawn nowhere, and `Mat3::apply` would place it at a mirrored point.
+pub(crate) fn in_front(m: &Mat3, p: [f64; 2]) -> bool {
+    homogeneous(m, p)[2] >= NEAR_W
+}
+
 /// A comp-space vertex step mapped to layer space at its projected position. Perspective
 /// transforms depend on the position, so both endpoints need the homogeneous divide.
 pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -> Option<[f64; 2]> {
@@ -70,8 +76,9 @@ pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -
 /// the layer counts as seen edge-on (a quarter turn leaves about 1e-17 of it, not zero).
 const EDGE_ON: f64 = 1e-9;
 
-/// The inverse of `m` (layer → comp) for a drag of mask points: none where there is none, or where
-/// the layer is seen edge-on, so that a small step of the pointer would throw the points very far.
+/// The inverse of `m` (layer → comp) for a drag in the layer's own pixels (mask points, box
+/// handles, the Pen): none where there is none, or where
+/// the layer is seen edge-on, so that a small step of the pointer would throw them very far.
 pub(crate) fn drag_inverse(m: &Mat3) -> Option<Mat3> {
     let [[a, b, c], [d, e, f], [g, h, i]] = m.0;
     if i != 0.0 {

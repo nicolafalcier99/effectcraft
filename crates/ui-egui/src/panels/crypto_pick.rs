@@ -652,8 +652,9 @@ pub fn viewer_hook(
                 && super::viewer::layer_hit(ectx, layer.id, map.to_comp(p))
                 && !super::viewer::grabs_at(&ctx, p))
     };
-    // A press the overlay holds (or its middle-button pan) stays its own wherever the pointer goes.
-    let panning = ctx.is_being_dragged(oid) && ctx.input(|i| i.pointer.middle_down());
+    // A press the overlay holds (or its middle-button pan, or Alt + right-drag dolly) stays its own
+    // wherever the pointer goes.
+    let panning = ctx.is_being_dragged(oid) && ctx.input(|i| i.pointer.middle_down() || i.pointer.secondary_down());
     let over = st.press.is_some() || panning || ctx.pointer_hover_pos().is_some_and(on_layer);
     let pass = ctx.cumulative_pass_nr();
     // Whether the overlay sensed clicks the pass before: egui handed it the pass's presses, not the
