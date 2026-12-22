@@ -148,9 +148,8 @@ fn a_styled_layer_past_the_sample_limit_is_one_smear() {
     even_streak(&render(&p, cid, frame(1.0)));
 }
 
-#[test]
-fn a_shape_with_an_effect_past_the_sample_limit_is_one_smear() {
-    // its transform is drawn before its effects, not when the layer is placed
+/// The column of [`far_move`] as a shape with an effect, moving by itself.
+fn far_shape_with_an_effect() -> (Project, ItemId) {
     let (mut p, cid) = far_move();
     let comp = p.comp(cid).unwrap().clone();
     let mut l = build::layer(&mut p, &comp, "Shape", LayerSource::Shape, (W, 8), None);
@@ -166,7 +165,44 @@ fn a_shape_with_an_effect_past_the_sample_limit_is_one_smear() {
     let keys = comp.layers[0].props.prop("transform/position").unwrap().keys.clone();
     l.props.prop_mut("transform/position").unwrap().keys = keys;
     p.comp_mut(cid).unwrap().layers[0] = l;
+    (p, cid)
+}
+
+#[test]
+fn a_shape_with_an_effect_past_the_sample_limit_is_one_smear() {
+    // its transform is drawn before its effects, not when the layer is placed
+    let (p, cid) = far_shape_with_an_effect();
     even_streak(&render(&p, cid, frame(1.0)));
+}
+
+/// [`far_shape_with_an_effect`] in a collapsed precomp that moves too: each makes half of the move.
+fn far_shape_in_a_moving_precomp(style: Option<&str>) -> (Project, ItemId) {
+    let (mut p, inner) = far_shape_with_an_effect();
+    let mut outer = p.comp(inner).unwrap().clone();
+    let mut pre = build::layer(&mut p, &outer, "Precomp", LayerSource::Comp { item: inner }, (W, 8), None);
+    (pre.switches.collapse, pre.switches.motion_blur) = (true, true);
+    pre.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    let keys =
+        |x: f64, y: f64| vec![Keyframe::new(frame(0.0), Value::Vec3([x - 1920.0, y, 0.0])), Keyframe::new(frame(2.0), Value::Vec3([x + 1920.0, y, 0.0]))];
+    pre.props.prop_mut("transform/position").unwrap().keys = keys(0.0, 0.0);
+    let mut shape = p.comp(inner).unwrap().layers[0].clone();
+    shape.props.prop_mut("transform/position").unwrap().keys = keys(960.5, 4.0);
+    if let Some(style) = style {
+        effectcraft_project::styles::add_style(&mut shape, &mut build::Ids(&mut p.next_id), style, &outer.global_light, true).unwrap();
+    }
+    p.comp_mut(inner).unwrap().layers[0] = shape;
+    outer.layers = vec![pre].into();
+    let cid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    (p, cid)
+}
+
+#[test]
+fn a_shape_with_an_effect_in_a_moving_precomp_is_one_smear() {
+    // the shape and the precomp are drawn together at each sample, one whole picture a sample
+    for style in [None, Some("dropShadow")] {
+        let (p, cid) = far_shape_in_a_moving_precomp(style);
+        even_streak(&render(&p, cid, frame(1.0)));
+    }
 }
 
 #[test]
@@ -201,4 +237,19 @@ fn a_small_jump_at_a_hold_key_with_two_samples_is_not_smeared() {
     let alpha = row(&render(&p, cid, frame(1.0)));
     assert!(alpha[480] > 0.4 && alpha[482] > 0.4, "both places show: {} and {}", alpha[480], alpha[482]);
     assert!(alpha[481] < 1e-6, "pixel 481 between them is lit: {}", alpha[481]);
+}
+
+#[test]
+fn a_region_of_a_smear_in_a_moving_precomp_equals_the_crop_of_the_whole_frame() {
+    // the precomp's own comp is narrower than the frame: the smear is cut off by the frame's edge
+    let (mut p, cid) = far_shape_in_a_moving_precomp(None);
+    let LayerSource::Comp { item: inner } = p.comp(cid).unwrap().layers[0].source else { panic!("the precomp") };
+    p.comp_mut(inner).unwrap().width = 100;
+    let full = render(&p, cid, frame(1.0));
+    let roi =
+        Renderer::new(&p, &Stripes, RenderOpts { motion_blur: true, roi: Some([520.0, 0.0, 400.0, 8.0]), ..Default::default() }).comp_frame(cid, frame(1.0));
+    for x in 0..400 {
+        let (a, b) = (roi.get(x, 4)[3], full.get(x + 520, 4)[3]);
+        assert!((a - b).abs() < 1e-5, "pixel {}: {a} in the region, {b} in the frame", x + 520);
+    }
 }
