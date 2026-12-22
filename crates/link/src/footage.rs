@@ -13,9 +13,10 @@
 //! [`MediaSource::info`] are those read when the link was opened: [`LinkedFootage::is_stale`] says
 //! when the project was saved since, and opening the link again reads them anew.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use craft_audio::AudioBuffer;
 use craft_color::ColorInfo;
@@ -44,6 +45,13 @@ const MAX_SECONDS: f64 = 86_400.0;
 /// thread waiting here can still give up when its request was called off, and two threads wanting
 /// the same frame ask once.
 static ASKING: Mutex<()> = Mutex::new(());
+
+/// How long after the helper did not answer (or could not be started) about a project it is not
+/// asked about it again: each such try can take as long as the whole timeout.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+
+/// The projects the helper last failed to answer about, with when and how.
+static UNANSWERED: Mutex<BTreeMap<PathBuf, (Instant, LinkError)>> = Mutex::new(BTreeMap::new());
 
 /// A FilmCraft sequence shown through a link: see the module text.
 pub struct LinkedFootage {
@@ -81,7 +89,7 @@ pub fn probe(path: &str) -> std::result::Result<Footage, String> {
 /// [`open`] through a given client (tests, or a helper found another way).
 pub fn open_with(client: Arc<LinkClient>, link_file: &Path) -> Result<LinkedFootage> {
     let shown = link_file.display();
-    let link = LinkFile::read(link_file).map_err(media_error)?;
+    let link = LinkFile::read(link_file).map_err(link_file_error)?;
     if link.app != App::Filmcraft {
         return Err(MediaError::Unsupported(format!(
             "{shown}: this Craft Link file names a {} {}; {} shows a {} {}",
@@ -102,7 +110,7 @@ pub fn open_with(client: Arc<LinkClient>, link_file: &Path) -> Result<LinkedFoot
     if !project.is_file() {
         return Err(MediaError::Offline(format!("{shown}: the {} project {} is missing", App::Filmcraft.display_name(), project.display())));
     }
-    let (opened, targets) = client.open(&project).map_err(media_error)?;
+    let (opened, targets) = asked(&project, || client.open(&project))?;
     let noun = App::Filmcraft.target_noun();
     // The id first: it survives a rename. Then the name, as the helper itself accepts.
     let target = targets
@@ -228,9 +236,9 @@ impl LinkedFootage {
     /// died again and repeats the request (`LinkClient::request`), and the host reads the project
     /// by itself on a frame or audio request, so a new helper needs no `open` first. A second try
     /// on top of that would start two more helpers for every frame of a sequence that cannot be
-    /// rendered.
+    /// rendered. A helper that did not answer is left alone for a while ([`asked`]).
     fn ask<T>(&self, request: impl FnOnce() -> std::result::Result<T, LinkError>) -> Result<T> {
-        request().map_err(media_error)
+        asked(&self.project, request)
     }
 }
 
@@ -294,14 +302,49 @@ impl MediaSource for LinkedFootage {
     }
 }
 
-/// A link error as the media source's own error, with the link error's text. Only a failed read or
-/// write is an I/O error (a media pool keeps those quiet, as for a missing file); everything else
-/// is a decode error, whose text is shown as the reason the footage has no picture.
+/// A helper's (or its client's) link error as the media source's own error, with the link error's
+/// text. An I/O error is one a media pool asks again after (and keeps no footage problem for), so
+/// everything that can pass is one: a helper that died, did not answer, could not be started or
+/// answered nonsense, and a project it could not read just then. Only two applications of different
+/// Craft Link versions stay as they are: a decode error, shown as the reason there is no picture.
 pub fn media_error(e: LinkError) -> MediaError {
     match &e {
-        LinkError::Io(_) => MediaError::Io(e.to_string()),
-        LinkError::Protocol(_) | LinkError::Remote(_) | LinkError::NotFound(_) | LinkError::Timeout => MediaError::Decode(e.to_string()),
+        LinkError::Protocol(m) if m.contains("of Craft Link and this application") => MediaError::Decode(e.to_string()),
+        LinkError::Io(_) | LinkError::Protocol(_) | LinkError::Remote(_) | LinkError::NotFound(_) | LinkError::Timeout => MediaError::Io(e.to_string()),
     }
+}
+
+/// Why the link file itself cannot be read: a damaged one (or one of another version) stays so.
+fn link_file_error(e: LinkError) -> MediaError {
+    match &e {
+        LinkError::Protocol(_) => MediaError::Decode(e.to_string()),
+        LinkError::Io(_) | LinkError::Remote(_) | LinkError::NotFound(_) | LinkError::Timeout => MediaError::Io(e.to_string()),
+    }
+}
+
+/// Ask the helper about `project`, unless it failed to answer about it less than [`RETRY_PAUSE`]
+/// ago: then that failure is the answer. Only the slow failures pause; a quick one (a frame the
+/// helper cannot render) holds nobody up.
+fn asked<T>(project: &Path, request: impl FnOnce() -> std::result::Result<T, LinkError>) -> Result<T> {
+    // No helper is started in a web browser, and there is no clock to time a pause with.
+    if cfg!(target_arch = "wasm32") {
+        return request().map_err(media_error);
+    }
+    if let Some((when, e)) = lock(&UNANSWERED).get(project)
+        && when.elapsed() < RETRY_PAUSE
+    {
+        return Err(media_error(e.clone()));
+    }
+    let answer = request();
+    match &answer {
+        Err(e @ (LinkError::Timeout | LinkError::NotFound(_))) => {
+            lock(&UNANSWERED).insert(project.to_path_buf(), (Instant::now(), e.clone()));
+        }
+        _ => {
+            lock(&UNANSWERED).remove(project);
+        }
+    }
+    answer.map_err(media_error)
 }
 
 /// Why a sequence cannot be shown, when its numbers cannot be real: they come from another process
@@ -492,6 +535,30 @@ mod tests {
 
     fn key(frame: i64, size: u64) -> FrameKey {
         FrameKey { frame, max_side: 0, stamp: Stamp { size, mtime_ns: 1 } }
+    }
+
+    /// What can pass is asked again (an I/O error to the media pool), what cannot is not; and a
+    /// helper that did not answer is not asked about that project again at once.
+    #[test]
+    fn a_passing_failure_is_tried_again_after_a_pause() {
+        for passing in [LinkError::Timeout, LinkError::NotFound("x".into()), LinkError::Remote("x".into()), LinkError::Protocol("x".into())] {
+            assert!(matches!(media_error(passing.clone()), MediaError::Io(_)), "{passing:?}");
+        }
+        let version = LinkError::Protocol("FilmCraft speaks version 2 of Craft Link and this application version 1".into());
+        assert!(matches!(media_error(version), MediaError::Decode(_)));
+        assert!(matches!(link_file_error(LinkError::Protocol("not a link file".into())), MediaError::Decode(_)));
+
+        let project = Path::new("/nowhere/unanswered.fcproj");
+        let mut calls = 0;
+        for _ in 0..2 {
+            let answer: Result<()> = asked(project, || {
+                calls += 1;
+                Err(LinkError::Timeout)
+            });
+            assert!(matches!(answer, Err(MediaError::Io(_))));
+        }
+        assert_eq!(calls, 1, "the second request did not wait for the helper again");
+        assert!(asked(Path::new("/nowhere/other.fcproj"), || Ok(())).is_ok(), "another project is still asked");
     }
 
     /// A save in the other application (another stamp) throws the older frames away.

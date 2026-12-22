@@ -36,9 +36,9 @@ was last checked (see [What is in the tree](#what-is-in-the-tree)).
 
 | What | How | Command |
 |---|---|---|
-| Link a sequence | File ▸ Craft Link ▸ Import FilmCraft Sequence…, then pick the `.fcproj`. EffectCraft lists the project's sequences; each one chosen gets a `.craftlink` file in a folder `Craft Link` beside this project's file (beside the FilmCraft project when this project is not saved yet) and comes in as a footage item. Use it in a composition like any footage. | `link.importSequence {project, targets?}` |
+| Link a sequence | File ▸ Craft Link ▸ Import FilmCraft Sequence…, then pick the `.fcproj`. EffectCraft lists the project's sequences; each one chosen gets a `.craftlink` file in a folder `Craft Link` beside this project's file (beside the FilmCraft project when this project is not saved yet) and comes in as a footage item. Use it in a composition like any footage. In the window, a `.fcproj` picked in File ▸ Import, dropped or pasted opens the same list. | `link.importSequence {project, targets?}` |
 | Import a link file | A `.craftlink` file imports through File ▸ Import like a media file. | `file.import {paths}` |
-| See a change | Save the project in FilmCraft. The desktop app looks at the link file and at the project it points to about once a second (every 3 s while another app is in front) and reloads the item when either changed, with no undo step. | |
+| See a change | Save the project in FilmCraft. The desktop app looks at the link file and at the project it points to about once a second (every 3 s while another app is in front) and reloads the item when either changed, with no undo step. A project that has just been opened reads its link items once, so a save made while EffectCraft was closed shows too. | |
 | Edit Original in FilmCraft | With a linked footage item or layer selected: opens the sequence's project in FilmCraft. | `link.editOriginal {item?}` |
 | Hand a composition to FilmCraft | File ▸ Craft Link ▸ Export Composition Link… writes a `.craftlink` file for the composition (by default into the folder `Craft Link` beside the project file), which FilmCraft imports as footage. The project must be saved first. | `link.exportLinkFile {comp?, path?}` |
 
@@ -139,7 +139,8 @@ exits. Requests wait their turn behind a lock, so two frames are never rendered 
 
 After a timeout the helper is killed; the next request starts a new one. After 3 starts in a row
 that failed, no start is tried for 5 s and requests fail with the last error, so playback does not
-start a broken helper for every frame.
+start a broken helper for every frame. EffectCraft also leaves a project alone for 5 s after the
+helper did not answer about it (or could not be started), then asks again.
 
 A helper can be a client too: a composition may hold a FilmCraft sequence that holds an EffectCraft
 composition. Each helper is started with `CRAFT_LINK_DEPTH` one higher than its parent's, and past
@@ -385,8 +386,11 @@ composition or sequence. To change it, open it in its own app (Edit Original) an
   project in memory: `crates/link-host/src/live.rs` always answers "none", and the helper renders
   from the saved file. Showing unsaved work is not built and not promised; there is only a design
   note.
-- **Timeouts.** A frame that takes longer than 120 s ends the helper (see the table above); the
-  item shows an error until a later request succeeds.
+- **Timeouts.** A frame that takes longer than 120 s ends the helper (see the table above). A
+  timeout or a helper failure is not kept as a problem of the footage: a later request asks again,
+  and a render that needed the picture meanwhile fails. A damaged link file, a missing sequence or
+  project, and two applications with different Craft Link versions are shown as the footage's
+  problem.
 - **A linked sequence keeps the size, frame rate and length it had when the link was opened** in
   EffectCraft. The item asks for frames under the project file's newest stamp, so its own frames
   follow a save; a new length or size arrives when the item is reloaded (the reload on save: see

@@ -12,6 +12,7 @@ use effectcraft_engine::render_queue::{CANCELLED, RunPlace};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Session};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
+use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrames, RemoteJob, opts_hash};
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
@@ -210,5 +211,46 @@ fn while_rendering_only_the_items_in_the_run_are_locked() {
     key(&mut h, Key::Space);
     let beta = h.state().session.project.render_queue[1].id;
     assert_eq!(h.state().session.run_place(beta), None);
+    finish(&mut h, tx);
+}
+
+/// Records the view (as its options' hash) of every frame the viewer hands to be rendered, and
+/// renders none.
+#[derive(Default)]
+struct Asked(Mutex<std::collections::HashSet<u64>>, Mutex<Vec<RemoteDone>>);
+
+impl RemoteFrames for Asked {
+    fn slots(&self) -> usize {
+        1024
+    }
+    fn start(&self, job: RemoteJob, done: RemoteDone) {
+        self.0.lock().unwrap().insert(opts_hash(&job.opts));
+        self.1.lock().unwrap().push(done);
+    }
+}
+
+#[test]
+fn a_paused_render_leaves_the_other_views_their_frames() {
+    let (mut h, solid) = crate::ui_multiview::harness(2, "effectcraft");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s = &mut h.state_mut().session;
+    s.exporter = Some(std::sync::Arc::new(Steps(Mutex::new(rx))));
+    s.prefs.auto_save.enabled = false;
+    let comp = s.active_comp_id().unwrap().0;
+    s.execute("renderQueue.add", json!({"comp": comp, "output": out("views")})).unwrap();
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    tx.send(()).unwrap();
+    until(&mut h, "the worker to stand still", |s| s.render_progress().is_some_and(|p| p.held));
+    let asked = std::sync::Arc::new(Asked::default());
+    h.state_mut().frames.set_remote(Some(asked.clone() as std::sync::Arc<dyn RemoteFrames>));
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotation", "value": 30.0})).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while asked.0.lock().unwrap().len() < 2 {
+        h.step();
+        h.state().frames.dispatch_remote();
+        assert!(Instant::now() < end, "only the active view was asked for while the render is paused");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     finish(&mut h, tx);
 }

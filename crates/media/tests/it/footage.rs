@@ -2570,3 +2570,53 @@ fn avi_and_mpegts_route_through_craft_media_with_seek_and_cancel() {
         assert!((rms - 0.0625).abs() < 0.03, "{file} audio seek rms {rms}");
     }
 }
+
+/// A FilmCraft project `film.fcproj` (when `project` is given) and a link file pointing to it.
+fn craft_link_in(dir: &Path, project: Option<&[u8]>) -> (PathBuf, String) {
+    let at = dir.join("film.fcproj");
+    if let Some(bytes) = project {
+        std::fs::write(&at, bytes).unwrap();
+    }
+    let link = dir.join("film - Sequence.craftlink");
+    std::fs::write(&link, r#"{"craftLink":1,"app":"filmcraft","project":"film.fcproj","target":"1","name":"Sequence"}"#).unwrap();
+    (at, link.to_string_lossy().into_owned())
+}
+
+#[test]
+fn a_saved_linked_project_conforms_its_sound_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, link) = craft_link_in(dir.path(), Some(b"one"));
+    let pool = MediaPool::new();
+    pool.set_conform_folder(Some(dir.path().join("conformed")));
+    let before = pool.conformed_path(&link, 48_000).unwrap();
+    // Another length: the stamp moves whatever the clock's resolution is.
+    std::fs::write(&project, b"saved again").unwrap();
+    assert_ne!(pool.conformed_path(&link, 48_000).unwrap(), before);
+}
+
+/// A disk cache entry checks the files noted here, so a save made while the application was
+/// closed makes it stale. (The project is absent: no helper process is started.)
+#[test]
+fn reading_a_link_notes_the_project_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, link) = craft_link_in(dir.path(), None);
+    let pool = MediaPool::new();
+    let footage = Footage { path: link, kind: FootageKind::Audio, has_audio: true, duration: Tick::from_seconds_f64(1.0), ..Default::default() };
+    let log = effectcraft_render::reads::ReadLog::new();
+    pool.recording(&log, &mut || {
+        let _ = pool.try_audio_samples(&footage, Tick::ZERO, 16, 48_000);
+    });
+    assert!(log.files().get(&project.to_string_lossy()).is_some(), "{:?}", log.files().files());
+}
+
+/// Relink Missing Footage checks a found link file as a link, not as a movie.
+#[test]
+#[cfg(any(unix, windows))]
+fn a_craft_link_file_is_relinked_as_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, link) = craft_link_in(dir.path(), None);
+    let file = std::fs::File::open(&link).unwrap();
+    let why = effectcraft_media::probe_relink_file(&link, file).unwrap_err().to_string();
+    // The link's own answer: its project is missing (or there is no FilmCraft to ask).
+    assert!(why.contains("FilmCraft"), "{why}");
+}
