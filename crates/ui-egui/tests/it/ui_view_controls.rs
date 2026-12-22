@@ -19,7 +19,8 @@ fn every_pane_has_a_lock_and_the_menu_groups_flat_views() {
     }
     click_id(&mut h, "viewer.pane.0.lock");
     assert!(views(&h).is_locked(View3D::Top));
-    click_id(&mut h, "viewer.pane.0.view");
+    // `viewer.view.<n>.type` names the same button, by view number
+    click_id(&mut h, "viewer.view.1.type");
     assert!(h.state().auto.find("viewer.pane.0.menu.item.frontLeft").is_some());
     assert!(h.state().auto.find("viewer.pane.0.menu.item.left").is_none(), "flat views sit in the submenu");
     click_id(&mut h, "viewer.pane.0.menu.flat");

@@ -553,7 +553,8 @@ fn corner_action_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize,
 
 /// The corner controls of the pane at layout position `pos` in `pane`, showing `current`: its
 /// lock on the top right (with "Save as Preset…" or "Save" left of it when they apply), and, with
-/// `selector`, its view button (`viewer.pane.{pos}.view`, menu `viewer.pane.{pos}.menu`) on the
+/// `selector`, its view button (`viewer.pane.{pos}.view`, also `viewer.view.{pos + 1}.type`; menu
+/// `viewer.pane.{pos}.menu`) on the
 /// top left. Only what fits inside the pane is drawn and registered. Returns what the menu picked.
 pub(super) fn pane_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usize, pane: Rect, current: View3D, selector: bool) -> Option<MenuPick> {
     let ctx = ui.ctx().clone();
@@ -570,6 +571,8 @@ pub(super) fn pane_corners(app: &mut EffectcraftApp, ui: &mut egui::Ui, pos: usi
         toggle_menu(&ctx, &prefix);
     }
     app.auto.add_response(&format!("viewer.pane.{pos}.view"), &response, "View of pane");
+    // the same button by view number, counted from 1, for scripts that know it by that name
+    app.auto.add_response(&format!("viewer.view.{}.type", pos + 1), &response, "View of pane");
     view_menu(app, ui, &prefix, r, current, pos)
 }
 

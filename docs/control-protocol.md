@@ -255,7 +255,8 @@ label is the chip's text), `viewer.cryptoPick.error` (the chip when it shows an 
 effect is selected in Effect Controls, no eyedropper armed; label: the Selection's name),
 `viewer.regionOfInterest`, and in a 2- or 4-view layout `viewer.pane.<pos>` (each pane by layout
 position: 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right; a press in any pane of a comp
-with 3D layers makes it the active pane), its `viewer.pane.<pos>.view` (the view selector),
+with 3D layers makes it the active pane), its `viewer.pane.<pos>.view` (the view selector, also
+`viewer.view.<n>.type` with `n` = position + 1),
 `viewer.pane.<pos>.lock`, `viewer.pane.<pos>.save|saveAs` (a preset whose angle changed, a view turned
 free of its preset), `viewer.pane.<pos>.anchor.<layer>` and
 `viewer.pane.<pos>.gizmo.<layer>.<x|y|z>` (the selected layers' controls a side pane shows). The view menu
