@@ -280,7 +280,6 @@ impl<'a> Renderer<'a> {
             through_lost: false,
             whole_raster: false,
             paired_effect_source: None,
-            paired_spread: None,
         }
     }
 
@@ -438,7 +437,6 @@ impl<'a> Renderer<'a> {
             // Effects and nested renders need whole layer-space pixels.
             whole_raster: true,
             paired_effect_source: None,
-            paired_spread: None,
             ..*self
         }
     }

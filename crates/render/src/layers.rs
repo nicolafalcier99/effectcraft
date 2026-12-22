@@ -75,18 +75,6 @@ struct Shutter {
     limit: u32,
 }
 
-/// The picture of one shutter sample of [`Renderer::sample_paired_effect_motion`], drawn in two
-/// places instead of one: a quarter of the way to the samples before and after it. The two are
-/// spread along the move between them as any other samples are ([`Placement::smear`]), which
-/// takes the picture halfway to each neighbour.
-#[derive(Clone, Copy)]
-pub(crate) struct PairedSpread<'a> {
-    /// The moves from the sample to the two places, in the pixels of the frame's comp.
-    ends: [Mat3; 2],
-    /// The comp the frame is of: the sample is drawn apart from the precomps it is in.
-    frame: &'a Comp,
-}
-
 impl Shutter {
     /// Seconds from the frame time to sub-sample `i` of `n`, spread over the open shutter.
     fn offset(&self, i: usize, n: usize) -> f64 {
@@ -415,7 +403,6 @@ impl<'a> Renderer<'a> {
         let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), shutter.samples, shutter.limit) };
         for i in 0..samples {
             let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
-            let paired_spread = self.paired_spread(ctx, layer, &source, i, samples);
             let sample = Renderer {
                 outer,
                 through: [None; super::opts::MAX_THROUGH],
@@ -424,41 +411,11 @@ impl<'a> Renderer<'a> {
                 // an ordinary instantaneous-layer key or replace the unchanged renderer's cached buffers.
                 cache: None,
                 paired_effect_source: Some((ctx.comp_id, layer.id.0, time, &source)),
-                paired_spread,
                 ..*self
             };
             draw(&sample, &ctx.at(time), 1.0 / samples as f32)?;
         }
         Some(())
-    }
-
-    /// How sample `i` of `samples` of a paired move is spread to its neighbours; `None` when they
-    /// land close enough, or the layer jumps there, and always in a draft.
-    fn paired_spread<'b>(&'b self, ctx: &EvalCtx<'b>, layer: &Layer, source: &Buf, i: usize, samples: usize) -> Option<PairedSpread<'b>> {
-        if self.opts.draft || samples < 2 {
-            return None;
-        }
-        let shutter = self.shutter(ctx);
-        let at = |dt: f64| {
-            let (outer, time) = self.outer_at(ctx, dt);
-            outer.unwrap_or(Mat3::IDENTITY) * ctx.at(time).layer_to_comp(layer).0
-        };
-        let dt = shutter.offset(i, samples);
-        let quarter = (shutter.offset(1, samples) - shutter.offset(0, samples)) * 0.25;
-        let here = at(dt);
-        let back = here.inverse()?;
-        let ends = [dt - quarter, dt + quarter].map(|dt| at(dt) * back);
-        let window = SourceWindow::of(source);
-        let matrices = ends.map(|end| self.place_matrix(end * here, window));
-        // (the two are half a sample apart: over a pixel is over two from sample to sample, the
-        // gap whole pictures may have)
-        let runs = smear_runs(&matrices, |_| self.place_matrix(here, window), (source.img.width as f64, source.img.height as f64), SMEAR_GAP);
-        (!runs.is_empty()).then(|| PairedSpread { ends, frame: self.links().next().map_or(ctx.comp, |l| l.comp) })
-    }
-
-    /// The spread of the paired sample this renderer draws, when `layer` is its layer.
-    fn paired_spread_for(&self, ctx: &EvalCtx, layer: &Layer) -> Option<PairedSpread<'a>> {
-        self.paired_spread.filter(|_| self.paired_effect_source_for(ctx, layer).is_some())
     }
 
     /// The layer's source drawn at each of `times` and averaged (premultiplied) on the union of
@@ -537,10 +494,7 @@ impl<'a> Renderer<'a> {
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
-        if self.paired_effect_source_for(ctx, layer).is_some() {
-            return if self.paired_spread_for(ctx, layer).is_some() { 2 } else { 1 };
-        }
-        if !self.blurred(ctx, layer) {
+        if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
         let travel = self.shutter_travel(ctx, layer, buf);
@@ -696,12 +650,6 @@ impl<'a> Renderer<'a> {
         if samples <= 1 {
             return Placement { matrices: vec![self.buf_matrix(ctx, layer, buf)], sampling, seed, smear: Vec::new() };
         }
-        if let Some(spread) = self.paired_spread_for(ctx, layer) {
-            // (its buffers are in comp space already)
-            let outer = self.outer.unwrap_or(Mat3::IDENTITY);
-            let matrices = spread.ends.iter().map(|end| self.place_matrix(*end * outer, SourceWindow::of(buf))).collect();
-            return Placement { matrices, sampling, seed, smear: Vec::new() };
-        }
         let sh = self.shutter(ctx);
         let matrices = (0..samples).map(|i| self.buf_matrix_at(ctx, layer, buf, sh.offset(i, samples))).collect();
         Placement { matrices, sampling, seed, smear: Vec::new() }
@@ -714,13 +662,9 @@ impl<'a> Renderer<'a> {
         if self.opts.draft || samples < 2 {
             return Vec::new();
         }
-        let size = (buf.img.width as f64, buf.img.height as f64);
-        if self.paired_spread_for(ctx, layer).is_some() {
-            return smear_runs(&pl.matrices, |_| self.buf_matrix(ctx, layer, buf), size, SMEAR_GAP);
-        }
         let sh = self.shutter(ctx);
         let mid = |i: usize| self.buf_matrix_at(ctx, layer, buf, (sh.offset(i, samples) + sh.offset(i + 1, samples)) * 0.5);
-        smear_runs(&pl.matrices, mid, size, gap)
+        smear_runs(&pl.matrices, mid, (buf.img.width as f64, buf.img.height as f64), gap)
     }
 
     /// The smeared runs of a shape drawn at `times` before its composition-space effects (see
@@ -747,7 +691,7 @@ impl<'a> Renderer<'a> {
         if let Some((ox, oy, rw, rh)) = self.roi_offset()
             && (rw, rh) == (w, h)
         {
-            let top = self.paired_spread.map(|s| s.frame).or_else(|| self.links().next().map(|l| l.comp)).unwrap_or(ctx.comp);
+            let top = self.links().next().map_or(ctx.comp, |l| l.comp);
             let (fw, fh) = super::frame_size(top.width, top.height, self.opts.scale);
             bounds = [bounds[0].min(-ox), bounds[1].min(-oy), bounds[2].max(fw as f64 - ox), bounds[3].max(fh as f64 - oy)];
         }

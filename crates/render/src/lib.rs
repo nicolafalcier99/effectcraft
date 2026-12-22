@@ -122,8 +122,6 @@ pub struct Renderer<'a> {
     pub(crate) whole_raster: bool,
     /// Original masked source of one correlated child/outer shutter sample. Only this layer may use it.
     paired_effect_source: Option<(ItemId, u64, Tick, &'a Buf)>,
-    /// How the picture of that sample is spread along the move to its neighbours.
-    paired_spread: Option<layers::PairedSpread<'a>>,
 }
 
 #[cfg(test)]

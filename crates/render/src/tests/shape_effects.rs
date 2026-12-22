@@ -351,8 +351,7 @@ fn paired_motion_scene(direction: f64) -> (Project, ItemId, Tick) {
         comp.shutter_angle = 360.0;
         comp.shutter_phase = -180.0;
         comp.motion_blur_samples = 16;
-        // (past the limit the samples are one smear, not the plain average of sharp frames)
-        comp.motion_blur_adaptive_limit = 128;
+        comp.motion_blur_adaptive_limit = 16;
     };
     let inner = project.comp_mut(inner_id).unwrap();
     shutter(inner);
@@ -375,14 +374,13 @@ fn paired_sharp_average(project: &Project, comp_id: ItemId, time: Tick) -> Image
     let comp = project.comp(comp_id).unwrap();
     let mut expected = Image::new(comp.width, comp.height);
     let sharp = Renderer::new(project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
-    // Match the shutter's samples, including each time's real effect/placement rasterization.
-    let samples = paired_sample_count(project, comp_id, time);
-    for i in 0..samples {
-        let at = time + Tick::from_seconds_f64((i as f64 / (samples - 1) as f64 - 0.5) / 30.0);
+    // Match the fixed shutter, including each time's real effect/placement rasterization.
+    for i in 0..16 {
+        let at = time + Tick::from_seconds_f64((i as f64 / 15.0 - 0.5) / 30.0);
         let frame = sharp.comp_frame(comp_id, at);
         for (dst, src) in expected.data.iter_mut().zip(frame.data) {
             for channel in 0..4 {
-                dst[channel] += src[channel] / samples as f32;
+                dst[channel] += src[channel] / 16.0;
             }
         }
     }
