@@ -35,6 +35,7 @@ pub use effectcraft_keyframe::{Keyframe, Value};
 
 mod comp;
 mod dirty;
+mod file_reads;
 mod footage;
 mod item;
 mod layer;
@@ -43,6 +44,7 @@ mod reach;
 mod settings;
 
 pub use comp::{Comp, CompIds, Guide, Renderer, Resolution, assign_comp_ids};
+pub use file_reads::{FileRead, FileReads};
 pub use footage::{
     AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, PCRAFT_MAX_INPUT, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin,
 };
@@ -86,6 +88,9 @@ pub struct Project {
     /// is opened starts with new ones.
     #[serde(skip)]
     pub comp_ids: CompIds,
+    /// Which version of its file each footage item was read from ([`FileReads`]). Not saved.
+    #[serde(skip)]
+    pub file_reads: FileReads,
     /// Which value this is ([`ProjectIdentity`]). Not saved: every value has its own.
     #[serde(skip)]
     pub identity: ProjectIdentity,

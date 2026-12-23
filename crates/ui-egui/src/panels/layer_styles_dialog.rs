@@ -323,11 +323,11 @@ pub(crate) fn restore(app: &mut EffectcraftApp, checkpoint: Checkpoint) {
         // Snapshot only when Cancel has something to restore: opening and cancelling without
         // edits must not copy the whole TextDoc.
         let edited = active_editor_snapshot(&app.session);
-        app.session.project = checkpoint.project;
+        let left = std::mem::replace(&mut app.session.project, checkpoint.project);
         app.session.history = checkpoint.history;
         app.session.sanitize_after_replacement(edited.as_ref());
-        app.session.keep_disk_reads();
         app.session.bump();
+        app.session.settle_footage(&left);
     } else {
         // No edit was committed, so nothing can have become invalid. In particular, do not
         // call sanitize_state here: its text-edit cleanup clones the whole TextDoc.

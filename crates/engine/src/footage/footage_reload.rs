@@ -20,14 +20,14 @@
 //! file's text, which the project keeps, is new.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::availability::{self, Source};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, SourceLayer};
+use effectcraft_project::{FileRead, Footage, FootageKind, ItemId, ItemKind, Project, SourceLayer};
 use effectcraft_time::FrameRate;
 use serde_json::{Value, json};
 
@@ -100,6 +100,61 @@ impl Session {
                 Some(stamp) => self.probed_stamps.1.insert(path, stamp),
                 None => self.probed_stamps.1.remove(&path),
             };
+        }
+    }
+}
+
+/// Footage item `id` of `project`.
+fn footage_of(project: &Project, id: ItemId) -> Option<&Footage> {
+    match project.item(id).map(|it| &it.kind) {
+        Some(ItemKind::Footage(f)) => Some(f),
+        _ => None,
+    }
+}
+
+/// Note in `project` the file version the values of item `id` were read from. Call it in the
+/// change that puts those values in, never without them.
+pub(crate) fn note_file_read(project: &mut Project, id: ItemId, path: &str, stamp: Option<Stamp>) {
+    project.file_reads.set(id, FileRead { path: path.into(), stamp, refused: None });
+}
+
+impl Session {
+    /// The stamp `path` had at the watcher's first look at this project's files.
+    fn opened_stamp(&self, path: &str) -> Option<Stamp> {
+        let (epoch, stamps) = &self.opened_stamps;
+        (*epoch == self.script_ui.project_epoch).then(|| stamps.get(path).copied().flatten()).flatten()
+    }
+
+    /// At the first look at `path`, which finds it at `now`, note what it was last seen as, or
+    /// else `now`; later looks leave it.
+    fn note_opened(&mut self, path: &str, now: Stamp) {
+        let epoch = self.script_ui.project_epoch;
+        if self.opened_stamps.0 != epoch {
+            self.opened_stamps = (epoch, Default::default());
+        }
+        let seen = self.footage_stamps.get(path).copied();
+        self.opened_stamps.1.entry(path.to_string()).or_insert(seen).get_or_insert(now);
+    }
+
+    /// Another project is open: what the last one saw of the files both have says nothing about
+    /// when this one's values were read. Files it doesn't use are forgotten.
+    pub(crate) fn carry_stamps(&mut self, used: &HashSet<String>) {
+        self.footage_stamps.retain(|path, _| used.contains(path));
+        self.opened_stamps = (self.script_ui.project_epoch, self.footage_stamps.keys().map(|path| (path.clone(), None)).collect());
+    }
+
+    /// The file version the values of item `id` (footage `f`) of `project` come from: what was
+    /// noted when they were read, else (an item of a project that opened) what the first look saw.
+    fn read_stamp(&self, project: &Project, id: ItemId, f: &Footage) -> Option<Stamp> {
+        project.file_reads.get(id, &f.path).and_then(|read| read.stamp).or_else(|| self.opened_stamp(&f.path))
+    }
+
+    /// Whether item `id` of the project is behind its file, which is at `disk`. A version the
+    /// item could not take is not tried again.
+    fn behind(&self, id: ItemId, f: &Footage, disk: Stamp) -> bool {
+        match self.project.file_reads.get(id, &f.path).and_then(|read| read.refused) {
+            Some(refused) => refused != disk,
+            None => self.read_stamp(&self.project, id, f).is_some_and(|stamp| stamp != disk),
         }
     }
 }
@@ -434,7 +489,7 @@ pub(crate) fn reread_held(
         }
         Some((ids, answers)) => {
             if !ids.is_empty() && s.importer.is_some() {
-                let done = reload(s, ids, false, false, Some(answers))?;
+                let done = reload(s, ids, false, false, Some(answers), before)?;
                 note_read(s, ids, &done.probed, before);
             }
         }
@@ -537,7 +592,7 @@ pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
         })
         .collect();
     let before: HashMap<String, Stamp> = item_files(s, ids, &all).into_iter().filter_map(|p| s.services.stamp(&p).map(|stamp| (p, stamp))).collect();
-    let done = reload(s, ids, true, true, None)?;
+    let done = reload(s, ids, true, true, None, &before)?;
     note_read(s, ids, &done.probed, &before);
     Ok(done.count)
 }
@@ -556,9 +611,15 @@ pub(crate) fn run_paths(s: &Session, ids: &[ItemId]) -> Vec<String> {
 /// [`run_paths`] of the items `footage.reloadChanged` would reload now: a watched file of theirs
 /// no longer has the stamp last seen ([`apply_stamps`]).
 pub(crate) fn changed_run_paths(s: &Session) -> Vec<String> {
-    let changed: BTreeSet<String> =
-        reload_paths(s).into_iter().filter(|p| s.footage_stamps.get(p).is_some_and(|seen| s.services.stamp(p).is_some_and(|now| now != *seen))).collect();
-    let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path))).map(|i| i.id).collect();
+    let now: HashMap<String, Stamp> = reload_paths(s).into_iter().filter_map(|p| s.services.stamp(&p).map(|stamp| (p, stamp))).collect();
+    let changed: BTreeSet<&String> = now.iter().filter(|(p, now)| s.footage_stamps.get(*p).is_some_and(|seen| seen != *now)).map(|(p, _)| p).collect();
+    let ids: Vec<ItemId> = s
+        .project
+        .items
+        .values()
+        .filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path) || now.get(&f.path).is_some_and(|disk| s.behind(i.id, f, *disk))))
+        .map(|i| i.id)
+        .collect();
     run_paths(s, &ids)
 }
 
@@ -567,10 +628,14 @@ pub(crate) fn changed_run_paths(s: &Session) -> Vec<String> {
 struct Reloaded {
     /// Items reloaded.
     count: usize,
+    /// The file of each of them.
+    reloaded: Vec<String>,
     /// Files skipped by a non-undoable reload.
     failed: BTreeSet<String>,
     /// Item paths whose file was probed.
     probed: BTreeSet<String>,
+    /// Item paths whose picture clock only File ▸ Reload Footage takes.
+    deferred: BTreeSet<String>,
 }
 
 /// The files of items `ids` that a reload nobody asked for must not read. A browser probe
@@ -604,16 +669,29 @@ fn blocked_paths(s: &Session, importer: &dyn crate::Importer, ids: &[ItemId]) ->
 /// picked: a range of its run, or Force Alphabetical Order). Only an undoable reload may change
 /// the MPEG clock. `forget`: also let go of the pictures of everything read (otherwise the
 /// caller does so for what changed). `answers`: what a worker already read of the files, instead
-/// of reading them here.
-fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers: Option<&HeldAnswers>) -> crate::Result<Reloaded> {
+/// of reading them here. `before`: stamps the caller took ahead of the read; the others are taken
+/// here, ahead of it too.
+fn reload(
+    s: &mut Session,
+    ids: &[ItemId],
+    undoable: bool,
+    forget: bool,
+    answers: Option<&HeldAnswers>,
+    before: &HashMap<String, Stamp>,
+) -> crate::Result<Reloaded> {
     let Some(importer) = s.importer.clone() else {
         return Err(crate::EngineError::Other("media import is not available in this build".into()));
     };
     // The importer's view of the project is the one at this command, not the one of the
     // last frame: an Undo earlier in the same batch may have put a picture-clock edit back.
     importer.reload_begins(&s.project);
-    let mut updates = vec![];
-    let mut found = vec![];
+    let services = s.services.clone();
+    let mut stamps: HashMap<String, Option<Stamp>> = HashMap::new();
+    // One read of a file for all the items that ask the same of it.
+    let mut probes: HashMap<ReadKey, Probe> = HashMap::new();
+    let mut layers = LayerFiles::default();
+    let mut updates: Vec<Change> = vec![];
+    let mut reloaded = vec![];
     let mut paths = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut read = BTreeSet::new();
@@ -624,19 +702,37 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
     let blocked = failed.clone();
     for i in ids {
         if let Some(ItemKind::Footage(f)) = s.project.item(*i).map(|x| &x.kind) {
+            let followed = s.stored_paths.check(f);
+            let stamp = *stamps
+                .entry(f.path.clone())
+                .or_insert_with(|| before.get(&f.path).copied().or_else(|| answers.is_none().then(|| services.stamp(&f.path)).flatten()));
+            // What the item keeps when it can't take the version on disk.
+            let refusal = stamp.map(|stamp| {
+                let had = s.project.file_reads.get(*i, &f.path).and_then(|read| read.stamp);
+                FileRead { path: f.path.clone(), stamp: had, refused: Some(stamp) }
+            });
             if blocked.contains(&f.path) {
+                if followed.is_ok() {
+                    updates.push((*i, None, refusal));
+                }
                 continue;
             }
             // A path that is not followed is not read.
-            let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| match answers {
+            let is_followed = followed.is_ok();
+            let probed = followed.map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| match answers {
                 Some(a) => a.probes.get(&read_key(f)).cloned().unwrap_or_else(|| Err("not read".into())),
-                None => probe_item(importer.as_ref(), s.services.as_ref(), s.sequence_rate(), &|p| s.read_data_footage(p), f),
+                None => probes
+                    .entry(read_key(f))
+                    .or_insert_with(|| probe_item(importer.as_ref(), services.as_ref(), s.sequence_rate(), &|p| s.read_data_footage(p), f))
+                    .clone(),
             });
+            let mut read_entry = Some(FileRead { path: f.path.clone(), stamp, refused: None });
             let nf = match probed {
                 // A file still being written can probe successfully on a different
                 // clock. Keep the edit and its analyses until File ▸ Reload Footage.
                 Ok((p, _)) if !undoable && p.mpeg_picture_clock != f.mpeg_picture_clock => {
                     deferred.insert(f.path.clone());
+                    updates.push((*i, None, refusal));
                     continue;
                 }
                 Ok((p, note)) => {
@@ -646,11 +742,8 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
                     read.insert(f.path.clone());
                     let layer = match answers {
                         Some(a) => a.layers.get(i).copied(),
-                        None => LayerFiles::default().look(s.services.as_ref(), f),
+                        None => layers.look(services.as_ref(), f),
                     };
-                    if !undoable {
-                        found.push((*i, Footage { path: f.path.clone(), ..p.clone() }));
-                    }
                     let mut nf = refreshed(f, p, layer);
                     // Nobody asked for this reload: other frames than the project names would
                     // show. File ▸ Reload Footage picks up added ones.
@@ -670,6 +763,7 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
                         s.events.push(crate::Event::Toast { message, error: true });
                     } else {
                         failed.insert(f.path.clone());
+                        updates.push((*i, None, refusal));
                     }
                     continue;
                 }
@@ -677,25 +771,28 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
                     // Marked missing, the file is also refused (a Dolby Vision profile the probe
                     // can't show, say): the reason is said too.
                     s.events.push(crate::Event::Toast { message: format!("Reload Footage: {}: {e}", f.path), error: true });
+                    read_entry = refusal;
                     Footage { missing: true, ..f.clone() }
                 }
                 Err(_) => {
                     failed.insert(f.path.clone());
+                    if is_followed {
+                        updates.push((*i, None, refusal));
+                    }
                     continue;
                 }
             };
             paths.insert(f.path.clone());
             paths.extend(f.sequence.iter().chain(&nf.sequence).cloned());
-            updates.push((*i, nf));
+            reloaded.push(f.path.clone());
+            updates.push((*i, Some(nf), read_entry));
         }
     }
-    let n = updates.len();
     apply_reloads(s, updates, undoable)?;
-    s.remember_disk_reads(found);
     // A second edit of the same path may have reloaded on its own clock.
     // Drop stale decoders even for deferred files so playback checks the new bytes.
     failed.extend(deferred.difference(&paths).cloned());
-    paths.extend(deferred);
+    paths.extend(deferred.iter().cloned());
     if forget {
         forget_media(s, &paths);
     }
@@ -709,7 +806,7 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
             None => s.pending_disk_drops.extend(paths),
         }
     }
-    Ok(Reloaded { count: n, failed, probed: read })
+    Ok(Reloaded { count: reloaded.len(), reloaded, failed, probed: read, deferred })
 }
 
 /// Read the items of the Craft Link files `links` again after a project opened: a project of the
@@ -730,7 +827,7 @@ fn reread(s: &mut Session, paths: &[String], before: &HashMap<String, Stamp>, fo
     if ids.is_empty() {
         return Ok(Reloaded::default());
     }
-    let done = reload(s, &ids, false, forget, None)?;
+    let done = reload(s, &ids, false, forget, None, before)?;
     note_read(s, &ids, &done.probed, before);
     Ok(done)
 }
@@ -782,21 +879,19 @@ pub fn apply_link(s: &mut Session, answer: LinkAnswer) -> crate::Result<Option<b
     let Ok(probed) = answer.probed else { return Ok(None) };
     let stamp = s.services.stamp(&answer.path);
     s.note_probed([(answer.path.clone(), stamp)]);
-    let mut found = vec![];
-    let updates: Vec<(ItemId, Footage)> = s
+    let updates: Vec<Change> = s
         .project
         .items
         .values()
         .filter_map(|item| match &item.kind {
             ItemKind::Footage(f) if f.path == answer.path && s.stored_paths.check(f).is_ok() => {
-                found.push((item.id, Footage { path: f.path.clone(), ..probed.clone() }));
                 let new = refreshed(f, probed.clone(), LayerFiles::default().look(s.services.as_ref(), f));
-                (new != *f).then_some((item.id, new))
+                let read = FileRead { path: f.path.clone(), stamp, refused: None };
+                (new != *f).then_some((item.id, Some(new), Some(read)))
             }
             _ => None,
         })
         .collect();
-    s.remember_disk_reads(found);
     if updates.is_empty() {
         return Ok(Some(false));
     }
@@ -811,148 +906,186 @@ pub fn forget_links(s: &mut Session, links: &[String]) {
     forget_media(s, &links.iter().cloned().collect());
 }
 
+/// One item's new values (`None`: they stay) and the file version noted with them.
+type Change = (ItemId, Option<Footage>, Option<FileRead>);
+
+fn write_changes(project: &mut Project, changes: Vec<Change>) {
+    for (id, footage, read) in changes {
+        if let Some(footage) = footage
+            && let Some(it) = project.item_mut(id)
+        {
+            it.kind = ItemKind::Footage(footage);
+        }
+        if let Some(read) = read {
+            project.file_reads.set(id, read);
+        }
+    }
+}
+
 /// Puts reloaded footage into the project: an undoable edit, or (not undoable) a disk change
 /// that leaves the project's dirty state as it was, except that new text of a data file, which
 /// the project holds, leaves it modified.
-fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: bool) -> crate::Result<()> {
+fn apply_reloads(s: &mut Session, mut changes: Vec<Change>, undoable: bool) -> crate::Result<()> {
     if undoable {
         s.edit("Reload Footage", None, |proj, _| {
-            for (i, f) in updates {
-                if let Some(it) = proj.item_mut(i) {
-                    it.kind = ItemKind::Footage(f);
-                }
-            }
+            write_changes(proj, changes.clone());
             Ok(())
         })?;
-    } else {
-        // Only items that differ: touching the project otherwise would detach it from the saved
-        // snapshot, and a later edit and Undo would no longer read as saved.
-        let updates: Vec<_> =
-            updates.into_iter().filter(|(i, f)| s.project.item(*i).is_some_and(|it| !matches!(&it.kind, ItemKind::Footage(cur) if cur == f))).collect();
-        if !updates.is_empty() {
-            // A data file's text is kept in the project: new text is not in the saved file.
-            let new_text = updates.iter().any(
-                |(i, f)| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(cur)) if f.kind == FootageKind::Data && cur.data != f.data),
-            );
-            s.edit_without_undo(|p| {
-                for (i, f) in updates {
-                    if let Some(it) = p.item_mut(i) {
-                        it.kind = ItemKind::Footage(f);
-                    }
-                }
-            });
-            let dirty = s.is_dirty();
-            s.bump();
-            if !dirty && !new_text {
-                // Only the disk changed: the project isn't modified.
-                s.mark_saved();
-            }
+    }
+    // Only what differs: touching the project otherwise would detach it from the saved
+    // snapshot, and a later edit and Undo would no longer read as saved. (An edit that changed
+    // no value was dropped, the versions noted in it too.)
+    changes.retain_mut(|(id, footage, read)| {
+        let Some(it) = s.project.item(*id) else { return false };
+        if footage.as_ref().is_some_and(|f| matches!(&it.kind, ItemKind::Footage(cur) if cur == f)) {
+            *footage = None;
         }
+        if read.as_ref().is_some_and(|r| s.project.file_reads.get(*id, &r.path) == Some(r)) {
+            *read = None;
+        }
+        footage.is_some() || read.is_some()
+    });
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // A data file's text is kept in the project: new text is not in the saved file.
+    let new_text = changes.iter().any(|(id, footage, _)| {
+        footage.as_ref().is_some_and(|f| f.kind == FootageKind::Data && footage_of(&s.project, *id).is_some_and(|cur| cur.data != f.data))
+    });
+    let values = changes.iter().any(|(_, footage, _)| footage.is_some());
+    let clean = !s.is_dirty();
+    s.edit_without_undo(|p| write_changes(p, changes));
+    if !values {
+        // Only the versions noted: nothing shows otherwise, so no new revision, and a saved
+        // project is this one. (Not `mark_saved`: a batch takes that for a save, and would not
+        // undo it in a rollback.)
+        if clean {
+            s.saved_project = s.project.clone();
+        }
+        return Ok(());
+    }
+    s.bump();
+    if clean && !new_text {
+        // Only the disk changed: the project isn't modified.
+        s.mark_saved();
     }
     Ok(())
 }
 
-/// What a read nobody asked for found in the file of one item ([`Session::disk_reads`]). One is
-/// kept for each item and path, the latest.
-#[derive(Debug, Clone)]
-pub struct DiskRead {
-    /// The importer's look at the file, before anything of the item was put on it.
-    probed: Footage,
-    /// The last history state id issued when the file was read: a state with a later id was made
-    /// after the read.
-    at: u64,
+/// Whether two footage values differ only in what a read nobody asked for takes from the file
+/// ([`refreshed`]; the picture clock it never changes).
+fn same_settings(a: &Footage, b: &Footage) -> bool {
+    let timed = |f: &Footage| matches!(f.kind, FootageKind::Video | FootageKind::Audio);
+    let both_detected = a.color_profile_detected && b.color_profile_detected;
+    let conformed = a.native_rate.is_some() && b.native_rate.is_some();
+    let blank = |f: &Footage| {
+        let mut f = f.clone();
+        f.missing = false;
+        if both_detected {
+            f.color_profile = Default::default();
+        }
+        f.codec = Default::default();
+        f.dolby_vision = Default::default();
+        f.has_video = false;
+        f.has_audio = false;
+        f.markers = Default::default();
+        if timed(&f) {
+            f.duration = Default::default();
+            match f.native_rate {
+                Some(_) if conformed => f.native_rate = None,
+                Some(_) => {}
+                None => f.frame_rate = FrameRate::new(24, 1),
+            }
+        }
+        if f.kind == FootageKind::Data {
+            f.data = None;
+        }
+        (f.width, f.height) = (0, 0);
+        if let Some(layer) = f.layer.as_mut() {
+            layer.index = 0;
+        }
+        f
+    };
+    blank(a) == blank(b)
 }
 
 impl Session {
-    /// [`Session::disk_reads`] of the open project, emptied when it is another one.
-    fn open_disk_reads(&mut self) -> &mut HashMap<(ItemId, String), DiskRead> {
-        let epoch = self.script_ui.project_epoch;
-        if self.disk_reads.0 != epoch {
-            self.disk_reads = (epoch, Default::default());
-        }
-        &mut self.disk_reads.1
-    }
-
-    /// Note what reads that are no undo step found.
-    fn remember_disk_reads(&mut self, reads: Vec<(ItemId, Footage)>) {
-        let at = self.history.last_issued();
-        self.open_disk_reads().extend(reads.into_iter().map(|(id, probed)| ((id, probed.path.clone()), DiskRead { probed, at })));
-    }
-
-    /// An edit pointed an item at a file (import, Replace Footage, relink): what an earlier read
-    /// found for that item there is out of date.
-    pub(crate) fn forget_disk_reads(&mut self, before: &effectcraft_project::Project) {
-        let project = self.project.clone();
-        let path_of = |p: &effectcraft_project::Project, id: ItemId| match p.item(id).map(|it| &it.kind) {
-            Some(ItemKind::Footage(f)) => Some(f.path.clone()),
-            _ => None,
-        };
-        self.open_disk_reads().retain(|(id, path), _| path_of(&project, *id).as_ref() != Some(path) || path_of(before, *id).as_ref() == Some(path));
-    }
-
     /// Call after putting an older state of the project back (undo, redo, a history jump, a
-    /// rollback, a dialog's Cancel). What was read from disk on its own is no undo step: items of
-    /// a state made before such a read get what their file said then, under their own settings.
-    /// The watcher is also told what the files of the restored items looked like when last read,
-    /// so one that changed while its item was gone is read again.
-    pub fn keep_disk_reads(&mut self) {
-        self.keep_probed_stamps();
-        let reads = std::mem::take(self.open_disk_reads());
-        let state = self.history.current_id;
-        let mut layers = LayerFiles::default();
-        let mut updates = vec![];
-        let mut new_text = false;
-        for ((id, path), read) in &reads {
-            if state > read.at {
-                continue;
-            }
-            let Some(ItemKind::Footage(f)) = self.project.item(*id).map(|it| &it.kind) else { continue };
-            // (another picture clock is only taken by File ▸ Reload Footage)
-            if f.path != *path || f.mpeg_picture_clock != read.probed.mpeg_picture_clock {
-                continue;
-            }
-            let mut new = refreshed(f, read.probed.clone(), layers.look(self.services.as_ref(), f));
-            if f.kind == FootageKind::Sequence {
-                (new.sequence, new.duration) = (f.sequence.clone(), f.duration);
-            }
-            new.missing = f.missing && self.services.stamp(path).is_none();
-            if new != *f {
-                new_text |= f.kind == FootageKind::Data && new.data != f.data;
-                updates.push((*id, new));
-            }
-        }
-        *self.open_disk_reads() = reads;
-        if updates.is_empty() {
+    /// rollback, a dialog's Cancel), with the project that was replaced. What was read from disk
+    /// on its own is no undo step: a restored item that is behind its file gets the values of the
+    /// state just left where that one has the same file under the same settings, and else its
+    /// file is read again. A link file is left to the window's worker.
+    pub fn settle_footage(&mut self, left: &Project) {
+        self.queue_links(left);
+        let setting = self.prefs.import.auto_reload_footage.as_str();
+        if setting == "off" || self.importer.is_none() {
             return;
         }
-        let clean = self.history.same_state(&self.project, &self.saved_project);
-        self.edit_without_undo(|p| {
-            for (id, f) in updates {
-                if let Some(it) = p.item_mut(id) {
-                    it.kind = ItemKind::Footage(f);
-                }
+        let sequences = setting == "all";
+        let mut take: Vec<Change> = vec![];
+        let mut unread: Vec<ItemId> = vec![];
+        for item in self.project.items.values() {
+            let ItemKind::Footage(f) = &item.kind else { continue };
+            let Some(seen) = self.footage_stamps.get(&f.path).copied() else { continue };
+            if !self.behind(item.id, f, seen)
+                || (!f.sequence.is_empty() && !sequences)
+                || craft_link::linkfile::is_link_file(std::path::Path::new(&f.path))
+                || self.stored_paths.check(f).is_err()
+            {
+                continue;
             }
-        });
-        if clean && !new_text {
-            self.mark_saved();
+            let same = footage_of(left, item.id).filter(|was| was.path == f.path && same_settings(f, was));
+            let own = self.read_stamp(&self.project, item.id, f);
+            match same {
+                Some(was) if left.file_reads.get(item.id, &f.path).and_then(|read| read.refused) == Some(seen) => {
+                    let had = self.project.file_reads.get(item.id, &was.path).and_then(|read| read.stamp);
+                    take.push((item.id, None, Some(FileRead { path: f.path.clone(), stamp: had, refused: Some(seen) })));
+                }
+                // (an item at the version probed last is newer than what was seen: Redo of File ▸
+                // Reload Footage)
+                Some(was) if self.read_stamp(left, item.id, was) == Some(seen) && own != self.probed_stamp(&f.path) => {
+                    take.push((item.id, Some(was.clone()), Some(FileRead { path: f.path.clone(), stamp: Some(seen), refused: None })));
+                }
+                _ => unread.push(item.id),
+            }
+        }
+        if let Err(e) = apply_reloads(self, take, false).and_then(|()| self.read_behind(&unread)) {
+            log::warn!("reading footage again after a history change: {e}");
         }
     }
 
-    /// Give the watcher the stamp of the last read for files it has forgotten (no item used them).
-    fn keep_probed_stamps(&mut self) {
-        let mut stamps = vec![];
-        for item in self.project.items.values() {
-            if let ItemKind::Footage(f) = &item.kind {
-                for p in std::iter::once(&f.path).chain(&f.sequence) {
-                    if !self.footage_stamps.contains_key(p)
-                        && let Some(stamp) = self.probed_stamp(p)
-                    {
-                        stamps.push((p.clone(), stamp));
-                    }
-                }
+    /// Read the files of those of items `ids` that are behind them as they are now.
+    fn read_behind(&mut self, ids: &[ItemId]) -> crate::Result<()> {
+        let mut now: HashMap<String, Stamp> = HashMap::new();
+        let mut behind = vec![];
+        for id in ids {
+            let Some(f) = footage_of(&self.project, *id) else { continue };
+            // (a file that is away is a change the watcher reports when it returns)
+            let Some(disk) = now.get(&f.path).copied().or_else(|| self.services.stamp(&f.path)) else { continue };
+            now.insert(f.path.clone(), disk);
+            if self.behind(*id, f, disk) {
+                behind.push(*id);
             }
         }
-        self.footage_stamps.extend(stamps);
+        if behind.is_empty() {
+            return Ok(());
+        }
+        let done = reload(self, &behind, false, false, None, &now)?;
+        note_read(self, &behind, &done.probed, &now);
+        Ok(())
+    }
+
+    /// Link items that came back, or came back with other values: the window's worker reads them.
+    fn queue_links(&mut self, left: &Project) {
+        let Some(queue) = &mut self.link_read_queue else { return };
+        for item in self.project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind
+                && craft_link::linkfile::is_link_file(std::path::Path::new(&f.path))
+                && footage_of(left, item.id) != Some(f)
+            {
+                queue.insert(f.path.clone());
+            }
+        }
     }
 }
 
@@ -970,56 +1103,55 @@ pub(crate) fn forget_media(s: &mut Session, paths: &BTreeSet<String>) {
     s.events.push(crate::Event::PurgeCaches);
 }
 
-/// Compare fresh stamps of the watched files with the ones last seen. A file seen for the first
-/// time is only remembered; one whose stamp moved is reloaded: the items reading it get their
-/// size and duration from it again and its pixels are read again. A file that can't be stamped
-/// right now (an app saving by delete and rename) keeps its last stamp, and one that can't be
-/// read (still being written) is tried again once it changes again; missing files are left to
-/// the footage check. Returns `{files, reloaded}`.
+/// Compare fresh stamps of the watched files with the ones last seen, and with the version each
+/// item's values come from. A file seen for the first time is only remembered. An item behind its
+/// file is read again: it gets its size and duration from it. The pictures of a file whose stamp
+/// moved are read again. A file that can't be stamped right now (an app saving by delete and
+/// rename) keeps its last stamp, and one that can't be read (still being written) is tried again
+/// once it changes again; missing files are left to the footage check. Returns `{files,
+/// reloaded}`.
 pub fn apply_stamps(s: &mut Session, now: Vec<(String, Option<Stamp>)>) -> crate::Result<Value> {
-    let before = std::mem::take(&mut s.footage_stamps);
-    let mut changed = BTreeSet::new();
-    // Only what is watched now is remembered (files no longer used are dropped).
+    let mut moved = BTreeSet::new();
+    let mut disk = HashMap::new();
     for (path, stamp) in now {
-        match (before.get(&path), stamp) {
-            (Some(old), None) => {
-                s.footage_stamps.insert(path, *old);
-            }
-            (old, Some(stamp)) => {
-                if old.is_some_and(|o| *o != stamp) {
-                    changed.insert(path.clone());
-                }
-                s.footage_stamps.insert(path, stamp);
-            }
-            (None, None) => {}
+        let Some(stamp) = stamp else { continue };
+        s.note_opened(&path, stamp);
+        // (a file no item uses now stays: its pictures are of the version last seen)
+        if s.footage_stamps.insert(path.clone(), stamp).is_some_and(|old| old != stamp) {
+            moved.insert(path.clone());
         }
+        disk.insert(path, stamp);
     }
-    if changed.is_empty() {
-        return Ok(json!({"files": 0, "reloaded": 0}));
-    }
-    let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path))).map(|i| i.id).collect();
-    let done = if ids.is_empty() { Reloaded::default() } else { reload(s, &ids, false, true, None)? };
+    let ids: Vec<ItemId> = s
+        .project
+        .items
+        .values()
+        .filter(
+            |i| matches!(&i.kind, ItemKind::Footage(f) if disk.get(&f.path).is_some_and(|disk| s.behind(i.id, f, *disk)) && s.stored_paths.check(f).is_ok()),
+        )
+        .map(|i| i.id)
+        .collect();
+    let done = if ids.is_empty() { Reloaded::default() } else { reload(s, &ids, false, false, None, &disk)? };
     if !done.probed.is_empty() {
-        let seen = s.footage_stamps.clone();
-        note_read(s, &ids, &done.probed, &seen);
+        note_read(s, &ids, &done.probed, &disk);
     }
-    let (reloaded, failed) = (done.count, done.failed);
-    // Unreadable or awaiting an explicit clock change: the new stamp is kept,
-    // so it is tried again once it changes again, not on every look.
-    for p in &failed {
-        changed.remove(p);
+    // (an item read though its file did not move is brought up to date without a word)
+    let reloaded = done.reloaded.iter().filter(|p| moved.contains(*p)).count();
+    // A file deferred for its picture clock is let go of too, so playback checks the new bytes.
+    let forget: BTreeSet<String> = moved.iter().filter(|p| done.deferred.contains(*p) || !done.failed.contains(*p)).cloned().collect();
+    if !forget.is_empty() {
+        // Changed frames of image sequences (their items keep their metadata) among them.
+        forget_media(s, &forget);
     }
-    if changed.is_empty() {
-        return Ok(json!({"files": 0, "reloaded": 0}));
+    // Unreadable or awaiting an explicit clock change: nothing to report.
+    let files = moved.iter().filter(|p| !done.failed.contains(*p)).count();
+    if files > 0 {
+        s.toast(if reloaded > 0 {
+            format!("Reloaded {reloaded} footage item(s) changed on disk")
+        } else {
+            format!("Reloaded {files} footage file(s) changed on disk")
+        });
     }
-    // Changed frames of image sequences (their items keep their metadata).
-    forget_media(s, &changed);
-    let files = changed.len();
-    s.toast(if reloaded > 0 {
-        format!("Reloaded {reloaded} footage item(s) changed on disk")
-    } else {
-        format!("Reloaded {files} footage file(s) changed on disk")
-    });
     Ok(json!({"files": files, "reloaded": reloaded}))
 }
 

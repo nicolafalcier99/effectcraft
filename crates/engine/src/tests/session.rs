@@ -440,9 +440,11 @@ fn skip_imported_reads_a_changed_held_file_again_and_leaves_an_unchanged_one() {
 
     // The watcher's first look at a new render (soon after a project opens) only remembers it: the
     // item was never read at that stamp.
+    let project = dir.path().join("p.ecproj");
+    s.execute("file.save", json!({"path": project.to_str().unwrap()})).unwrap();
+    s.execute("file.open", json!({"path": project.to_str().unwrap()})).unwrap();
     std::fs::write(&file, b"rendered again").unwrap();
     movie.0.store(30, Ordering::Relaxed);
-    s.footage_stamps.clear();
     let stamp = s.services.stamp(&path);
     crate::footage_reload::apply_stamps(&mut s, vec![(path.clone(), stamp)]).unwrap();
     assert_eq!(length(&s), Tick::from_seconds_f64(20.0), "the premise: only remembered");

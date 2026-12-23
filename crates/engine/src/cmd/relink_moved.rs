@@ -238,6 +238,11 @@ pub(crate) fn notify_committed(importer: Option<&dyn crate::Importer>, committed
 }
 
 impl Candidate {
+    /// The stamp of the file version measured, as the footage watcher stamps it.
+    pub(crate) fn file_stamp(&self, services: &dyn Services) -> Option<crate::footage_reload::Stamp> {
+        self.stamp.filter(|v| v.identity.is_some()).map(|v| v.stamp).or_else(|| services.stamp(&self.footage.path))
+    }
+
     pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, ProbeError> {
         Self::probe_noting(services, importer, path, picture).map(|(candidate, _)| candidate)
     }
@@ -613,8 +618,10 @@ fn apply(s: &mut Session, label: &str, found: Vec<(ItemId, Footage, Option<Commi
         s.stored_paths.allow(nf);
     }
     let committed: Vec<Option<CommittedCandidate>> = found.iter().map(|(_, _, committed)| committed.clone()).collect();
+    let stamps: Vec<_> = found.iter().map(|(_, nf, _)| s.services.stamp(&nf.path)).collect();
     s.edit(label, None, |proj: &mut Project, _| {
-        for (id, nf, _) in found {
+        for ((id, nf, _), stamp) in found.into_iter().zip(stamps) {
+            crate::footage_reload::note_file_read(proj, id, &nf.path, stamp);
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }

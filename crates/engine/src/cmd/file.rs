@@ -993,7 +993,10 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<Option<std::
                     FootageKind::Video | FootageKind::Model => Label::Aqua,
                     FootageKind::Data => Label::Sandstone,
                 };
+                let path = footage.path.clone();
+                let stamp = f.stamps.iter().find(|(p, _)| *p == path).and_then(|(_, stamp)| *stamp);
                 let id = proj.add_item(&name, label, None, ItemKind::Footage(footage));
+                crate::footage_reload::note_file_read(proj, id, &path, stamp);
                 items.push(id.0);
                 placed.push((k, id.0));
                 if f.ask_alpha {

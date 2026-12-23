@@ -1383,13 +1383,19 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
             (ext, clips)
         })
     });
+    // The file versions these values were measured from.
+    let stamp = selected.file_stamp(s.services.as_ref());
+    let read_path = f.path.clone();
+    let moved_stamps: Vec<_> = moved.iter().map(|(_, nf, _)| s.services.stamp(&nf.path)).collect();
     let switched = s.edit("Replace Footage", None, |proj, _| {
+        crate::footage_reload::note_file_read(proj, item, &read_path, stamp);
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
         retarget_layers(proj, item, |_| if model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
         let switched = reshape_layers(proj, item, model, has_audio, fit.as_ref().and_then(|f| f.as_ref()), centres);
-        for (id, nf, _) in moved {
+        for ((id, nf, _), stamp) in moved.into_iter().zip(moved_stamps) {
+            crate::footage_reload::note_file_read(proj, id, &nf.path, stamp);
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }

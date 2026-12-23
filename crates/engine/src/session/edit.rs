@@ -110,7 +110,6 @@ impl Session {
         st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
-        self.forget_disk_reads(&before);
         self.bump();
         Ok(())
     }
@@ -162,12 +161,10 @@ impl Session {
         Ok(())
     }
 
-    /// Keep what lives outside the undo history (each comp's Resolution, how a render ended, and
-    /// what was read from disk on its own)
+    /// Keep what lives outside the undo history (each comp's Resolution and how a render ended)
     /// as it is in `from`, the project before undo, redo or a history jump restored another state.
     pub(crate) fn keep_view_settings(&mut self, from: &Project) {
         self.keep_render_results(from);
-        self.keep_disk_reads();
         let keep: Vec<(ItemId, effectcraft_project::Resolution)> =
             self.project.comps().filter_map(|(id, c)| from.comp(*id).map(|f| (*id, f.resolution)).filter(|(_, r)| *r != c.resolution)).collect();
         if keep.is_empty() {
@@ -265,8 +262,9 @@ impl Session {
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
-        self.history.redo.push((label, cur));
         self.plugin_instances_stale();
+        self.settle_footage(&cur);
+        self.history.redo.push((label, cur));
         true
     }
 
@@ -289,8 +287,9 @@ impl Session {
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
-        self.history.undo.push((label, cur));
         self.plugin_instances_stale();
+        self.settle_footage(&cur);
+        self.history.undo.push((label, cur));
         true
     }
 
@@ -415,7 +414,10 @@ impl Session {
             }
             (None, None) => {}
         }
+        p.file_reads = Default::default();
         self.project = Arc::new(p);
+        let used = super::render::project_footage(&self.project).flat_map(|f| std::iter::once(&f.path).chain(&f.sequence)).cloned().collect();
+        self.carry_stamps(&used);
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
         self.aux_needs = None;
