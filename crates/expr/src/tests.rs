@@ -1746,6 +1746,27 @@ fn source_rect_at_time() {
     assert!((s[0] + 31.0).abs() < 2.0 && (s[1] + 16.0).abs() < 2.0 && (s[2] - 62.0).abs() < 3.0, "{s:?}");
 }
 
+/// A shape too large for one full-scale buffer is drawn at a lower scale; its rectangle is still
+/// reported in layer pixels.
+#[test]
+fn source_rect_of_a_large_shape_is_in_layer_pixels() {
+    for [w, h] in [[30_000.0, 40.0], [10_000.0, 9_000.0]] {
+        let mut f = fx();
+        let g = group_push(&mut f.p, |ids| {
+            let rect = build::shape_rect(ids, [w, h], [0.0, 0.0], 0.0);
+            let fill = build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]);
+            build::shape_group(ids, "Large", vec![rect, fill])
+        });
+        let contents = f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap().props.sub_mut("contents").unwrap();
+        contents.children = vec![g.into()];
+        let at = |e: &str| f.ev(f.shape, POS, e, 0.0).unwrap().as_vec3();
+        let size = at("var r = sourceRectAtTime(); [r.width, r.height]");
+        assert!((size[0] - w).abs() < 4.0 && (size[1] - h).abs() < 4.0, "{size:?} for {w} x {h}");
+        let corner = at("var r = sourceRectAtTime(); [r.left, r.top]");
+        assert!((corner[0] + w / 2.0).abs() < 4.0 && (corner[1] + h / 2.0).abs() < 4.0, "{corner:?} for {w} x {h}");
+    }
+}
+
 #[test]
 fn source_dimensions_follow_media_replacement() {
     let mut p = Project::default();

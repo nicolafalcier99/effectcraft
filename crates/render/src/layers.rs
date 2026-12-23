@@ -365,9 +365,12 @@ impl<'a> Renderer<'a> {
             let contents = layer.props.sub("contents")?;
             let scale = self.raster_scale(ctx, layer);
             let window = super::shapes::raster_bounds(ctx, layer, contents)
-                .map(|bounds| bounds.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0)))
-                .and_then(|bounds| super::text::raster_window(bounds, scale, self.raster_clip(ctx, layer)));
-            let (width, height, offset) = window.unwrap_or((1, 1, [0.0; 2]));
+                .map(|bounds| {
+                    let reach = super::text::CONTENT_REACH;
+                    bounds.intersect(kurbo::Rect::new(-reach, -reach, reach, reach))
+                })
+                .and_then(|bounds| super::text::fitted_window(bounds, scale, self.raster_clip(ctx, layer), super::text::CONTENT_SIDE));
+            let (width, height, offset, scale) = window.unwrap_or((1, 1, [0.0; 2], scale));
             Some(SourceWindow { size: [width, height], offset, scale })
         };
         let Some(times) = times else { return at(ctx) };

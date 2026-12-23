@@ -551,13 +551,7 @@ impl<'a> Resolver<'a> {
                     }
                     LayerSource::Shape => {
                         let contents = l.props.sub("contents")?;
-                        let buf = effectcraft_render::shapes::render(&ctx, l, contents, 1.0);
-                        if buf.img.width <= 4 {
-                            [0.0; 4]
-                        } else {
-                            // `render` pads its buffer by 2 px on each side.
-                            [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0]
-                        }
+                        effectcraft_render::shapes::source_rect(&ctx, l, contents)
                     }
                     _ => {
                         let (w, h) = ctx.source_size(l);

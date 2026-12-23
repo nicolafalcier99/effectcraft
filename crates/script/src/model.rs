@@ -708,10 +708,7 @@ fn source_rect(s: &Session, a: &J) -> R {
             effectcraft_path::bounds(&paths).map(|b| [b.y0, b.x0, b.width(), b.height()]).unwrap_or([0.0; 4])
         }
         LayerSource::Shape => match l.props.sub("contents") {
-            Some(contents) => {
-                let buf = effectcraft_render::shapes::render(&ctx, l, contents, 1.0);
-                if buf.img.width <= 4 { [0.0; 4] } else { [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0] }
-            }
+            Some(contents) => effectcraft_render::shapes::source_rect(&ctx, l, contents),
             None => [0.0; 4],
         },
         _ => {

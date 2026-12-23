@@ -77,6 +77,28 @@ fn carriage_return_source_text_has_multiline_script_bounds() {
     assert_eq!(result.result[3], result.result[4]);
 }
 
+/// A shape too large for one full-scale buffer is drawn at a lower scale; its rectangle is still
+/// reported in layer pixels.
+#[test]
+fn source_rect_of_a_large_shape_is_in_layer_pixels() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var comp = app.project.items.addComp("Wide", 640, 360, 1, 1, 30);
+        var layer = comp.layers.addShape();
+        var group = layer.property("ADBE Root Vectors Group").addProperty("ADBE Vector Group");
+        var contents = group.property("ADBE Vectors Group");
+        contents.addProperty("ADBE Vector Shape - Rect").property("ADBE Vector Rect Size").setValue([30000, 40]);
+        layer.property("ADBE Root Vectors Group").property(1).property("ADBE Vectors Group").addProperty("ADBE Vector Graphic - Fill");
+        var r = layer.sourceRectAtTime(0, false);
+        [r.left, r.width, r.height]
+        "#,
+    );
+    let at = |i: usize| o.result[i].as_f64().unwrap();
+    assert!((at(0) + 15_000.0).abs() < 4.0 && (at(1) - 30_000.0).abs() < 4.0 && (at(2) - 40.0).abs() < 4.0, "{:?}", o.result);
+}
+
 #[test]
 fn builds_a_comp_end_to_end() {
     let mut s = session();
