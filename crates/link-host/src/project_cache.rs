@@ -16,10 +16,11 @@
 //! exported again, a linked FilmCraft project saved. [`Loaded::refresh_footage`] looks at them, at
 //! most once every [`FOOTAGE_CHECK_EVERY`], and lets go of what was made from a changed one.
 //! After each load it also reads the linked sequences once, as the window does when a project
-//! opens: one saved while the project was closed may have another size or length now.
+//! opens: one saved while the project was closed may have another size or length now. One that
+//! cannot be read is tried again after a pause that grows.
 //! Nothing is written, and the stamp of the answers stays the project file's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,12 @@ pub const MAX_PROJECTS: usize = 4;
 pub const RETRY_FOR: Duration = Duration::from_secs(2);
 /// How often, at most, the files a loaded project reads are looked at.
 pub const FOOTAGE_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// The pause before a linked sequence that could not be read is tried again. It doubles with each
+/// try that fails, up to [`LINK_RETRY_MAX`]: a helper that does not answer must not hold up every
+/// frame request.
+pub const LINK_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// The longest pause between two such tries.
+pub const LINK_RETRY_MAX: Duration = Duration::from_secs(60);
 /// A larger file is not read: no project is this large, and the helper reads whatever path a
 /// request names.
 pub const MAX_PROJECT_BYTES: u64 = 1 << 30;
@@ -53,6 +60,17 @@ pub struct Loaded {
     seen: Seen,
     /// The linked sequences have not been read since the project was last loaded.
     links_unread: bool,
+    /// The linked sequences that could not be read.
+    failed: FailedLinks,
+}
+
+/// Link files whose read failed, waiting to be tried again.
+#[derive(Default)]
+struct FailedLinks {
+    paths: BTreeSet<String>,
+    /// When the last try ended.
+    at: Option<Instant>,
+    pause: Duration,
 }
 
 /// The last look at a loaded project's files. The engine keeps the stamps of the footage files
@@ -97,17 +115,17 @@ impl Loaded {
         // FilmCraft's helper.
         if std::mem::take(&mut self.links_unread) {
             self.read_links();
+        } else if self.failed.at.is_some_and(|at| at.elapsed() >= self.failed.pause) {
+            self.read_failed_links();
         }
         if self.seen.at.is_none_or(|at| at.elapsed() >= FOOTAGE_CHECK_EVERY) {
             self.look();
         }
     }
 
-    /// Read the items of the link files again: the project file holds the size and length they
-    /// had when it was saved. An item that cannot be read keeps what it says.
-    fn read_links(&mut self) {
-        let session = &mut self.session;
-        let links: Vec<String> = session
+    /// The link files that items of the project show.
+    fn links(&self) -> Vec<String> {
+        self.session
             .project
             .items
             .values()
@@ -115,15 +133,57 @@ impl Loaded {
                 ItemKind::Footage(f) if !f.missing && is_link_file(Path::new(&f.path)) => Some(f.path.clone()),
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Read the items of the link files again: the project file holds the size and length they
+    /// had when it was saved.
+    fn read_links(&mut self) {
+        self.failed = FailedLinks::default();
+        let links = self.links();
         if links.is_empty() {
             return;
         }
-        if let Err(e) = effectcraft_engine::footage_reload::reload_links(session, &links) {
-            log::warn!("Craft Link: a linked sequence could not be read again: {e}");
+        self.read(&links, LINK_RETRY_AFTER);
+        self.session.drain_events();
+        self.session.journal.clear();
+    }
+
+    /// Try the link files again whose read failed; those no item shows any more are forgotten.
+    fn read_failed_links(&mut self) {
+        let mut links = self.links();
+        links.retain(|path| self.failed.paths.contains(path));
+        let pause = self.failed.pause.saturating_mul(2).min(LINK_RETRY_MAX);
+        self.failed = FailedLinks::default();
+        if links.is_empty() {
+            return;
         }
-        session.drain_events();
-        session.journal.clear();
+        self.read(&links, pause);
+        self.session.drain_events();
+        self.session.journal.clear();
+    }
+
+    /// Read `links` again. An item that cannot be read keeps what it says, and its file is tried
+    /// again after `pause`.
+    fn read(&mut self, links: &[String], pause: Duration) {
+        let failed = match effectcraft_engine::footage_reload::reload_links(&mut self.session, links) {
+            Ok(failed) => failed,
+            Err(e) => {
+                log::warn!("Craft Link: a linked sequence could not be read again: {e}");
+                links.iter().cloned().collect()
+            }
+        };
+        for path in links {
+            self.failed.paths.remove(path);
+        }
+        if !failed.is_empty() {
+            log::warn!("Craft Link: {} linked sequence(s) could not be read; trying again in {} s", failed.len(), pause.as_secs());
+            self.failed.paths.extend(failed);
+            self.failed.pause = pause;
+            self.failed.at = Some(Instant::now());
+        } else if self.failed.paths.is_empty() {
+            self.failed = FailedLinks::default();
+        }
     }
 
     /// The look of [`Loaded::refresh_footage`]. The first one of a file only remembers it.
@@ -153,10 +213,9 @@ impl Loaded {
         proxies.retain(|path| moved(&mut self.seen.proxies, path, session.services.stamp(path)));
         if !links.is_empty() {
             // Size and length of the sequence may be other ones now.
-            if let Err(e) = effectcraft_engine::footage_reload::reload_links(session, &links) {
-                log::warn!("Craft Link: a linked sequence could not be read again: {e}");
-            }
+            self.read(&links, LINK_RETRY_AFTER);
         }
+        let session = &mut self.session;
         if !links.is_empty() || !proxies.is_empty() {
             // Also for an item that could not be read now: its old pictures are of another save.
             for path in links.iter().chain(&proxies) {
@@ -346,7 +405,7 @@ impl ProjectCache {
             match attempt(&mut session, project) {
                 Ok(stamp) => {
                     self.refused = None;
-                    let mut loaded = Loaded { stamp, session, seen: Seen::default(), links_unread: true };
+                    let mut loaded = Loaded { stamp, session, seen: Seen::default(), links_unread: true, failed: FailedLinks::default() };
                     // The files as they are when the project is loaded.
                     loaded.look();
                     return Ok(Entry { path: project.to_path_buf(), loaded, gave_up: None });
@@ -550,6 +609,88 @@ mod tests {
         loaded.refresh_footage();
         assert_eq!(size(loaded), Some((32, 18, Tick::from_seconds_f64(2.0))));
         assert!(!loaded.session.is_dirty(), "the project is as saved");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// [`Longer`] that fails while `fail` is set, once, and finds the sequence `seconds` long.
+    struct Flaky {
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        seconds: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl effectcraft_engine::Importer for Flaky {
+        fn probe(&self, path: &str) -> Result<effectcraft_engine::project::Footage, String> {
+            use std::sync::atomic::Ordering;
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err("no answer".into());
+            }
+            let seconds = f64::from(self.seconds.load(Ordering::SeqCst));
+            Ok(effectcraft_engine::project::Footage {
+                duration: effectcraft_engine::time::Tick::from_seconds_f64(seconds),
+                ..effectcraft_engine::Importer::probe(&Longer, path)?
+            })
+        }
+    }
+
+    #[test]
+    fn a_linked_sequence_that_could_not_be_read_is_read_again() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::{Footage, FootageKind};
+        use effectcraft_engine::time::{FrameRate, Tick};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let dir = folder("flaky").canonicalize().unwrap();
+        let filmcraft = dir.join("cut.fcproj");
+        std::fs::write(&filmcraft, "1").unwrap();
+        let link = dir.join("cut.craftlink");
+        craft_link::LinkFile::new_for(App::Filmcraft, &filmcraft, &link, "1", "cut").write(&link).unwrap();
+        let path = dir.join("a.ecproj");
+        let mut s = Session::default();
+        let saved = Footage {
+            path: link.to_string_lossy().into_owned(),
+            kind: FootageKind::Video,
+            has_video: true,
+            width: 16,
+            height: 9,
+            frame_rate: FrameRate::new(25, 1),
+            duration: Tick::from_seconds_f64(1.0),
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut s.project).add_item("cut", Label::Red, None, ItemKind::Footage(saved));
+        s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+
+        let fail = Arc::new(AtomicBool::new(true));
+        let seconds = Arc::new(AtomicU32::new(2));
+        let mut cache = {
+            let (fail, seconds) = (fail.clone(), seconds.clone());
+            ProjectCache::with_setup(move |s| s.importer = Some(Arc::new(Flaky { fail: fail.clone(), seconds: seconds.clone() })))
+        };
+        let length = |loaded: &Loaded| {
+            loaded.session.project.items.values().find_map(|i| match &i.kind {
+                ItemKind::Footage(f) => Some(f.duration.seconds()),
+                _ => None,
+            })
+        };
+        let pause = LINK_RETRY_AFTER + Duration::from_millis(100);
+
+        // at the first request after the load
+        let loaded = cache.get(&path).unwrap();
+        loaded.refresh_footage();
+        assert_eq!(length(loaded), Some(1.0), "the premise: the first read failed");
+        std::thread::sleep(pause);
+        loaded.refresh_footage();
+        assert_eq!(length(loaded), Some(2.0));
+
+        // after a save of the linked project while serving
+        seconds.store(3, Ordering::SeqCst);
+        fail.store(true, Ordering::SeqCst);
+        std::fs::write(&filmcraft, "22").unwrap();
+        std::thread::sleep(pause);
+        loaded.refresh_footage();
+        assert_eq!(length(loaded), Some(2.0), "the premise: the read of the save failed");
+        std::thread::sleep(pause);
+        loaded.refresh_footage();
+        assert_eq!(length(loaded), Some(3.0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
