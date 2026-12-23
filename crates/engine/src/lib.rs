@@ -324,6 +324,9 @@ pub struct Session {
     /// ([`scriptui::ScriptUi::project_epoch`]; another project's say nothing). Kept apart from
     /// [`Session::footage_stamps`], which also holds files the watcher has only seen.
     pub probed_stamps: (u64, std::collections::HashMap<String, footage_reload::Stamp>),
+    /// What reads nobody asked for replaced, by item, with the project those belong to (as
+    /// [`Session::probed_stamps`]): no undo step brings the replaced values back.
+    pub disk_reads: (u64, std::collections::HashMap<effectcraft_project::ItemId, footage_reload::DiskRead>),
     /// Link files picked again that wait to be read away from the interface thread: a window
     /// that reads them sets and drains this. `None` where nothing does, and they are read at once.
     pub link_read_queue: Option<std::collections::BTreeSet<String>>,
@@ -557,6 +560,7 @@ impl Default for Session {
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
             probed_stamps: Default::default(),
+            disk_reads: Default::default(),
             link_read_queue: None,
             footage_reloads: Default::default(),
             reloaded_paths: Default::default(),

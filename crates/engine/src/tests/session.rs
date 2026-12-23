@@ -494,6 +494,111 @@ fn new_text_of_a_data_file_read_from_disk_leaves_the_project_modified() {
     }
 }
 
+/// What was read from disk on its own is no undo step: an older state of the history gets it too,
+/// whether it is reached by Undo, Redo, a history jump or a rolled-back batch. Undoing an explicit
+/// Reload Footage still gives the old text back.
+#[test]
+fn undo_keeps_what_was_read_from_disk_on_its_own() {
+    use effectcraft_project::{Footage, ItemKind};
+    struct NoData;
+    impl crate::Importer for NoData {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Err(format!("unsupported: {path}"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.csv");
+    std::fs::write(&file, "n\n1\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut s = Session { importer: Some(std::sync::Arc::new(NoData)), ..Default::default() };
+    let id = effectcraft_project::ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
+    let text = |s: &Session| match &s.project.item(id).unwrap().kind {
+        ItemKind::Footage(f) => f.data.clone().unwrap(),
+        _ => panic!("footage"),
+    };
+    s.execute("footage.reloadChanged", json!({})).unwrap();
+    s.mark_saved();
+    let saved_state = s.current_state_id();
+    s.execute("layer.newSolid", json!({})).unwrap();
+    std::fs::write(&file, "n\n200\n").unwrap();
+    s.execute("footage.reloadChanged", json!({})).unwrap();
+    assert_eq!(text(&s), "n\n200\n");
+    let with_solid = s.current_state_id();
+
+    assert!(s.undo());
+    assert_eq!(text(&s), "n\n200\n", "undo");
+    assert!(s.is_dirty(), "the saved file has the old numbers");
+    s.mark_saved();
+    assert!(s.redo());
+    assert_eq!(text(&s), "n\n200\n", "redo");
+    assert!(s.goto_history(&saved_state));
+    assert_eq!(text(&s), "n\n200\n", "history jump");
+    assert!(s.goto_history(&with_solid));
+    assert_eq!(text(&s), "n\n200\n", "history jump back");
+
+    std::fs::write(&file, "n\n3000\n").unwrap();
+    let batch = json!({"atomic": true, "steps": [{"command": "footage.reloadChanged"}, {"command": "no.such.command"}]});
+    assert!(s.execute("engine.batch", batch).is_err());
+    assert_eq!(text(&s), "n\n3000\n", "a rolled-back batch");
+
+    // Explicit: an undo step of its own.
+    std::fs::write(&file, "n\n40000\n").unwrap();
+    s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+    assert!(s.undo());
+    assert_eq!(text(&s), "n\n3000\n", "undo of Reload Footage");
+    assert!(s.redo());
+    assert_eq!(text(&s), "n\n40000\n");
+    // A file put back to earlier content by an explicit reload stays undoable too.
+    std::fs::write(&file, "n\n1\n").unwrap();
+    s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+    assert!(s.undo());
+    assert!(s.redo());
+    assert_eq!(text(&s), "n\n1\n", "redo of Reload Footage");
+}
+
+/// A reload nobody asked for keeps the undone branches of the History panel.
+#[test]
+fn a_reload_from_disk_keeps_the_undone_branches() {
+    use effectcraft_project::{Footage, ItemKind};
+    struct NoData;
+    impl crate::Importer for NoData {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Err(format!("unsupported: {path}"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for missing in [false, true] {
+        let file = dir.path().join("a.csv");
+        std::fs::write(&file, "n\n1\n").unwrap();
+        let path = file.to_string_lossy().to_string();
+        let mut s = Session { importer: Some(std::sync::Arc::new(NoData)), ..Default::default() };
+        let id = effectcraft_project::ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+        if missing {
+            // (an item of a plain file: the availability check marks it, the data item stays)
+            let still = dir.path().join("b.bin").to_string_lossy().to_string();
+            let ItemKind::Footage(mut f) = s.project.item(id).unwrap().kind.clone() else { panic!("footage") };
+            (f.kind, f.path, f.data) = (effectcraft_project::FootageKind::Still, still, None);
+            std::sync::Arc::make_mut(&mut s.project).add_item("Gone", Default::default(), None, ItemKind::Footage(f));
+        }
+        s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
+        s.execute("footage.reloadChanged", json!({})).unwrap();
+        for name in ["Lost work", "Other"] {
+            s.execute("layer.newSolid", json!({"name": name})).unwrap();
+            assert!(s.undo());
+        }
+        let branches = s.history.branches.len();
+        if missing {
+            s.execute("footage.check", json!({"wait": true})).unwrap();
+        } else {
+            std::fs::write(&file, "n\n200\n").unwrap();
+            s.execute("footage.reloadChanged", json!({})).unwrap();
+        }
+        s.execute("layer.newNull", json!({})).unwrap();
+        assert_eq!(s.history.branches.len(), branches + 1, "availability check {missing}: both undone solids can be reached");
+    }
+}
+
 /// A held data file that changed gives its new text, picked again or with Reload Footage, though
 /// the media importer cannot read data files.
 #[test]

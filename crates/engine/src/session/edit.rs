@@ -161,10 +161,12 @@ impl Session {
         Ok(())
     }
 
-    /// Keep what lives outside the undo history (each comp's Resolution, and how a render ended)
+    /// Keep what lives outside the undo history (each comp's Resolution, how a render ended, and
+    /// what was read from disk on its own)
     /// as it is in `from`, the project before undo, redo or a history jump restored another state.
     pub(crate) fn keep_view_settings(&mut self, from: &Project) {
         self.keep_render_results(from);
+        self.keep_disk_reads();
         let keep: Vec<(ItemId, effectcraft_project::Resolution)> =
             self.project.comps().filter_map(|(id, c)| from.comp(*id).map(|f| (*id, f.resolution)).filter(|(_, r)| *r != c.resolution)).collect();
         if keep.is_empty() {

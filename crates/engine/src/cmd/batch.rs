@@ -170,6 +170,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
+                    s.keep_disk_reads();
                     s.plugin_instances_stale();
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()

@@ -808,6 +808,7 @@ pub fn forget_links(s: &mut Session, links: &[String]) {
 /// the project holds, leaves it modified.
 fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: bool) -> crate::Result<()> {
     if undoable {
+        s.forget_disk_reads(&updates);
         s.edit("Reload Footage", None, |proj, _| {
             for (i, f) in updates {
                 if let Some(it) = proj.item_mut(i) {
@@ -826,12 +827,14 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
             let new_text = updates.iter().any(
                 |(i, f)| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(cur)) if f.kind == FootageKind::Data && cur.data != f.data),
             );
-            let p = Arc::make_mut(&mut s.project);
-            for (i, f) in updates {
-                if let Some(it) = p.item_mut(i) {
-                    it.kind = ItemKind::Footage(f);
+            s.remember_disk_reads(&updates);
+            s.edit_without_undo(|p| {
+                for (i, f) in updates {
+                    if let Some(it) = p.item_mut(i) {
+                        it.kind = ItemKind::Footage(f);
+                    }
                 }
-            }
+            });
             let dirty = s.is_dirty();
             s.bump();
             if !dirty && !new_text {
@@ -841,6 +844,90 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
         }
     }
     Ok(())
+}
+
+/// What reads nobody asked for replaced in one item ([`Session::disk_reads`]).
+#[derive(Debug, Clone)]
+pub struct DiskRead {
+    /// The item's values from before those reads, as older states of the history hold them.
+    old: Vec<Footage>,
+    /// The item as it was last read.
+    now: Footage,
+}
+
+/// Whether `f` says about its file exactly what `read` did.
+fn reads_as(f: &Footage, read: &Footage) -> bool {
+    f.path == read.path && (f.width, f.height) == (read.width, read.height) && refreshed(f, read.clone(), None) == *f
+}
+
+impl Session {
+    /// [`Session::disk_reads`] of the open project, emptied when it is another one.
+    fn open_disk_reads(&mut self) -> &mut HashMap<ItemId, DiskRead> {
+        let epoch = self.script_ui.project_epoch;
+        if self.disk_reads.0 != epoch {
+            self.disk_reads = (epoch, Default::default());
+        }
+        &mut self.disk_reads.1
+    }
+
+    /// Before `updates` that are no undo step go into the project: note what they replace.
+    fn remember_disk_reads(&mut self, updates: &[(ItemId, Footage)]) {
+        for (id, new) in updates {
+            let Some(ItemKind::Footage(cur)) = self.project.item(*id).map(|it| &it.kind) else { continue };
+            let cur = cur.clone();
+            let read = self.open_disk_reads().entry(*id).or_insert_with(|| DiskRead { old: vec![], now: new.clone() });
+            read.now = new.clone();
+            read.old.push(cur);
+            // A file put back to what it was: that value is current again.
+            read.old.retain(|old| !reads_as(new, old));
+        }
+    }
+
+    /// An explicit reload is an undo step: what it reads is not replaced by an earlier read.
+    fn forget_disk_reads(&mut self, updates: &[(ItemId, Footage)]) {
+        for (id, new) in updates {
+            if let Some(read) = self.open_disk_reads().get_mut(id) {
+                read.old.retain(|old| !reads_as(new, old));
+            }
+        }
+    }
+
+    /// Undo, redo, a history jump or a rolled-back batch restored a state from before a read
+    /// nobody asked for: its items get what the files say now, as they did then (the watcher will
+    /// not read an unchanged file again). The project is modified as [`apply_reloads`] leaves it.
+    pub(crate) fn keep_disk_reads(&mut self) {
+        let mut updates = vec![];
+        let mut new_text = false;
+        for (id, read) in self.open_disk_reads().clone() {
+            let Some(ItemKind::Footage(f)) = self.project.item(id).map(|it| &it.kind) else { continue };
+            if !read.old.iter().any(|old| reads_as(f, old)) {
+                continue;
+            }
+            let layer = LayerFiles::default().look(self.services.as_ref(), f);
+            let mut new = refreshed(f, read.now.clone(), layer);
+            if f.kind == FootageKind::Sequence {
+                (new.sequence, new.duration) = (f.sequence.clone(), f.duration);
+            }
+            if new != *f {
+                new_text |= f.kind == FootageKind::Data && new.data != f.data;
+                updates.push((id, new));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let clean = self.history.same_state(&self.project, &self.saved_project);
+        self.edit_without_undo(|p| {
+            for (id, f) in updates {
+                if let Some(it) = p.item_mut(id) {
+                    it.kind = ItemKind::Footage(f);
+                }
+            }
+        });
+        if clean && !new_text {
+            self.mark_saved();
+        }
+    }
 }
 
 /// Make the media layer and the layer cache let go of `paths`, so renders read them again. Disk

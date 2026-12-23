@@ -87,6 +87,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
             // As in the batch rollback, the IME revision is a high-water mark: leave the highest
             // intermediate stamp rather than rewinding to before `f`.
             s.ime_revision = s.ime_revision.max(interim_revision);
+            s.keep_disk_reads();
             if changed {
                 s.bump();
             }
