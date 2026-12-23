@@ -3,6 +3,8 @@
 //! Reload (`footage.check` in the background: look again where the files were), Find in Folder…
 //! (`file.relinkFootage`) and Close. The footage watcher looks again by itself every few seconds, so plugging the
 //! drive back in is enough: the rows of the files found again leave the list, and the window closes when none is left.
+//! A stored path that is not followed is not opened: its row says why, and Reload still finds a copy of such a file in
+//! the project's folder.
 //! Nothing in the project changes. Proxies that are missing are not listed (the original plays).
 //!
 //! The window is offered once per opened project, when nothing its user is in the middle of would be cut off. Only
@@ -81,19 +83,31 @@ struct Look {
     rows: usize,
 }
 
-/// The footage items whose own file is missing: id, name and path, in the project's order.
-fn rows(app: &EffectcraftApp) -> Vec<(u64, String, String)> {
+/// A footage item whose own file is missing.
+struct Row {
+    id: u64,
+    name: String,
+    path: String,
+    /// Why its stored path is not followed: the file is not opened there.
+    refused: Option<String>,
+}
+
+/// The footage items whose own file is missing, in the project's order.
+fn rows(app: &EffectcraftApp) -> Vec<Row> {
     let mut rows: Vec<_> = app
         .session
         .project
         .items
         .iter()
         .filter_map(|(id, item)| match &item.kind {
-            ItemKind::Footage(f) if f.missing && !f.path.is_empty() && f.kind != FootageKind::Data => Some((id.0, item.name.clone(), f.path.clone())),
+            ItemKind::Footage(f) if f.missing && !f.path.is_empty() && f.kind != FootageKind::Data => {
+                let refused = std::iter::once(&f.path).chain(&f.sequence).find_map(|p| app.session.stored_path(p).err());
+                Some(Row { id: id.0, name: item.name.clone(), path: f.path.clone(), refused: refused.map(|why| why.to_string()) })
+            }
             _ => None,
         })
         .collect();
-    rows.sort_by_key(|r| r.0);
+    rows.sort_by_key(|r| r.id);
     rows
 }
 
@@ -198,17 +212,22 @@ fn look_again(app: &mut EffectcraftApp, items: &[u64]) {
 }
 
 /// Once the look Reload started has ended, say so when it found none of the listed files.
-fn look_ended(app: &mut EffectcraftApp, rows: usize) {
+fn look_ended(app: &mut EffectcraftApp, rows: &[Row]) {
     let Some(look) = &app.dialog_state.missing_footage.look else { return };
     if look.job.as_ref().is_some_and(|job| app.session.tasks.iter().any(|t| *job == format!("task:{}", t.id))) {
         return;
     }
     // A cancelled look found out nothing.
     let done = look.job.as_ref().is_none_or(|job| app.session.job_log.iter().any(|r| r.id == *job && r.status == "done"));
-    let found_none = rows == look.rows;
+    let found_none = rows.len() == look.rows;
     app.dialog_state.missing_footage.look = None;
     if done && found_none {
-        app.ui.status = tr("The missing files are still not where the project names them.").to_string();
+        app.ui.status = if rows.iter().any(|r| r.refused.is_none()) {
+            tr("The missing files are still not where the project names them.")
+        } else {
+            tr("No copy of the missing files was found in the project's folder. Use Find in Folder...")
+        }
+        .to_string();
     }
 }
 
@@ -223,27 +242,45 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let rows = rows(app);
     if rows.is_empty() {
         dismiss(app);
-        app.ui.status = tr("All footage is online.").to_string();
+        let all = !app.session.project.items.values().any(|i| i.has_missing_footage());
+        app.ui.status = if all { tr("All footage is online.") } else { tr("The listed footage is online. A proxy is still missing.") }.to_string();
         return;
     }
-    look_ended(app, rows.len());
+    look_ended(app, &rows);
     let looking = app.dialog_state.missing_footage.look.is_some();
     let mut answer = None;
     // As tall as the rows need, up to five; more scroll.
-    let list = f32::from(u8::try_from(rows.len().min(5)).unwrap_or(5)) * 38.0;
+    let list: f32 = rows.iter().take(5).map(|r| if r.refused.is_some() { 54.0 } else { 38.0 }).sum();
     super::dialogs::modal(ctx, tr("Missing Footage"), vec2(560.0, 140.0 + list), t, |ui| {
-        let text = tr_args("{} footage item(s) can't find their files. Plug the drive back in and they come back by themselves.", &[&rows.len()]);
+        let refused = rows.iter().filter(|r| r.refused.is_some()).count();
+        let text = if refused == 0 {
+            tr_args("{} footage item(s) can't find their files. Plug the drive back in and they come back by themselves.", &[&rows.len()])
+        } else if refused < rows.len() {
+            tr_args(
+                "{} footage item(s) can't find their files. Plug the drive back in and they come back by themselves, except those whose path is not opened.",
+                &[&rows.len()],
+            )
+        } else {
+            tr_args(
+                "The paths of {} footage item(s) are not opened. Use Find in Folder..., or copy the files into the project's folder and press Reload.",
+                &[&rows.len()],
+            )
+        };
         ui.add(egui::Label::new(egui::RichText::new(text).color(t.tab_text_active)).wrap());
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(list).auto_shrink([false, true]).show(ui, |ui| {
-            for (id, name, path) in &rows {
+            for row in &rows {
                 let r = ui
                     .vertical(|ui| {
-                        ui.label(egui::RichText::new(name).color(t.tab_text_active));
-                        ui.add(egui::Label::new(egui::RichText::new(path).color(t.text_dim).size(11.0)).truncate()).on_hover_text(path);
+                        ui.label(egui::RichText::new(&row.name).color(t.tab_text_active));
+                        ui.add(egui::Label::new(egui::RichText::new(&row.path).color(t.text_dim).size(11.0)).truncate()).on_hover_text(&row.path);
+                        if let Some(why) = &row.refused {
+                            let why = tr_args("Path not opened: {}", &[why]);
+                            ui.add(egui::Label::new(egui::RichText::new(&why).color(t.tab_text_active).size(11.0)).truncate()).on_hover_text(&why);
+                        }
                     })
                     .response;
-                app.auto.add(&format!("dialog.missingFootage.item.{id}"), r.rect, name);
+                app.auto.add(&format!("dialog.missingFootage.item.{}", row.id), r.rect, &row.name);
                 ui.add_space(4.0);
             }
         });
@@ -276,7 +313,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         answer = Some(Answer::Close);
     }
     match answer {
-        Some(Answer::Reload) => look_again(app, &rows.iter().map(|r| r.0).collect::<Vec<_>>()),
+        Some(Answer::Reload) => look_again(app, &rows.iter().map(|r| r.id).collect::<Vec<_>>()),
         Some(Answer::Find) => {
             // Still due: back once the folder dialog and its search are done, if any file is still missing.
             app.dialog = None;

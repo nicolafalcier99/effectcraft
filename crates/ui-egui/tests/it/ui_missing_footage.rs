@@ -511,6 +511,48 @@ fn on_another_computer() -> (tempfile::TempDir, String) {
     })
 }
 
+/// A proxy that is still missing is not listed, and the status line does not say that everything is back.
+#[test]
+fn a_proxy_still_missing_is_not_called_online() {
+    let (dir, path) = unplugged_with(|s, root| {
+        let proxy = root.join("proxy.png");
+        std::fs::write(&proxy, b"not decoded here").unwrap();
+        let item = s.project.items.values().find(|i| matches!(i.kind, ItemKind::Footage(_))).unwrap().id.0;
+        s.execute("file.setProxy", json!({"items": [item], "path": proxy.to_string_lossy()})).unwrap();
+        std::fs::remove_file(&proxy).unwrap();
+    });
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.state_mut().ui.status.clear();
+    plug_back(dir.path());
+    assert!(wait_for(&mut h, 10, |h| !showing(h)), "the original is back: the window closed");
+    assert_eq!(missing(&h), 1, "setup: the proxy is still missing");
+    let status = h.state().ui.status.clone();
+    assert!(!status.is_empty() && !status.contains("All footage"), "{status}");
+}
+
+/// A stored path on another computer is not opened: its row says why, and the drive is not said to bring the file
+/// back. A copy in the project's folder is, by Reload.
+#[test]
+fn a_path_that_is_not_followed_says_why_and_reload_finds_a_copy_next_to_the_project() {
+    let (dir, path) = on_another_computer();
+    let mut h = open(&path);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("another computer").is_some(), "the row says why");
+    assert!(h.query_by_label_contains("Plug the drive back in").is_none(), "no drive brings it back");
+    assert!(h.query_all_by_label_contains("ot looked for").next().is_none(), "a copy next to the project is looked for");
+    click(&mut h, "dialog.missingFootage.reload");
+    assert!(wait_for(&mut h, 10, checked), "the look ended");
+    h.run_steps(3);
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("project's folder"), "it says where it looked: {status}");
+    std::fs::copy(dir.path().join("Away").join("plate.png"), dir.path().join("plate.png")).unwrap();
+    click(&mut h, "dialog.missingFootage.reload");
+    assert!(wait_for(&mut h, 10, |h| !showing(h)), "Reload found the copy");
+    assert_eq!(missing(&h), 0);
+}
+
 /// Find in Folder… finds the file by the name the path ends with.
 #[test]
 fn a_find_relinks_a_path_on_another_computer() {
