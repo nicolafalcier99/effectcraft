@@ -933,10 +933,14 @@ impl<'de> Deserialize<'de> for View3D {
     }
 }
 
-/// The largest coordinate, screen-down component and perspective zoom of a [`ViewCam`] that is
-/// kept as it is: far past any real view (comps are at most some 1e5 pixels across), yet small
-/// enough that the view matrix, the projection and a layer plane's homography stay finite.
+/// The largest perspective zoom of a [`ViewCam`] that is kept as it is.
 pub const MAX_VIEW_CAM: f64 = 1e6;
+
+/// The largest coordinate and screen-down component of a [`ViewCam`] that is kept as it is. In a
+/// perspective view Look At backs the eye away by zoom · radius · 2.2 / the comp's shorter side,
+/// some 1.4e9 for a 30,000 × 1 comp at its default zoom, so the limit is past that; it is still
+/// small enough that the view matrix and the projection stay finite.
+pub const MAX_VIEW_COORD: f64 = 1e10;
 
 /// The largest orthographic scale of a [`ViewCam`] that is kept as it is: twice the scale at which
 /// Look At frames the smallest layer (1 px) of the largest comp (30,000 px: 30,000 / 2.2, about
@@ -963,8 +967,11 @@ impl ViewCam {
         CameraState { view: basis_view(eye, poi - eye, Vec3::from(self.down)), eye, zoom: self.zoom, ortho: self.ortho, dof: None }
     }
 
-    /// This camera brought within [`MAX_VIEW_CAM`] and, for an orthographic one, [`MAX_ORTHO_SCALE`]
-    /// (a number past a limit becomes the limit), so that it can be drawn; `None` when it can't be
+    /// This camera brought within [`MAX_VIEW_COORD`], [`MAX_VIEW_CAM`] and, for an orthographic
+    /// one, [`MAX_ORTHO_SCALE`], so that it can be drawn. A zoom past its limit becomes the limit.
+    /// An eye or point of interest past the coordinate limit does not turn the view: the point of
+    /// interest is brought within half the limit, and the eye's distance from it is cut along the
+    /// direction it had (the screen-down hint is shortened the same way). `None` when it can't be
     /// brought there: a number that isn't finite, or a zoom of 0 or less. Every place that writes
     /// a view camera uses this, so the camera a session shows is the one a saved project reopens
     /// with.
@@ -973,9 +980,26 @@ impl ViewCam {
         if !numbers.iter().flatten().chain([&self.zoom]).all(|x| x.is_finite()) || self.zoom <= 0.0 {
             return None;
         }
-        let coord = |v: [f64; 3]| v.map(|x| x.clamp(-MAX_VIEW_CAM, MAX_VIEW_CAM));
+        let coord = |v: [f64; 3], max: f64| v.map(|x| x.clamp(-max, max));
+        // `v` shortened, in its own direction, until no component is past `max`
+        let shorten = |v: [f64; 3], max: f64| {
+            let big = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            if big > max { v.map(|x| x * (max / big)) } else { v }
+        };
+        let (mut eye, mut poi) = (self.eye, self.poi);
+        if eye.iter().chain(&poi).any(|x| x.abs() > MAX_VIEW_COORD) {
+            // Half the offset: the difference of two huge numbers need not be finite.
+            let [ex, ey, ez] = eye;
+            let [px, py, pz] = poi;
+            let off = shorten([ex / 2.0 - px / 2.0, ey / 2.0 - py / 2.0, ez / 2.0 - pz / 2.0], MAX_VIEW_COORD / 4.0);
+            poi = coord(poi, MAX_VIEW_COORD / 2.0);
+            let [px, py, pz] = poi;
+            let [ox, oy, oz] = off;
+            eye = coord([px + 2.0 * ox, py + 2.0 * oy, pz + 2.0 * oz], MAX_VIEW_COORD);
+        }
+        let down = coord(shorten(self.down, MAX_VIEW_COORD), MAX_VIEW_COORD);
         let zoom = self.zoom.min(if self.ortho { MAX_ORTHO_SCALE } else { MAX_VIEW_CAM });
-        Some(ViewCam { eye: coord(self.eye), poi: coord(self.poi), down: coord(self.down), zoom, ortho: self.ortho })
+        Some(ViewCam { eye, poi, down, zoom, ortho: self.ortho })
     }
 }
 
