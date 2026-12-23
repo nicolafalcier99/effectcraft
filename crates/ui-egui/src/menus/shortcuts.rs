@@ -157,7 +157,7 @@ fn space_tap_id() -> egui::Id {
 
 /// The temp-data id of the flag set by a plain Z press with the After Effects + Blender keys and
 /// taken on its release, so a tap picks the Zoom tool while Z held for a viewer drag dollies. Another
-/// key pressed meanwhile takes it first ([`run_overtaken_z_tap`]).
+/// key typed meanwhile takes it first ([`run_overtaken_z_tap`]).
 fn z_tap_id() -> egui::Id {
     egui::Id::unique("z-tap")
 }
@@ -682,7 +682,7 @@ fn panel_owns_enter(kind: PanelKind) -> bool {
 /// Plain Z the same way as Spacebar with the After Effects + Blender keys (Settings ▸ 3D ▸
 /// Navigation) in a comp with 3D layers, outside text editing (`navigate::z_taps`): held for a
 /// viewer drag it dollies the view (DESIGN §6), a tap picks the Zoom tool on the release, or
-/// before the next key when that is pressed first ([`run_overtaken_z_tap`]). True
+/// before the next key when that is typed first ([`run_overtaken_z_tap`]). True
 /// when the event is only the tap's press or an unarmed release; otherwise Z runs as it goes
 /// down, as before, and a release is no shortcut.
 fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, event: &KeyEvent) -> bool {
@@ -704,6 +704,13 @@ fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, event: &KeyEvent) -
         ctx.data_mut(|d| d.insert_temp::<ZTap>(z_tap_id(), physical_key));
     }
     true
+}
+
+/// A press that types nothing on its own and so leaves an armed Z tap waiting: a modifier (it
+/// arrives as a key press of its own) or plain Space (held: the Hand tool).
+fn leaves_z_tap_armed(key: egui::Key, mods: egui::Modifiers) -> bool {
+    use egui::Key::*;
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight) || (key == Space && !mods.any())
 }
 
 /// Another key pressed while a Z tap is armed (fast typing: Z down, V down, Z up): the Z shortcut
@@ -735,7 +742,8 @@ fn drop_stale_z_tap(ctx: &egui::Context) {
 /// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs): the
 /// axis keys ([`axis_key_taken`]; `frame_pass`: the pass before the panels); F frames the selected layers in the
 /// view under the pointer with the After Effects + Blender keys. A press that isn't held back first
-/// runs an armed Z tap ([`run_overtaken_z_tap`]).
+/// runs an armed Z tap ([`run_overtaken_z_tap`]), unless it types nothing
+/// ([`leaves_z_tap_armed`]).
 fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, binds: &[Binding], event: &KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
     let (key, mods, pressed, _, _) = *event;
     if axis_key_taken(app, ctx, event, frame_pass, waiting) {
@@ -744,7 +752,7 @@ fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, binds: &[Binding], 
     if !pressed {
         return false;
     }
-    if key != egui::Key::Z {
+    if key != egui::Key::Z && !leaves_z_tap_armed(key, mods) {
         run_overtaken_z_tap(app, ctx, binds);
     }
     key == egui::Key::F && !mods.any() && app.dialog.is_none() && crate::panels::viewer::navigate::frame_under_pointer(app, ctx)
@@ -855,6 +863,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
             if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
                 continue;
             }
+            // A Z tap still armed (Z down, Space tapped, Z up) runs before this tap's shortcut.
+            run_overtaken_z_tap(app, ctx, &binds);
         }
         // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {

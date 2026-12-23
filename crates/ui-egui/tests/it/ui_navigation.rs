@@ -1156,6 +1156,52 @@ fn a_key_typed_before_z_is_up_runs_after_the_z_tap() {
     assert_eq!(h.state().ui.tool, Tool::Selection, "the lost tap stayed unrun");
 }
 
+/// A modifier arrives as a key press of its own, and Space held is the Hand tool: neither types
+/// anything, so pressed after Z and before the drag they leave the tap armed for the drag to
+/// cancel. Breaks if such a press runs the tap, leaving the Zoom tool selected.
+#[test]
+fn a_modifier_or_space_pressed_while_z_is_held_picks_no_tool() {
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    for (held, mods) in [(Key::ShiftLeft, Modifiers::SHIFT), (Key::AltLeft, Modifiers::ALT), (Key::Space, Modifiers::NONE)] {
+        let (mut h, _) = harness(1, "aeBlender");
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        settle(&mut h);
+        let c = empty_point(&h, 3);
+        let e0 = eye(&h, View3D::Custom1);
+        h.event(key(Key::Z, true, Modifiers::NONE));
+        h.event(egui::Event::ModifiersChanged(mods));
+        h.event(key(held, true, mods));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.tool, Tool::Selection, "{held:?}: down");
+        drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, mods, &[], &[]);
+        h.event(key(held, false, Modifiers::NONE));
+        h.event(key(Key::Z, false, Modifiers::NONE));
+        h.run_steps(2);
+        assert_ne!(eye(&h, View3D::Custom1), e0, "{held:?}: the drag moved the view");
+        assert_eq!(h.state().ui.tool, Tool::Selection, "{held:?}: a Z drag is no tap");
+    }
+}
+
+/// Space tapped before Z is up is typed after Z: the Z tap runs as the Space tap completes, before
+/// its shortcut. Breaks if the Z tap waits for its own release.
+#[test]
+fn a_space_tapped_before_z_is_up_runs_after_the_z_tap() {
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let (mut h, _) = harness(1, "aeBlender");
+    h.event(key(Key::Z, true));
+    h.event(key(Key::Space, true));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Space held: not yet");
+    h.event(key(Key::Space, false));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom, "with the Space tap");
+    let pb = &h.state().playback;
+    assert!(pb.playing || pb.caching || pb.plan.is_some(), "Space previews");
+    h.event(key(Key::Z, false));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom);
+}
+
 /// The viewer as the focused widget still leaves Z and X to navigation and the layer drag.
 #[test]
 fn z_and_the_axis_keys_work_with_the_viewer_focused() {
