@@ -430,7 +430,8 @@ pub fn set_column(tl: &mut crate::state::TimelineState, id: &str, on: bool) -> R
     }
 }
 
-const KEYS_W: f32 = 56.0;
+/// Room for the keyframe navigator's three pointer targets ([`Tokens::target`] wide each).
+const KEYS_W: f32 = 76.0;
 const COMMENT_W: f32 = 120.0;
 const TIME_W: f32 = 72.0;
 const STRETCH_W: f32 = 60.0;
@@ -2778,7 +2779,7 @@ fn expr_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx
 fn prop_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>) {
     let RowKind::Prop { uid } = &rc.row.kind else { return };
     let Some(prop) = rc.layer.props.find(*uid) else { return };
-    let keys = prop_key_rects(&g.tl.cw, prop, rc.cy);
+    let keys = prop_key_rects(&g.tl.cw, prop, rc.r.height(), rc.cy, &g.tl.t);
     let navigator = keys.map(|[prev, _, next]| prev.union(next)).filter(|rect| rect.min.x >= g.tl.cw.name_end);
     // Keep deeply nested names and stopwatches inside Name when the navigator is to its right.
     let indent_limit = g.tl.cw.name_end - PROPERTY_NAME_OFFSET - PROPERTY_NAME_MIN_WIDTH - PROPERTY_VALUE_GAP;
@@ -5128,15 +5129,15 @@ fn prop_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>, prop: &Pro
     graph_row(g, r, t.tl_bg);
 }
 
-/// The three keyframe controls, in the Keys column or the A/V column when Keys is hidden.
-fn prop_key_rects(cw: &Cols, prop: &Property, cy: f32) -> Option<[Rect; 3]> {
+/// The three keyframe controls, in the Keys column or the A/V column when Keys is hidden: full
+/// pointer targets, centred in the column.
+fn prop_key_rects(cw: &Cols, prop: &Property, row_h: f32, cy: f32, t: &Tokens) -> Option<[Rect; 3]> {
     if !prop.is_animated() || !(cw.vis.keys || cw.vis.av) {
         return None;
     }
 
-    let x = if cw.vis.keys { cw.keys + 12.0 } else { cw.av + 18.0 };
-    // The same size as the Properties panel's navigator (small chevrons were hard to see and to hit).
-    Some([x, x + 18.0, x + 36.0].map(|x| Rect::from_center_size(pos2(x, cy), vec2(18.0, 20.0))))
+    let (col_x, col_w) = if cw.vis.keys { (cw.keys, KEYS_W) } else { (cw.av, AV_W) };
+    Some(widgets::key_nav_cells(col_x + (col_w - 3.0 * t.target) / 2.0, cy, row_h, t))
 }
 
 /// The keyframe navigator (previous, toggle, next).

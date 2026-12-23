@@ -119,6 +119,9 @@ pub struct Tokens {
     pub gap: f32,
     pub tab_h: f32,
     pub row_h: f32,
+    /// The smallest width and height of a pointer target, in points (accessibility.md: 24 by 24).
+    /// A target in a shorter row is as tall as the row.
+    pub target: f32,
 }
 
 /// WCAG 2 relative luminance of an opaque sRGB colour (alpha is ignored).
@@ -206,6 +209,7 @@ impl Tokens {
             gap: 4.0,
             tab_h: 30.0,
             row_h: 19.0,
+            target: 24.0,
         };
         match kind {
             ThemeKind::Dark => dark,

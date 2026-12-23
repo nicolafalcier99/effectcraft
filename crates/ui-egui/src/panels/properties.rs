@@ -26,6 +26,8 @@ type Actions = Vec<(String, serde_json::Value)>;
 
 const ROW_H: f32 = 22.0;
 const PAD: f32 = 12.0;
+/// How far in from the panel's left edge the keyframe navigator starts, inside [`PAD`].
+const NAV_INSET: f32 = 2.0;
 
 /// Text Animation › Add Animator entries: (menu label, `layer.addTextAnimator` property; `""`
 /// for separators). The engine's list (`build::TEXT_ANIMATOR_KINDS`) after Enable Per-character 3D.
@@ -360,15 +362,16 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let uid = pr.uid;
     let lid = layer.id.0;
     let base = format!("properties.prop.{uid}");
+    // ◀ ◆ ▶ are three full pointer targets, starting in the row's left padding; a property that
+    // is not animated shows its stopwatch where the diamond goes.
+    let nav = widgets::key_nav_cells(r.min.x - PAD + NAV_INSET, cy, r.height(), &t);
     if pr.is_animated() {
         // ◀ ◆ ▶: previous key, add/remove key at the CTI, next key.
         // On a key exactly at the current layer time, the one `prop.toggleKey` removes (as in the
         // Timeline); a key a part of a frame away (after a frame rate change) is not. The live
         // playhead: that is where the button edits, even when the value readouts are held.
         let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(app.session.time())).is_some();
-        let cells = [("prev", r.min.x + 9.0), ("key", r.min.x + 27.0), ("next", r.min.x + 45.0)];
-        for (what, cx) in cells {
-            let cr = Rect::from_center_size(pos2(cx, cy), vec2(18.0, 20.0));
+        for (what, cr) in ["prev", "key", "next"].into_iter().zip(nav) {
             let resp = ui.interact(cr, egui::Id::unique(("props-nav", uid, what)), Sense::click());
             navigator_name(&resp, what, &pr.name, on_key);
             let col = if resp.hovered() { t.text } else { t.text_dim };
@@ -401,7 +404,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             }
         }
     } else {
-        let swr = Rect::from_center_size(pos2(r.min.x + 16.0, cy), vec2(14.0, 14.0));
+        let swr = Rect::from_center_size(nav[1].center(), vec2(14.0, 14.0));
         let resp = ui.interact(swr, egui::Id::unique(("props-sw", uid)), Sense::click());
         icons::paint(p, swr, Icon::Stopwatch, if resp.hovered() { t.text } else { t.text_dim });
         app.auto.add(&format!("{base}.stopwatch"), swr, &pr.name);
@@ -410,7 +413,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         }
     }
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
-    let label = Rect::from_min_max(pos2(r.min.x + 56.0, r.min.y), pos2(vx - 20.0, r.max.y));
+    let label = Rect::from_min_max(pos2(nav[2].max.x + t.gap, r.min.y), pos2(vx - 20.0, r.max.y));
     let resp = row_name(ui, p, pr, label, vx, &t);
     crate::a11y::role_name(&resp, egui::accesskit::Role::Button, tr(&pr.name));
     app.auto.add(&format!("{base}.label"), label, &pr.name);
