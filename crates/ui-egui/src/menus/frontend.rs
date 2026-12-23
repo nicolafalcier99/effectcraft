@@ -64,7 +64,11 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
-        app.ui.status = e.clone();
+        let message = e.clone();
+        app.ui.status = message.clone();
+        if id == "layer.applyTextPreset" {
+            app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+        }
     }
     // A Cut that copied and then refused still replaces the system clipboard: SVG left on it would
     // win over what was just copied at the next Paste.
@@ -87,6 +91,18 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
         app.report_import(id, result, back);
         if let Some(panel) = keep_focus {
             app.ui.focused = panel;
+        }
+        if matches!(id, "paths.pointsFollowNulls" | "layer.create")
+            && let Some(warning) = result["warnings"][0].as_str()
+        {
+            app.say(ctx, crate::i18n::tr(warning).to_string());
+        }
+        if id == "layer.applyTextPreset"
+            && let Some(message) = result.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).next()
+        {
+            let message = message.to_string();
+            app.ui.status = message.clone();
+            app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
         }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).

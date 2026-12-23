@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec2, vec3};
 use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
-use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property};
+use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
 
 /// Expression evaluation hook (implemented by `effectcraft-expr`).
@@ -43,6 +43,13 @@ pub trait ExprHost: Send + Sync {
     /// what it was. A frame memo measures with it how many levels a value needed.
     fn swap_deepest_nesting(&self, _deepest: usize) -> usize {
         0
+    }
+    /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
+    /// the one of the property `watched`: one that needs its own value at the same time, `watched`
+    /// or one that `watched` needs. `None` when it did not, but an expression on the way stopped with
+    /// an error (out of time, for one), or this host can't tell.
+    fn cycles_through(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> Option<bool> {
+        None
     }
     /// Evaluate a text Expression Selector's Amount expression (on `prop`) for one unit:
     /// `textIndex` (1-based), `textTotal` and `selectorValue` (percent, per dimension) are
