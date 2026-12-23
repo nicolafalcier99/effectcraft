@@ -704,9 +704,23 @@ fn two_running_copies_keep_each_others_presets() {
     assert!(views.is_locked(v) && views.is_changed(v), "locked and moved as it was left");
     assert!(same_cam(&views.cam(v, 640.0, 360.0), &left.cam(v, 640.0, 360.0)));
 
-    save(&mut b, "Plan");
+    let plan = save(&mut b, "Plan");
+    // Panes of B on a preset A is about to delete, and on one A is about to replace.
+    b.execute("view.applyPreset", json!({"id": side, "position": 1})).unwrap();
+    b.execute("view.applyPreset", json!({"id": plan, "position": 2})).unwrap();
+    let old = vs(&b).cam(View3D::Preset(plan), 640.0, 360.0);
     a.execute("view.deletePreset", json!({"id": side})).unwrap();
+    a.execute("view.3d.top", json!({})).unwrap();
+    a.execute("view.savePreset", json!({"name": "Plan", "replace": true})).unwrap();
     assert_eq!(names(&mut b), ["Hero", "Plan"], "the delete leaves the other copy's new preset");
+    let views = vs(&b);
+    assert_eq!(views.view_at(1), View3D::Default, "the pane of the deleted preset");
+    assert!(!views.bases.contains_key(&View3D::Preset(side)));
+    assert_eq!(views.view_at(2), View3D::Preset(plan));
+    let new = views.cam(View3D::Preset(plan), 640.0, 360.0);
+    let saved = b.prefs.three_d.view_presets.iter().find(|p| p.id == plan).unwrap();
+    assert!(!same_cam(&new, &old), "the angle A saved, without a project edit");
+    assert!(same_cam(&new, &crate::cmd::view_presets::preset_cam(saved, 640.0, 360.0)));
 
     // Any other save of the settings leaves what the other copy saved since.
     save(&mut b, "Top");

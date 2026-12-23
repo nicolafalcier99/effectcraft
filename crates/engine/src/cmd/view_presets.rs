@@ -147,10 +147,14 @@ pub(crate) fn take_saved_presets(prefs: &mut Prefs, text: &str) -> bool {
 /// Take the preset list and the next preset id from the settings file: another running copy of
 /// the app may have saved, renamed or deleted presets since this one read it. The other settings
 /// stay as they are, and so do the presets when there is no file or its presets don't parse.
+/// A changed list shows in the views at once: a pane on a preset deleted there goes to Default,
+/// and a replaced angle is taken over.
 fn reload_presets(s: &mut Session) {
     let Some(text) = s.config.as_ref().and_then(|c| c.read(PREFS_FILE)) else { return };
     if take_saved_presets(&mut s.prefs, &text) {
         s.prefs_revision += 1;
+        drop_unlisted_presets(s);
+        fit_bases_to_comps(s);
     }
 }
 
@@ -261,7 +265,8 @@ pub(super) fn pick(s: &mut Session, cid: effectcraft_project::ItemId, v: View3D)
 /// The project changed: each comp's preset angles (`Views3D::bases`) are the presets' cameras at
 /// the size the comp has now. A base is built for one comp size, and a comp changes size in
 /// several ways (Composition Settings, Scale Composition, a crop, undo and redo), so this runs
-/// with every project change ([`Session::bump`]). A moved view (`Views3D::cams`) stays where it
+/// with every project change ([`Session::bump`]), and when another running copy of the app
+/// saved a new angle ([`reload_presets`]). A moved view (`Views3D::cams`) stays where it
 /// was put, like a moved built-in view, and so does the start of a pane's Custom view.
 pub(crate) fn fit_bases_to_comps(s: &mut Session) {
     for (cid, vs) in s.state.views3d.iter_mut().filter(|(_, vs)| !vs.bases.is_empty()) {
@@ -426,8 +431,15 @@ fn highest_named_preset(s: &Session) -> u32 {
 /// read from a file can name one deleted since.
 pub(crate) fn drop_missing_presets(s: &mut Session) {
     reload_presets(s);
+    // Also when the settings file changed nothing, or there is none.
+    drop_unlisted_presets(s);
+}
+
+/// [`drop_preset`] for every preset that views name and the list in use does not hold, the views
+/// set aside for comps that are out of the project now included.
+fn drop_unlisted_presets(s: &mut Session) {
     let presets = &s.prefs.three_d.view_presets;
-    for vs in s.state.views3d.values_mut() {
+    for vs in s.state.views3d.values_mut().chain(s.state.views3d_parked.values_mut()) {
         let missing: BTreeSet<u32> = (0..4)
             .map(|pos| vs.view_at(pos))
             .chain([vs.last])
