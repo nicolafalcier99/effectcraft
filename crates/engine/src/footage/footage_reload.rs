@@ -613,6 +613,7 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
     // last frame: an Undo earlier in the same batch may have put a picture-clock edit back.
     importer.reload_begins(&s.project);
     let mut updates = vec![];
+    let mut found = vec![];
     let mut paths = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut read = BTreeSet::new();
@@ -647,6 +648,9 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
                         Some(a) => a.layers.get(i).copied(),
                         None => LayerFiles::default().look(s.services.as_ref(), f),
                     };
+                    if !undoable {
+                        found.push((*i, Footage { path: f.path.clone(), ..p.clone() }));
+                    }
                     let mut nf = refreshed(f, p, layer);
                     // Nobody asked for this reload: other frames than the project names would
                     // show. File ▸ Reload Footage picks up added ones.
@@ -687,6 +691,7 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers
     }
     let n = updates.len();
     apply_reloads(s, updates, undoable)?;
+    s.remember_disk_reads(found);
     // A second edit of the same path may have reloaded on its own clock.
     // Drop stale decoders even for deferred files so playback checks the new bytes.
     failed.extend(deferred.difference(&paths).cloned());
@@ -777,18 +782,21 @@ pub fn apply_link(s: &mut Session, answer: LinkAnswer) -> crate::Result<Option<b
     let Ok(probed) = answer.probed else { return Ok(None) };
     let stamp = s.services.stamp(&answer.path);
     s.note_probed([(answer.path.clone(), stamp)]);
+    let mut found = vec![];
     let updates: Vec<(ItemId, Footage)> = s
         .project
         .items
         .values()
         .filter_map(|item| match &item.kind {
             ItemKind::Footage(f) if f.path == answer.path && s.stored_paths.check(f).is_ok() => {
+                found.push((item.id, Footage { path: f.path.clone(), ..probed.clone() }));
                 let new = refreshed(f, probed.clone(), LayerFiles::default().look(s.services.as_ref(), f));
                 (new != *f).then_some((item.id, new))
             }
             _ => None,
         })
         .collect();
+    s.remember_disk_reads(found);
     if updates.is_empty() {
         return Ok(Some(false));
     }
@@ -808,7 +816,6 @@ pub fn forget_links(s: &mut Session, links: &[String]) {
 /// the project holds, leaves it modified.
 fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: bool) -> crate::Result<()> {
     if undoable {
-        s.forget_disk_reads(&updates);
         s.edit("Reload Footage", None, |proj, _| {
             for (i, f) in updates {
                 if let Some(it) = proj.item_mut(i) {
@@ -827,7 +834,6 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
             let new_text = updates.iter().any(
                 |(i, f)| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(cur)) if f.kind == FootageKind::Data && cur.data != f.data),
             );
-            s.remember_disk_reads(&updates);
             s.edit_without_undo(|p| {
                 for (i, f) in updates {
                     if let Some(it) = p.item_mut(i) {
@@ -846,23 +852,20 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
     Ok(())
 }
 
-/// What reads nobody asked for replaced in one item ([`Session::disk_reads`]).
+/// What a read nobody asked for found in the file of one item ([`Session::disk_reads`]). One is
+/// kept for each item and path, the latest.
 #[derive(Debug, Clone)]
 pub struct DiskRead {
-    /// The item's values from before those reads, as older states of the history hold them.
-    old: Vec<Footage>,
-    /// The item as it was last read.
-    now: Footage,
-}
-
-/// Whether `f` says about its file exactly what `read` did.
-fn reads_as(f: &Footage, read: &Footage) -> bool {
-    f.path == read.path && (f.width, f.height) == (read.width, read.height) && refreshed(f, read.clone(), None) == *f
+    /// The importer's look at the file, before anything of the item was put on it.
+    probed: Footage,
+    /// The last history state id issued when the file was read: a state with a later id was made
+    /// after the read.
+    at: u64,
 }
 
 impl Session {
     /// [`Session::disk_reads`] of the open project, emptied when it is another one.
-    fn open_disk_reads(&mut self) -> &mut HashMap<ItemId, DiskRead> {
+    fn open_disk_reads(&mut self) -> &mut HashMap<(ItemId, String), DiskRead> {
         let epoch = self.script_ui.project_epoch;
         if self.disk_reads.0 != epoch {
             self.disk_reads = (epoch, Default::default());
@@ -870,49 +873,55 @@ impl Session {
         &mut self.disk_reads.1
     }
 
-    /// Before `updates` that are no undo step go into the project: note what they replace.
-    fn remember_disk_reads(&mut self, updates: &[(ItemId, Footage)]) {
-        for (id, new) in updates {
-            let Some(ItemKind::Footage(cur)) = self.project.item(*id).map(|it| &it.kind) else { continue };
-            let cur = cur.clone();
-            let read = self.open_disk_reads().entry(*id).or_insert_with(|| DiskRead { old: vec![], now: new.clone() });
-            read.now = new.clone();
-            read.old.push(cur);
-            // A file put back to what it was: that value is current again.
-            read.old.retain(|old| !reads_as(new, old));
-        }
+    /// Note what reads that are no undo step found.
+    fn remember_disk_reads(&mut self, reads: Vec<(ItemId, Footage)>) {
+        let at = self.history.last_issued();
+        self.open_disk_reads().extend(reads.into_iter().map(|(id, probed)| ((id, probed.path.clone()), DiskRead { probed, at })));
     }
 
-    /// An explicit reload is an undo step: what it reads is not replaced by an earlier read.
-    fn forget_disk_reads(&mut self, updates: &[(ItemId, Footage)]) {
-        for (id, new) in updates {
-            if let Some(read) = self.open_disk_reads().get_mut(id) {
-                read.old.retain(|old| !reads_as(new, old));
-            }
-        }
+    /// An edit pointed an item at a file (import, Replace Footage, relink): what an earlier read
+    /// found for that item there is out of date.
+    pub(crate) fn forget_disk_reads(&mut self, before: &effectcraft_project::Project) {
+        let project = self.project.clone();
+        let path_of = |p: &effectcraft_project::Project, id: ItemId| match p.item(id).map(|it| &it.kind) {
+            Some(ItemKind::Footage(f)) => Some(f.path.clone()),
+            _ => None,
+        };
+        self.open_disk_reads().retain(|(id, path), _| path_of(&project, *id).as_ref() != Some(path) || path_of(before, *id).as_ref() == Some(path));
     }
 
-    /// Undo, redo, a history jump or a rolled-back batch restored a state from before a read
-    /// nobody asked for: its items get what the files say now, as they did then (the watcher will
-    /// not read an unchanged file again). The project is modified as [`apply_reloads`] leaves it.
-    pub(crate) fn keep_disk_reads(&mut self) {
+    /// Call after putting an older state of the project back (undo, redo, a history jump, a
+    /// rollback, a dialog's Cancel). What was read from disk on its own is no undo step: items of
+    /// a state made before such a read get what their file said then, under their own settings.
+    /// The watcher is also told what the files of the restored items looked like when last read,
+    /// so one that changed while its item was gone is read again.
+    pub fn keep_disk_reads(&mut self) {
+        self.keep_probed_stamps();
+        let reads = std::mem::take(self.open_disk_reads());
+        let state = self.history.current_id;
+        let mut layers = LayerFiles::default();
         let mut updates = vec![];
         let mut new_text = false;
-        for (id, read) in self.open_disk_reads().clone() {
-            let Some(ItemKind::Footage(f)) = self.project.item(id).map(|it| &it.kind) else { continue };
-            if !read.old.iter().any(|old| reads_as(f, old)) {
+        for ((id, path), read) in &reads {
+            if state > read.at {
                 continue;
             }
-            let layer = LayerFiles::default().look(self.services.as_ref(), f);
-            let mut new = refreshed(f, read.now.clone(), layer);
+            let Some(ItemKind::Footage(f)) = self.project.item(*id).map(|it| &it.kind) else { continue };
+            // (another picture clock is only taken by File ▸ Reload Footage)
+            if f.path != *path || f.mpeg_picture_clock != read.probed.mpeg_picture_clock {
+                continue;
+            }
+            let mut new = refreshed(f, read.probed.clone(), layers.look(self.services.as_ref(), f));
             if f.kind == FootageKind::Sequence {
                 (new.sequence, new.duration) = (f.sequence.clone(), f.duration);
             }
+            new.missing = f.missing && self.services.stamp(path).is_none();
             if new != *f {
                 new_text |= f.kind == FootageKind::Data && new.data != f.data;
-                updates.push((id, new));
+                updates.push((*id, new));
             }
         }
+        *self.open_disk_reads() = reads;
         if updates.is_empty() {
             return;
         }
@@ -927,6 +936,23 @@ impl Session {
         if clean && !new_text {
             self.mark_saved();
         }
+    }
+
+    /// Give the watcher the stamp of the last read for files it has forgotten (no item used them).
+    fn keep_probed_stamps(&mut self) {
+        let mut stamps = vec![];
+        for item in self.project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind {
+                for p in std::iter::once(&f.path).chain(&f.sequence) {
+                    if !self.footage_stamps.contains_key(p)
+                        && let Some(stamp) = self.probed_stamp(p)
+                    {
+                        stamps.push((p.clone(), stamp));
+                    }
+                }
+            }
+        }
+        self.footage_stamps.extend(stamps);
     }
 }
 

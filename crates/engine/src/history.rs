@@ -300,6 +300,11 @@ impl History {
         self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The newest state id handed out so far.
+    pub(crate) fn last_issued(&self) -> u64 {
+        self.ids().issued
+    }
+
     /// The id of a state the history holds (a new one when it has none yet).
     pub fn id_of(&self, p: &Arc<Project>) -> u64 {
         self.ids().id_of(p)

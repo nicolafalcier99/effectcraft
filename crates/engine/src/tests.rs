@@ -19,6 +19,7 @@ mod craft_link_names;
 mod crypto_pick;
 mod delete_keys;
 mod disk_cache;
+mod disk_reads;
 mod display_pass;
 mod earlier_look;
 mod effect_ranges;

@@ -326,6 +326,7 @@ pub(crate) fn restore(app: &mut EffectcraftApp, checkpoint: Checkpoint) {
         app.session.project = checkpoint.project;
         app.session.history = checkpoint.history;
         app.session.sanitize_after_replacement(edited.as_ref());
+        app.session.keep_disk_reads();
         app.session.bump();
     } else {
         // No edit was committed, so nothing can have become invalid. In particular, do not
@@ -397,5 +398,43 @@ mod tests {
         assert_eq!(layer_doc(&app.session, LayerId(lid)).unwrap().text, "abcdef", "Cancel restores the pre-dialog text");
         assert_ne!(restored.1, preview.1, "the restored editor starts a new epoch");
         assert_eq!((restored.2, restored.3), (2, 2), "the caret stays in the restored document");
+    }
+
+    /// A data file read on its own while a dialog is open stays read when the dialog is cancelled.
+    #[test]
+    fn cancel_keeps_a_data_file_read_while_the_dialog_was_open() {
+        use effectcraft_engine::project::{Footage, ItemId, ItemKind};
+        struct NoData;
+        impl effectcraft_engine::Importer for NoData {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                Err(format!("unsupported: {path}"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.csv");
+        for previewing in [false, true] {
+            std::fs::write(&file, "n\n1\n").unwrap();
+            let mut s = Session { importer: Some(std::sync::Arc::new(NoData)), ..Default::default() };
+            let id = ItemId(s.execute("file.import", json!({"paths": [file.to_str().unwrap()]})).unwrap()["items"][0].as_u64().unwrap());
+            s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
+            let lid = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+            s.execute("footage.reloadChanged", json!({})).unwrap();
+            s.mark_saved();
+            let mut app = EffectcraftApp::new(s);
+            let before = previewing.then(|| checkpoint(&mut app));
+            if !previewing {
+                open(&mut app, &json!({"layer": lid, "style": BLENDING})).unwrap();
+            }
+            app.session.execute("prop.set", json!({"layer": lid, "path": "transform/opacity", "value": 40})).unwrap();
+            std::fs::write(&file, "n\n200\n").unwrap();
+            app.session.execute("footage.reloadChanged", json!({})).unwrap();
+            match before {
+                Some(before) => crate::panels::preview_merge::rollback(&mut app, before, None),
+                None => finish(&mut app, false),
+            }
+            let Some(ItemKind::Footage(f)) = app.session.project.item(id).map(|i| &i.kind) else { panic!("footage") };
+            assert_eq!(f.data.as_deref(), Some("n\n200\n"), "previewing {previewing}");
+            assert!(app.session.is_dirty(), "previewing {previewing}: the saved file has the old numbers");
+        }
     }
 }

@@ -96,7 +96,7 @@ impl Session {
         if !same {
             // Undone steps aren't lost: they stay in the History panel as a branch.
             let levels = self.prefs.general.undo_levels.max(1) as usize;
-            self.history.record(label, before, levels);
+            self.history.record(label, before.clone(), levels);
         } else {
             self.history.abandon_redo(&before);
             // The edit folds into the previous step: no new undo step, but the project is a
@@ -110,6 +110,7 @@ impl Session {
         st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
+        self.forget_disk_reads(&before);
         self.bump();
         Ok(())
     }
