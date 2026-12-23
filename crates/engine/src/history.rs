@@ -538,7 +538,6 @@ impl Session {
         self.bump();
         crate::commands::keep_crypto_probe(self, probe, &cur);
         self.plugin_instances_stale();
-        self.settle_footage(&cur);
         true
     }
 }

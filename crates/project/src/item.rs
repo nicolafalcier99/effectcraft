@@ -127,7 +127,6 @@ impl Default for Project {
             render_prefs: Default::default(),
             instance_ids: Default::default(),
             comp_ids: Default::default(),
-            file_reads: Default::default(),
             identity: Default::default(),
         }
     }

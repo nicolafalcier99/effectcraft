@@ -96,7 +96,7 @@ impl Session {
         if !same {
             // Undone steps aren't lost: they stay in the History panel as a branch.
             let levels = self.prefs.general.undo_levels.max(1) as usize;
-            self.history.record(label, before.clone(), levels);
+            self.history.record(label, before, levels);
         } else {
             self.history.abandon_redo(&before);
             // The edit folds into the previous step: no new undo step, but the project is a
@@ -161,7 +161,7 @@ impl Session {
         Ok(())
     }
 
-    /// Keep what lives outside the undo history (each comp's Resolution and how a render ended)
+    /// Keep what lives outside the undo history (each comp's Resolution, and how a render ended)
     /// as it is in `from`, the project before undo, redo or a history jump restored another state.
     pub(crate) fn keep_view_settings(&mut self, from: &Project) {
         self.keep_render_results(from);
@@ -262,9 +262,8 @@ impl Session {
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
-        self.plugin_instances_stale();
-        self.settle_footage(&cur);
         self.history.redo.push((label, cur));
+        self.plugin_instances_stale();
         true
     }
 
@@ -287,9 +286,8 @@ impl Session {
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
-        self.plugin_instances_stale();
-        self.settle_footage(&cur);
         self.history.undo.push((label, cur));
+        self.plugin_instances_stale();
         true
     }
 
@@ -414,10 +412,7 @@ impl Session {
             }
             (None, None) => {}
         }
-        p.file_reads = Default::default();
         self.project = Arc::new(p);
-        let used = super::render::project_footage(&self.project).flat_map(|f| std::iter::once(&f.path).chain(&f.sequence)).cloned().collect();
-        self.carry_stamps(&used);
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
         self.aux_needs = None;

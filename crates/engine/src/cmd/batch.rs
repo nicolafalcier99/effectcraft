@@ -164,7 +164,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     if s.saved_baseline_generation == saved_generation {
                         s.saved_project = saved;
                     }
-                    let left = std::mem::replace(&mut s.project, project);
+                    s.project = project;
                     s.history = history;
                     s.state = state;
                     s.events.truncate(event_mark);
@@ -172,7 +172,6 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.ime_revision = s.ime_revision.max(interim_revision);
                     s.plugin_instances_stale();
                     s.bump();
-                    s.settle_footage(&left);
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
                     finish(s, &snap);

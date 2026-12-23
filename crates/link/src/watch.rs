@@ -88,8 +88,6 @@ fn moved(seen: &LinkStamp, now: &LinkStamp) -> bool {
 #[derive(Debug, Default)]
 pub struct LinkWatch {
     seen: HashMap<String, LinkStamp>,
-    /// The stamps of paths no longer given: one that comes back with another is reported.
-    gone: HashMap<String, LinkStamp>,
     /// Link files that could not be stamped when first looked at.
     absent: HashSet<String>,
 }
@@ -102,7 +100,7 @@ impl LinkWatch {
     /// Stamp `link_files` (the paths of the project's link items) and return the ones to reload:
     /// those whose link file or project changed since the last look. A path seen for the first
     /// time is only remembered, unless its link file was away at an earlier look: its return is a
-    /// change. A path no longer given keeps its stamp: coming back changed is a change too.
+    /// change. A path no longer given is forgotten.
     pub fn poll<'a>(&mut self, link_files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut seen = HashMap::new();
         let mut absent = HashSet::new();
@@ -112,7 +110,7 @@ impl LinkWatch {
             if seen.contains_key(path) {
                 continue;
             }
-            let kept = match (self.seen.get(path).or_else(|| self.gone.get(path)).copied(), link_stamp(Path::new(path))) {
+            let kept = match (self.seen.get(path).copied(), link_stamp(Path::new(path))) {
                 (Some(old), Some(now)) => {
                     if moved(&old, &now) {
                         reload.push(path.to_string());
@@ -135,8 +133,6 @@ impl LinkWatch {
             };
             seen.insert(path.to_string(), kept);
         }
-        self.gone.extend(self.seen.drain().filter(|(path, _)| !seen.contains_key(path)));
-        self.gone.retain(|path, _| !seen.contains_key(path));
         self.seen = seen;
         self.absent = absent;
         reload
@@ -415,23 +411,6 @@ mod tests {
         let mut watch = LinkWatch::new();
         assert!(watch.poll([path.as_str()]).is_empty());
         LinkFile::new_for(App::Filmcraft, &project, &link, "1", "Sequence").write(&link).unwrap();
-        assert_eq!(watch.poll([path.as_str()]), vec![path.clone()]);
-        assert!(watch.poll([path.as_str()]).is_empty(), "reported once");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_link_given_again_is_reported_once_if_its_project_was_saved_meanwhile() {
-        let dir = folder("given-again");
-        let (project, link) = linked(&dir);
-        let path = link.to_string_lossy().to_string();
-        let mut watch = LinkWatch::new();
-        assert!(watch.poll([path.as_str()]).is_empty());
-        assert!(watch.poll([]).is_empty());
-        assert!(watch.poll([path.as_str()]).is_empty(), "not saved meanwhile");
-        assert!(watch.poll([]).is_empty());
-        std::fs::write(&project, b"saved again").unwrap();
-        assert!(watch.poll([]).is_empty());
         assert_eq!(watch.poll([path.as_str()]), vec![path.clone()]);
         assert!(watch.poll([path.as_str()]).is_empty(), "reported once");
         let _ = std::fs::remove_dir_all(&dir);

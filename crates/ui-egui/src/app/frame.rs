@@ -940,12 +940,7 @@ impl EffectcraftApp {
         let before = self.session.revision;
         if let Some(scan) = watcher.take() {
             match scan.apply(&mut self.session) {
-                Ok(result) if result.get("stale").and_then(serde_json::Value::as_bool) == Some(true) => {
-                    // (the project can be a new copy at the same revision: only the file
-                    // versions noted in it moved on)
-                    watcher.update(&self.session);
-                    watcher.recheck();
-                }
+                Ok(result) if result.get("stale").and_then(serde_json::Value::as_bool) == Some(true) => watcher.recheck(),
                 Err(e) => self.ui.status = e.to_string(),
                 _ => {}
             }

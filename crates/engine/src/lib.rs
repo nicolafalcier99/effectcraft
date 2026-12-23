@@ -316,20 +316,14 @@ pub struct Session {
     pub check_footage_on_open: bool,
     /// Footage paths that came from a document, with that document ([`doc_path`]).
     pub stored_paths: doc_path::StoredPaths,
-    /// The version of each footage file the pictures kept of it come from: its size and
-    /// modification time when last seen (Settings ▸ Import ▸ Reload Footage Changed on Disk,
-    /// [`footage_reload`]).
+    /// Each footage file's size and modification time when last seen (Settings ▸ Import ▸
+    /// Reload Footage Changed on Disk, [`footage_reload`]).
     pub footage_stamps: std::collections::HashMap<String, footage_reload::Stamp>,
     /// Each footage file's size and modification time when its item was last probed (import,
     /// reload, a held file picked again), with the project those belong to
     /// ([`scriptui::ScriptUi::project_epoch`]; another project's say nothing). Kept apart from
     /// [`Session::footage_stamps`], which also holds files the watcher has only seen.
     pub probed_stamps: (u64, std::collections::HashMap<String, footage_reload::Stamp>),
-    /// Each footage file's size and modification time at the watcher's first look at this
-    /// project's files, with the project those belong to (as [`Session::probed_stamps`]): the
-    /// version the items of an opened project were read from. Never changed once noted (`None`:
-    /// not looked at yet, a file the project before had too).
-    pub opened_stamps: (u64, std::collections::HashMap<String, Option<footage_reload::Stamp>>),
     /// Link files picked again that wait to be read away from the interface thread: a window
     /// that reads them sets and drains this. `None` where nothing does, and they are read at once.
     pub link_read_queue: Option<std::collections::BTreeSet<String>>,
@@ -563,7 +557,6 @@ impl Default for Session {
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
             probed_stamps: Default::default(),
-            opened_stamps: Default::default(),
             link_read_queue: None,
             footage_reloads: Default::default(),
             reloaded_paths: Default::default(),

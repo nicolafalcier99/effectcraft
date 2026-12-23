@@ -39,8 +39,7 @@ pub(crate) fn applied(app: &EffectcraftApp) -> Applied {
 /// Put the project back as `checkpoint` has it, minus nothing but the preview: when the project is
 /// still what the preview made (or nothing says what that was) the checkpoint is simply restored.
 pub(crate) fn rollback(app: &mut EffectcraftApp, checkpoint: Checkpoint, applied: Option<&Applied>) {
-    // (a new copy with the same content: only the file versions noted moved on)
-    let Some(applied) = applied.filter(|a| !Arc::ptr_eq(&a.project, &app.session.project) && !a.project.same_content(&app.session.project)) else {
+    let Some(applied) = applied.filter(|a| !Arc::ptr_eq(&a.project, &app.session.project)) else {
         restore(app, checkpoint);
         return;
     };
@@ -54,11 +53,10 @@ pub(crate) fn rollback(app: &mut EffectcraftApp, checkpoint: Checkpoint, applied
     history.redo.clear();
     history.merge_key = None;
     let edited = active_editor_snapshot(&app.session);
-    let left = std::mem::replace(&mut app.session.project, Arc::new(merged));
+    app.session.project = Arc::new(merged);
     app.session.history = history;
     app.session.sanitize_after_replacement(edited.as_ref());
     app.session.bump();
-    app.session.settle_footage(&left);
 }
 
 /// `now` without the changes between `before` and `after`, keeping any other change.
@@ -68,10 +66,6 @@ fn merge(before: &Project, after: &Project, now: &Project) -> Project {
     for id in ids {
         match item(before.items.get(&id), after.items.get(&id), now.items.get(&id)) {
             Some(it) => {
-                // An item taken back comes with the file version of its values.
-                if now.items.get(&id) != Some(&it) && before.items.get(&id) == Some(&it) {
-                    merged.file_reads.take_from(id, &before.file_reads);
-                }
                 merged.items.insert(id, it);
             }
             None => {
@@ -208,40 +202,5 @@ mod tests {
         app.session.execute("layer.rename", json!({"layer": light, "name": "Renamed elsewhere"})).unwrap();
         live_preview::cancel(&mut app);
         assert_eq!(name_of(&app, light), "Renamed elsewhere");
-    }
-
-    /// An importer that reads no media: data files are read without one.
-    struct NoMedia;
-    impl effectcraft_engine::Importer for NoMedia {
-        fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
-            Err(format!("unsupported: {path}"))
-        }
-    }
-
-    /// A file read from disk while the dialog was open stays read when the preview is taken back.
-    #[test]
-    fn a_preview_taken_back_keeps_what_was_read_from_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.csv");
-        std::fs::write(&file, "n\n1\n").unwrap();
-        let (mut app, light) = app_with_light();
-        app.session.importer = Some(Arc::new(NoMedia));
-        let path = file.to_string_lossy().to_string();
-        let id = ItemId(app.session.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap());
-        app.session.execute("footage.reloadChanged", json!({})).unwrap();
-        let original = name_of(&app, light);
-        app.dialog = Some(Dialog::LightSettings);
-        live_preview::begin(&mut app, Dialog::LightSettings);
-        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": original}));
-        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": "Previewed"}));
-        std::fs::write(&file, "n\n200\n").unwrap();
-        app.session.execute("footage.reloadChanged", json!({})).unwrap();
-        live_preview::cancel(&mut app);
-        assert_eq!(name_of(&app, light), original);
-        let data = match app.session.project.item(id).map(|i| &i.kind) {
-            Some(effectcraft_project::ItemKind::Footage(f)) => f.data.clone(),
-            _ => None,
-        };
-        assert_eq!(data.as_deref(), Some("n\n200\n"));
     }
 }

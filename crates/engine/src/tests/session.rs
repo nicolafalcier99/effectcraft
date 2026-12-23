@@ -440,11 +440,9 @@ fn skip_imported_reads_a_changed_held_file_again_and_leaves_an_unchanged_one() {
 
     // The watcher's first look at a new render (soon after a project opens) only remembers it: the
     // item was never read at that stamp.
-    let project = dir.path().join("p.ecproj");
-    s.execute("file.save", json!({"path": project.to_str().unwrap()})).unwrap();
-    s.execute("file.open", json!({"path": project.to_str().unwrap()})).unwrap();
     std::fs::write(&file, b"rendered again").unwrap();
     movie.0.store(30, Ordering::Relaxed);
+    s.footage_stamps.clear();
     let stamp = s.services.stamp(&path);
     crate::footage_reload::apply_stamps(&mut s, vec![(path.clone(), stamp)]).unwrap();
     assert_eq!(length(&s), Tick::from_seconds_f64(20.0), "the premise: only remembered");
@@ -494,69 +492,6 @@ fn new_text_of_a_data_file_read_from_disk_leaves_the_project_modified() {
             assert!(s.is_dirty(), "{name}, picked again {picked_again}: the new text is not in the saved file");
         }
     }
-}
-
-/// What was read from disk on its own is no undo step: an older state of the history gets it too,
-/// whether it is reached by Undo, Redo, a history jump or a rolled-back batch. Undoing an explicit
-/// Reload Footage still gives the old text back.
-#[test]
-fn undo_keeps_what_was_read_from_disk_on_its_own() {
-    use effectcraft_project::{Footage, ItemKind};
-    struct NoData;
-    impl crate::Importer for NoData {
-        fn probe(&self, path: &str) -> Result<Footage, String> {
-            Err(format!("unsupported: {path}"))
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("a.csv");
-    std::fs::write(&file, "n\n1\n").unwrap();
-    let path = file.to_string_lossy().to_string();
-    let mut s = Session { importer: Some(std::sync::Arc::new(NoData)), ..Default::default() };
-    let id = effectcraft_project::ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
-    s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
-    let text = |s: &Session| match &s.project.item(id).unwrap().kind {
-        ItemKind::Footage(f) => f.data.clone().unwrap(),
-        _ => panic!("footage"),
-    };
-    s.execute("footage.reloadChanged", json!({})).unwrap();
-    s.mark_saved();
-    let saved_state = s.current_state_id();
-    s.execute("layer.newSolid", json!({})).unwrap();
-    std::fs::write(&file, "n\n200\n").unwrap();
-    s.execute("footage.reloadChanged", json!({})).unwrap();
-    assert_eq!(text(&s), "n\n200\n");
-    let with_solid = s.current_state_id();
-
-    assert!(s.undo());
-    assert_eq!(text(&s), "n\n200\n", "undo");
-    assert!(s.is_dirty(), "the saved file has the old numbers");
-    s.mark_saved();
-    assert!(s.redo());
-    assert_eq!(text(&s), "n\n200\n", "redo");
-    assert!(s.goto_history(&saved_state));
-    assert_eq!(text(&s), "n\n200\n", "history jump");
-    assert!(s.goto_history(&with_solid));
-    assert_eq!(text(&s), "n\n200\n", "history jump back");
-
-    std::fs::write(&file, "n\n3000\n").unwrap();
-    let batch = json!({"atomic": true, "steps": [{"command": "footage.reloadChanged"}, {"command": "no.such.command"}]});
-    assert!(s.execute("engine.batch", batch).is_err());
-    assert_eq!(text(&s), "n\n3000\n", "a rolled-back batch");
-
-    // Explicit: an undo step of its own.
-    std::fs::write(&file, "n\n40000\n").unwrap();
-    s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
-    assert!(s.undo());
-    assert_eq!(text(&s), "n\n3000\n", "undo of Reload Footage");
-    assert!(s.redo());
-    assert_eq!(text(&s), "n\n40000\n");
-    // A file put back to earlier content by an explicit reload stays undoable too.
-    std::fs::write(&file, "n\n1\n").unwrap();
-    s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
-    assert!(s.undo());
-    assert!(s.redo());
-    assert_eq!(text(&s), "n\n1\n", "redo of Reload Footage");
 }
 
 /// A reload nobody asked for keeps the undone branches of the History panel.

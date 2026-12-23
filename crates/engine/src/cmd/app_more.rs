@@ -76,7 +76,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
             // text.edit / text change / comp switch must invalidate the pre-`f` editor token
             // instead of reviving it.
             let edited = super::text_edit::active_editor_snapshot(s);
-            let left = std::mem::replace(&mut s.project, before);
+            s.project = before;
             s.state = before_state;
             s.history = saved_history;
             s.history.merge_key = None;
@@ -90,7 +90,6 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
             if changed {
                 s.bump();
             }
-            s.settle_footage(&left);
             Err(e)
         }
     }

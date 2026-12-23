@@ -252,8 +252,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 notes.extend(note);
                 let committed = candidate.committed_candidate();
-                let stamp = candidate.file_stamp(s.services.as_ref());
-                stable.push((id, candidate.footage, committed, stamp));
+                stable.push((id, candidate.footage, committed));
             }
             let matched = stable.len();
             // Keep the existing failure when every matched file was rewritten.
@@ -261,14 +260,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(COMMAND, "footage changed during search; run the search again"));
             }
             if !dry_run && !stable.is_empty() {
-                for (_, new, _, _) in &stable {
+                for (_, new, _) in &stable {
                     s.stored_paths.allow(new);
                 }
                 let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
-                    stable.iter().map(|(_, _, committed, _)| committed.clone()).collect();
+                    stable.iter().map(|(_, _, committed)| committed.clone()).collect();
                 s.edit("Relink Missing Footage", None, |project, _| {
-                    for (id, new, _, stamp) in stable {
-                        crate::footage_reload::note_file_read(project, id, &new.path, stamp);
+                    for (id, new, _) in stable {
                         if let Some(item) = project.item_mut(id) {
                             item.kind = ItemKind::Footage(new);
                         }
