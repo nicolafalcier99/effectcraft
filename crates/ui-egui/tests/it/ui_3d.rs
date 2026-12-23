@@ -867,3 +867,192 @@ fn a_box_handle_or_the_pen_of_a_layer_seen_edge_on_does_nothing() {
     let layer = comp.layer(effectcraft_engine::project::LayerId(solid)).unwrap();
     assert_eq!(layer.masks().map_or(0, |m| m.groups().count()), 0, "no mask at a far-off point");
 }
+
+/// Drag from one point of the viewer's picture to another, both in its picture pixels.
+fn drag_picture(h: &mut Harness<'_, EffectcraftApp>, from: [f32; 2], to: [f32; 2]) {
+    let at = |p| effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, p).unwrap();
+    let (a, b) = (at(from), at(to));
+    drag(h, a, b);
+}
+
+fn layer_of(h: &Harness<'_, EffectcraftApp>, id: u64) -> effectcraft_engine::project::Layer {
+    h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(id)).unwrap().clone()
+}
+
+/// The bounds `[left, top, right, bottom]` of the points of each mask of layer `id`.
+fn mask_bounds(h: &Harness<'_, EffectcraftApp>, id: u64) -> Vec<[f64; 4]> {
+    let layer = layer_of(h, id);
+    let Some(masks) = layer.masks() else { return vec![] };
+    masks
+        .groups()
+        .map(|g| {
+            let path = g.get("path").unwrap().value.as_path().unwrap().clone();
+            path.vertices.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, v| [b[0].min(v[0]), b[1].min(v[1]), b[2].max(v[0]), b[3].max(v[1])])
+        })
+        .collect()
+}
+
+/// A shape tool drag on a layer seen edge-on adds no mask (it wrote an enormous one for a quarter
+/// turn, and picture pixels as layer pixels for a layer flat in a Top view). Otherwise the mask is
+/// where it was drawn.
+#[test]
+fn a_shape_drag_on_a_layer_seen_edge_on_adds_no_mask() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().ui.tool = Tool::Rectangle;
+    settle(&mut h);
+    drag_picture(&mut h, [270.0, 130.0], [370.0, 230.0]);
+    let m = mask_bounds(&h, solid);
+    assert_eq!(m.len(), 1);
+    // The 200×200 solid's top left corner is at (220, 80).
+    assert!(m[0].iter().zip([50.0, 50.0, 150.0, 150.0]).all(|(a, b)| (a - b).abs() < 1.0), "{m:?}");
+
+    let turn = |h: &mut Harness<'_, EffectcraftApp>, degrees: f64, view: &str| {
+        let s = &mut h.state_mut().session;
+        s.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": degrees})).unwrap();
+        s.execute(view, json!({})).unwrap();
+        h.state_mut().ui.status.clear();
+        settle(h);
+    };
+    turn(&mut h, 30.0, "view.3d.front");
+    drag_picture(&mut h, [290.0, 130.0], [350.0, 230.0]);
+    assert_eq!(mask_bounds(&h, solid).len(), 2, "a turned layer gets its mask");
+    for (degrees, view) in [(90.0, "view.3d.front"), (0.0, "view.3d.top")] {
+        turn(&mut h, degrees, view);
+        drag_picture(&mut h, [270.0, 130.0], [370.0, 230.0]);
+        assert_eq!(mask_bounds(&h, solid).len(), 2, "{view}");
+        assert!(h.state().ui.status.contains("edge-on"), "{view}: {}", h.state().ui.status);
+    }
+}
+
+/// A shape tool drag goes back to the layer as the viewer draws it, an expression on its Position
+/// included.
+#[test]
+fn a_shape_drag_on_a_layer_moved_by_an_expression_lands_under_the_pointer() {
+    // (a session that runs expressions)
+    let (mut h, solid) = gizmo_harness_in(effectcraft_host::session(), 200, 200);
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    s.execute("prop.setExpression", json!({"layer": solid, "path": "transform/position", "expression": "value + [60, 0]"})).unwrap();
+    h.state_mut().ui.tool = Tool::Rectangle;
+    settle(&mut h);
+    drag_picture(&mut h, [320.0, 150.0], [400.0, 210.0]);
+    let m = mask_bounds(&h, solid);
+    assert_eq!(m.len(), 1);
+    // The solid's top left corner is drawn at (280, 80).
+    assert!(((m[0][0] + m[0][2]) / 2.0 - 80.0).abs() < 1.0 && ((m[0][1] + m[0][3]) / 2.0 - 100.0).abs() < 1.0, "{m:?}");
+}
+
+/// The Position and size of the top group of shape layer `id`, and how many groups it has.
+fn top_group(h: &Harness<'_, EffectcraftApp>, id: u64) -> (Vec<f64>, Vec<f64>, usize) {
+    let layer = layer_of(h, id);
+    let contents = layer.props.sub("contents").unwrap();
+    let group = contents.groups().next().unwrap();
+    let position = group.sub("transform").unwrap().get("position").unwrap().value.components();
+    let size = group.sub("contents").unwrap().sub("rect").unwrap().get("size").unwrap().value.components();
+    (position, size, contents.groups().count())
+}
+
+/// A shape tool drag into a selected shape layer lands where it was drawn: in a 2D layer's own
+/// pixels, and for a 3D layer through the pane's view rather than the comp's camera. Seen edge-on
+/// the layer takes nothing.
+#[test]
+fn a_shape_drag_into_a_shape_layer_follows_the_panes_view() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let id = s.execute("layer.newShape", json!({"kind": "rect", "size": [100, 100], "position": [320, 180]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [id]})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.state_mut().ui.tool = Tool::Rectangle;
+    settle(&mut h);
+    drag_picture(&mut h, [200.0, 100.0], [300.0, 160.0]);
+    let (position, size, groups) = top_group(&h, id);
+    assert_eq!(groups, 2);
+    assert!((position[0] + 70.0).abs() < 1.0 && (position[1] + 50.0).abs() < 1.0, "2D: {position:?}");
+    assert!((size[0] - 100.0).abs() < 1.0 && (size[1] - 60.0).abs() < 1.0, "2D: {size:?}");
+
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    settle(&mut h);
+    drag_picture(&mut h, [290.0, 160.0], [350.0, 200.0]);
+    let (position, _, groups) = top_group(&h, id);
+    assert_eq!(groups, 3);
+    let session = &h.state().session;
+    let cid = session.active_comp_id().unwrap();
+    let comp = session.active_comp().unwrap();
+    let ctx = effectcraft_engine::render::EvalCtx::new(&session.project, cid, comp, session.time());
+    let layer = comp.layer(effectcraft_engine::project::LayerId(id)).unwrap();
+    let cam = session.view_camera(cid).unwrap();
+    let m = effectcraft_engine::render::three_d::layer_to_view(&ctx, layer, &cam);
+    let q = m.apply(effectcraft_engine::geom::vec2(position[0], position[1]));
+    assert!((q.x - 320.0).abs() < 1.0 && (q.y - 180.0).abs() < 1.0, "under the middle of the drag: {q:?}");
+
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": id, "path": "transform/rotationY", "value": 90.0})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    settle(&mut h);
+    drag_picture(&mut h, [290.0, 160.0], [350.0, 200.0]);
+    assert_eq!(top_group(&h, id).2, 3, "seen edge-on");
+    assert!(h.state().ui.status.contains("edge-on"), "{}", h.state().ui.status);
+}
+
+/// Effect points and Puppet pins of a layer seen edge-on are not dragged (a step of the pointer
+/// wrote an absurd coordinate), and no pin is added to it. A turned layer's still move.
+#[test]
+fn effect_points_and_puppet_pins_of_a_layer_seen_edge_on_stay() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    let fx = s.execute("effect.apply", json!({"layer": solid, "effect": "ec.blur.ccradialfast"})).unwrap()["effects"][0].as_u64().unwrap();
+    let id = effectcraft_engine::project::LayerId(solid);
+    let point = s.active_comp().unwrap().layer(id).unwrap().effects().unwrap().find_group(fx).unwrap().get("center").unwrap().uid;
+    s.execute("prop.set", json!({"layer": solid, "prop": point, "value": [100, 30]})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.state.selected_props = vec![(id, point)];
+    let turn = |h: &mut Harness<'_, EffectcraftApp>, degrees: f64| {
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": degrees})).unwrap();
+        settle(h);
+    };
+    let drag_element = |h: &mut Harness<'_, EffectcraftApp>, element: &str| {
+        let at = centre(h, element);
+        drag(h, at, at + egui::vec2(12.0, -8.0));
+        settle(h);
+    };
+
+    let center = |h: &Harness<'_, EffectcraftApp>| layer_of(h, solid).props.find(point).unwrap().value.as_vec2();
+    let handle = format!("viewer.effectPoint.{point}");
+    turn(&mut h, 30.0);
+    let before = center(&h);
+    drag_element(&mut h, &handle);
+    assert_ne!(center(&h), before, "a turned layer's point moves");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    turn(&mut h, 90.0);
+    drag_element(&mut h, &handle);
+    assert_eq!(center(&h), before, "the point stays");
+
+    turn(&mut h, 0.0);
+    let s = &mut h.state_mut().session;
+    let pin = s.execute("puppet.addPin", json!({"layer": solid, "position": [100, 50]})).unwrap()["pin"].as_u64().unwrap();
+    // Not the effect's point handle: the pin alone is under the pointer.
+    s.state.selected_props = vec![(id, pin)];
+    h.state_mut().ui.tool = Tool::Puppet;
+    let pins = |h: &mut Harness<'_, EffectcraftApp>| {
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": solid})).unwrap();
+        info["meshes"].as_array().unwrap().iter().flat_map(|m| m["pins"].as_array().unwrap().clone()).map(|p| p["position"].clone()).collect::<Vec<_>>()
+    };
+    let handle = format!("viewer.puppetPin.{pin}");
+    turn(&mut h, 30.0);
+    let before = pins(&mut h);
+    drag_element(&mut h, &handle);
+    assert_ne!(pins(&mut h), before, "a turned layer's pin moves");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    turn(&mut h, 90.0);
+    drag_element(&mut h, &handle);
+    assert_eq!(pins(&mut h), before, "the pin stays");
+    // A click on the collapsed layer, clear of that pin.
+    let at = centre(&h, &handle) + egui::vec2(0.0, 90.0);
+    drag(&mut h, at, at);
+    assert_eq!(pins(&mut h).len(), 1, "no pin added");
+}
