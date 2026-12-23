@@ -797,6 +797,20 @@ fn shape_tools_draw_into_the_selected_shape_layer() {
     assert!(s.execute("shape.newShape", json!({"kind": "blob"})).is_err());
 }
 
+/// A 3D shape layer's matrix carries the camera depth; the size a shape gets in its Contents
+/// must not. Unturned at the comp centre, a comp-sized rectangle stays comp-sized.
+#[test]
+fn a_shape_into_a_3d_shape_layer_keeps_its_size() {
+    let mut s = comp_640x360();
+    let lid = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [lid], "switch": "threeD", "value": true})).unwrap();
+    s.state.selected_layers = vec![LayerId(lid)];
+    s.execute("shape.newShape", json!({"kind": "rect", "size": [640, 360]})).unwrap();
+    let l = layer(&s, lid);
+    let size = l.props.prop("contents/Rectangle 1/contents/Rectangle Path 1/size").unwrap().value.components();
+    assert!((size[0] - 640.0).abs() < 1e-6 && (size[1] - 360.0).abs() < 1e-6, "{size:?}");
+}
+
 /// The Tools bar's Fill / Stroke Options (None, Solid Color, Linear and Radial Gradient, blend
 /// mode, opacity) and Stroke Width paint new shapes and Pen paths; a command's own paint
 /// parameters win (#227).
