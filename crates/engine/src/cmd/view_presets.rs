@@ -159,6 +159,24 @@ fn reload_presets(s: &mut Session) {
     }
 }
 
+/// Whether the settings file holds a preset called `name`. It joins this copy's list, so the Save
+/// as Preset dialog offers Replace. No view changes and no preset leaves the list: the next
+/// [`reload_presets`] does that.
+fn list_saved_preset(s: &mut Session, name: &str) -> bool {
+    let Some(text) = s.config.as_ref().and_then(|c| c.read(PREFS_FILE)) else { return false };
+    let mut saved = s.prefs.clone();
+    take_saved_presets(&mut saved, &text);
+    let Some(preset) = saved.three_d.view_presets.into_iter().find(|p| p.name == name) else { return false };
+    let id = preset.id;
+    match find(s, id) {
+        Some(i) => s.prefs.three_d.view_presets[i] = preset,
+        None => s.prefs.three_d.view_presets.push(preset),
+    }
+    s.prefs_revision += 1;
+    refresh_preset(s, id);
+    true
+}
+
 /// Store the presets (and the next preset id).
 fn save_presets(s: &mut Session) {
     save_settings(s, |saved, now| {
@@ -320,6 +338,11 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         views(s, cid).cam(shown, w, h)
     };
+    // A refused save takes nothing off the screen: the angle is there for the Replace that
+    // follows. So a name another running copy has saved is refused before the reload.
+    if !replace && list_saved_preset(s, name) {
+        return Err(bad(CMD, format!("a preset named “{name}” exists")));
+    }
     // A session without a settings store holds none of a project's presets and drops none.
     let held = matches!(shown, View3D::Preset(old) if find(s, old).is_some());
     reload_presets(s);

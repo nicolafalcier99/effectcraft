@@ -790,6 +790,36 @@ fn replacing_after_a_refused_save_stores_the_moved_angle_of_a_deleted_preset() {
     assert_eq!(vs(&b).current, View3D::Preset(id));
 }
 
+/// A refused save takes nothing off the screen, also a view that was not moved or whose pane has a
+/// locked Custom view: the Replace that follows stores the angle that was shown.
+#[test]
+fn a_refused_save_leaves_the_angle_to_replace_with() {
+    for (unmoved, lock_own) in [(true, false), (false, true), (true, true)] {
+        let case = format!("unmoved {unmoved}, locked {lock_own}");
+        let (_a, mut b, hero, _) = moved_then_deleted_elsewhere();
+        if unmoved {
+            let v = View3D::Preset(hero);
+            let vs = b.state.views3d.values_mut().next().unwrap();
+            vs.cams.remove(&v);
+            assert!(!vs.is_changed(v));
+        }
+        if lock_own {
+            let own = View3D::Scratch(vs(&b).active() as u8);
+            b.execute("view.lock", json!({"view": own.id(), "value": true})).unwrap();
+        }
+        let shown = shown_cam(&b);
+        assert!(b.execute("view.savePreset", json!({"name": "Side"})).is_err(), "{case}");
+        assert!(same_cam(&shown_cam(&b), &shown), "{case}: still on screen");
+        // (the dialog reads this list to offer Replace)
+        assert!(b.prefs.three_d.view_presets.iter().any(|p| p.name == "Side"), "{case}");
+        let id = b.execute("view.savePreset", json!({"name": "Side", "replace": true})).unwrap()["id"].as_u64().unwrap() as u32;
+        let stored = b.prefs.three_d.view_presets.iter().find(|p| p.id == id).unwrap();
+        assert!(same_cam(&crate::cmd::view_presets::preset_cam(stored, 640.0, 360.0), &shown), "{case}");
+        assert_eq!(vs(&b).current, View3D::Preset(id), "{case}");
+        assert!(b.prefs.three_d.view_presets.iter().all(|p| p.id != hero), "{case}: the deleted preset is not made again");
+    }
+}
+
 /// Save as Preset on a preset deleted elsewhere shows the new preset in the pane, also when the
 /// pane's own Custom view is locked and so can't take the moved angle over.
 #[test]
