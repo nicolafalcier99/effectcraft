@@ -156,10 +156,14 @@ fn space_tap_id() -> egui::Id {
 }
 
 /// The temp-data id of the flag set by a plain Z press with the After Effects + Blender keys and
-/// taken on its release, so a tap picks the Zoom tool while Z held for a viewer drag dollies.
+/// taken on its release, so a tap picks the Zoom tool while Z held for a viewer drag dollies. Another
+/// key pressed meanwhile takes it first ([`run_overtaken_z_tap`]).
 fn z_tap_id() -> egui::Id {
     egui::Id::unique("z-tap")
 }
+
+/// What [`z_tap_id`] holds: the physical key of the armed Z press.
+type ZTap = Option<egui::Key>;
 
 /// The modifiers held when this frame's input began: the state the last pass ended with, if it
 /// ran this (egui keeps only the state after the frame's events). Records this pass's state.
@@ -677,47 +681,71 @@ fn panel_owns_enter(kind: PanelKind) -> bool {
 
 /// Plain Z the same way as Spacebar with the After Effects + Blender keys (Settings ▸ 3D ▸
 /// Navigation) in a comp with 3D layers, outside text editing (`navigate::z_taps`): held for a
-/// viewer drag it dollies the view (DESIGN §6), a tap picks the Zoom tool on the release. True
+/// viewer drag it dollies the view (DESIGN §6), a tap picks the Zoom tool on the release, or
+/// before the next key when that is pressed first ([`run_overtaken_z_tap`]). True
 /// when the event is only the tap's press or an unarmed release; otherwise Z runs as it goes
 /// down, as before, and a release is no shortcut.
-fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, event: &KeyEvent) -> bool {
+    let (key, mods, pressed, physical_key, _) = *event;
     if key != egui::Key::Z {
         return false;
     }
     if !pressed {
-        return !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false);
+        return ctx.data_mut(|d| d.remove_temp::<ZTap>(z_tap_id())).is_none();
     }
     // Every press starts afresh: a tap armed by an earlier press whose release never reached here
     // is over, so this press's release can't complete it and run the shortcut a second time.
-    ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    ctx.data_mut(|d| d.remove::<ZTap>(z_tap_id()));
     // (Cmd+Z and the like, a 2D comp or the default setting: no tap.)
     if mods.any() || !crate::panels::viewer::navigate::z_taps(app) {
         return false;
     }
     if app.dialog.is_none() {
-        ctx.data_mut(|d| d.insert_temp(z_tap_id(), true));
+        ctx.data_mut(|d| d.insert_temp::<ZTap>(z_tap_id(), physical_key));
     }
     true
+}
+
+/// Another key pressed while a Z tap is armed (fast typing: Z down, V down, Z up): the Z shortcut
+/// runs now, before that key's, so that they run in the order typed, and Z's release then does
+/// nothing. A tap whose release never reached the shortcuts (Z is up, and no release is in this
+/// frame's input) or behind a dialog is dropped instead.
+fn run_overtaken_z_tap(app: &mut EffectcraftApp, ctx: &egui::Context, binds: &[Binding]) {
+    let Some(physical_key) = ctx.data_mut(|d| d.remove_temp::<ZTap>(z_tap_id())) else { return };
+    let in_hand = ctx.input(|i| i.key_down(egui::Key::Z) || i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Z, pressed: false, .. })));
+    if !in_hand || app.dialog.is_some() {
+        return;
+    }
+    if let Some((id, params)) = chosen_binding(app, binds, egui::Key::Z, egui::Modifiers::NONE, physical_key) {
+        let target = marker_shortcut_target(app, &id);
+        if let Err(e) = invoke(app, ctx, target, params) {
+            app.ui.status = e;
+        }
+    }
 }
 
 /// A Z release swallowed by an open menu or lost to a window-focus change must not leave the tap
 /// armed: a later Cmd+Z release would pick the Zoom tool.
 fn drop_stale_z_tap(ctx: &egui::Context) {
     if crate::widgets::any_menu_open(ctx) || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
-        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+        ctx.data_mut(|d| d.remove::<ZTap>(z_tap_id()));
     }
 }
 
 /// The keys the 3D viewer takes before the shortcut table (true: handled, no shortcut runs): the
 /// axis keys ([`axis_key_taken`]; `frame_pass`: the pass before the panels); F frames the selected layers in the
-/// view under the pointer with the After Effects + Blender keys.
-fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, event: &KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
+/// view under the pointer with the After Effects + Blender keys. A press that isn't held back first
+/// runs an armed Z tap ([`run_overtaken_z_tap`]).
+fn viewer_key(app: &mut EffectcraftApp, ctx: &egui::Context, binds: &[Binding], event: &KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
     let (key, mods, pressed, _, _) = *event;
     if axis_key_taken(app, ctx, event, frame_pass, waiting) {
         return true;
     }
     if !pressed {
         return false;
+    }
+    if key != egui::Key::Z {
+        run_overtaken_z_tap(app, ctx, binds);
     }
     key == egui::Key::F && !mods.any() && app.dialog.is_none() && crate::panels::viewer::navigate::frame_under_pointer(app, ctx)
 }
@@ -777,7 +805,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
     let viewer = crate::panels::viewer::pointer_viewport(ctx);
     let dragging = ctx.input(|i| i.pointer.is_decidedly_dragging()) || ctx.input_for(viewer, |i| i.pointer.is_decidedly_dragging());
     if dragging || crate::framework::widget_has_keyboard(ctx) {
-        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+        ctx.data_mut(|d| d.remove::<ZTap>(z_tap_id()));
     }
     drop_stale_z_tap(ctx);
     // A script's modal dialog (not `app.dialog`) blocks the app: no workspace shortcut runs behind
@@ -786,7 +814,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
     if crate::panels::scriptui_view::modal_window_open(app) {
         ctx.data_mut(|d| {
             d.remove::<bool>(space_tap_id());
-            d.remove::<bool>(z_tap_id());
+            d.remove::<ZTap>(z_tap_id());
         });
         return;
     }
@@ -808,7 +836,10 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
     let binds = bindings(&app.session);
     let mut waiting: Vec<KeyEvent> = Vec::new();
     for event in events {
-        if viewer_key(app, ctx, &event, frame_pass, &mut waiting) {
+        if viewer_key(app, ctx, &binds, &event, frame_pass, &mut waiting) {
+            continue;
+        }
+        if z_tap_swallows(app, ctx, &event) {
             continue;
         }
         let (key, mods, pressed, physical_key, paste_offer) = event;
@@ -824,9 +855,6 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
             if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
                 continue;
             }
-        }
-        if z_tap_swallows(app, ctx, key, mods, pressed) {
-            continue;
         }
         // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {

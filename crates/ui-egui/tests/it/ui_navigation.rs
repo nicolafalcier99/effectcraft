@@ -1124,6 +1124,38 @@ fn a_z_release_lost_to_a_dialog_never_runs_a_later_shortcut_twice() {
     assert_eq!(layer_count(&h), n + 1, "the release runs nothing more");
 }
 
+/// Fast typing presses the next key before Z is up: the Z tap runs first, so Z then V ends on the
+/// Selection tool, in one frame or over several. A tap whose release was lost runs nothing when a
+/// later key is pressed. Breaks if the tap waits for its release whatever is typed meanwhile.
+#[test]
+fn a_key_typed_before_z_is_up_runs_after_the_z_tap() {
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let (mut h, _) = harness(1, "aeBlender");
+    let typed = [key(Key::Z, true), key(Key::V, true), key(Key::Z, false), key(Key::V, false)];
+    h.state_mut().ui.tool = Tool::Hand;
+    h.input_mut().events.extend(typed.clone());
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "in one frame");
+    h.state_mut().ui.tool = Tool::Hand;
+    for e in typed {
+        h.event(e);
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().ui.tool, Tool::Selection, "over several frames");
+
+    // The release comes with the Escape that closes a dialog, so the shortcuts never see it.
+    h.event(key(Key::Z, true));
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    h.input_mut().events.extend([key(Key::Escape, true), key(Key::Z, false)]);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "Escape closed the dialog");
+    h.key_press(Key::PageDown);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "the lost tap stayed unrun");
+}
+
 /// The viewer as the focused widget still leaves Z and X to navigation and the layer drag.
 #[test]
 fn z_and_the_axis_keys_work_with_the_viewer_focused() {
