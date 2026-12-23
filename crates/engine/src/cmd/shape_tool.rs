@@ -334,7 +334,8 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
     // measured across the box.
     let (centre, size) = match target.and_then(|l| comp.layer(l)) {
         Some(l) if str_p(p, "space") != Some("layer") => {
-            let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, s.time_of(cid));
+            // With expressions, as the layer is drawn and as a drag of the tool sees it.
+            let ctx = super::expr_tools::eval_ctx(s, cid, &comp, s.time_of(cid));
             let inv = ctx.layer_to_comp(l).0.inverse().ok_or_else(|| bad(c, "the layer is scaled to nothing"))?;
             let q = inv.apply(vec2(pos[0], pos[1]));
             // A 3D layer's matrix carries the camera depth, so only whole points map through it:

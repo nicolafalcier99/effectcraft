@@ -554,7 +554,7 @@ fn create_on_double_click(app: &EffectcraftApp, tool: Tool) -> Result<Option<(&'
             let into = || effectcraft_engine::commands::shape_tool::selected_shape_target(&app.session, comp).and_then(|id| comp.layer(id));
             let Some(l) = mask.or_else(into) else { return new_shape };
             let Some(cid) = app.session.active_comp_id() else { return Ok(None) };
-            let ctx = effectcraft_engine::render::EvalCtx::new(&app.session.project, cid, comp, app.session.time());
+            let ctx = effectcraft_engine::commands::expr_tools::eval_ctx(&app.session, cid, comp, app.session.time());
             let (x0, y0, x1, y1) = (cw / 2.0 - w / 2.0, ch / 2.0 - h / 2.0, cw / 2.0 + w / 2.0, ch / 2.0 + h / 2.0);
             let corners = [gv2(x0, y0), gv2(x1, y0), gv2(x1, y1), gv2(x0, y1)];
             // Every corner must land on the layer in front of the camera (`w` above 0): past the
@@ -1383,20 +1383,41 @@ mod tests {
 
     /// A layer seen edge-on, turned past the comp's horizon or scaled to nothing has no place for
     /// a comp-filling shape: the double-click makes nothing and says so. At 45° it still draws.
+    /// An expression counts, not the value stored under it.
     #[test]
     fn double_click_shape_tool_refuses_a_layer_it_cannot_reach() {
+        use effectcraft_engine::keyframe::Value;
+        use effectcraft_engine::project::{Layer, Property};
+        use effectcraft_engine::render::{EvalCtx, ExprHost};
+        /// An expression is the JSON of its own result.
+        struct Constant;
+        impl ExprHost for Constant {
+            fn eval(&self, _: &EvalCtx, _: &Layer, p: &Property, value: &Value) -> Result<Value, String> {
+                let text = &p.expr.as_ref().ok_or("no expression")?.text;
+                Ok(match (value, serde_json::from_str::<Vec<f64>>(text).map_err(|e| e.to_string())?.as_slice()) {
+                    (Value::Vec3(_), &[x, y, z]) => Value::Vec3([x, y, z]),
+                    (Value::Scalar(_), &[x]) => Value::Scalar(x),
+                    _ => return Err("not this property's shape".into()),
+                })
+            }
+        }
         let turned = |y: f64| ("transform/rotationY", json!(y));
         let cases = [
-            (false, turned(90.0), false),
-            (false, turned(80.0), false),
-            (false, ("transform/scale", json!([0, 0, 100])), false),
-            (true, turned(90.0), false),
-            (true, turned(80.0), false),
-            (false, turned(45.0), true),
-            (true, turned(45.0), true),
+            (false, turned(90.0), None, false),
+            (false, turned(80.0), None, false),
+            (false, ("transform/scale", json!([0, 0, 100])), None, false),
+            (true, turned(90.0), None, false),
+            (true, turned(80.0), None, false),
+            (false, turned(45.0), None, true),
+            (true, turned(45.0), None, true),
+            (false, turned(90.0), Some("[0]"), true),
+            (true, turned(90.0), Some("[0]"), true),
+            (false, ("transform/scale", json!([0, 0, 100])), Some("[100, 100, 100]"), true),
+            (true, ("transform/scale", json!([0, 0, 100])), Some("[100, 100, 100]"), true),
+            (false, turned(0.0), Some("[90]"), false),
         ];
-        for (shape, (path, value), draws) in cases {
-            let case = format!("shape {shape}, {path} {value}");
+        for (shape, (path, value), expression, draws) in cases {
+            let case = format!("shape {shape}, {path} {value}, expression {expression:?}");
             let mut s = effectcraft_engine::Session::default();
             s.execute("comp.new", json!({"width": 1920, "height": 1080, "duration": 2})).unwrap();
             let made = if shape {
@@ -1407,6 +1428,10 @@ mod tests {
             let lid = made["layer"].as_u64().unwrap();
             s.execute("layer.setSwitch", json!({"layers": [lid], "switch": "threeD", "value": true})).unwrap();
             s.execute("prop.set", json!({"layer": lid, "path": path, "value": value})).unwrap();
+            if let Some(expression) = expression {
+                s.expr = Some(std::sync::Arc::new(Constant));
+                s.execute("prop.setExpression", json!({"layer": lid, "path": path, "expression": expression})).unwrap();
+            }
             s.state.selected_layers = vec![LayerId(lid)];
             let mut app = EffectcraftApp::new(s);
             let ctx = egui::Context::default();

@@ -770,6 +770,23 @@ fn shape_pen_builds_shape_group_and_renders() {
     assert!(s.execute("shape.newPath", json!({"layer": sol, "vertices": [[0, 0]]})).is_err());
 }
 
+/// The box is measured on the layer as it is drawn: a Scale expression counts, not the stored value.
+#[test]
+fn a_shape_is_sized_on_the_layer_as_its_expressions_draw_it() {
+    for stored in [100, 0] {
+        let mut s = comp_640x360();
+        s.expr = Some(std::sync::Arc::new(effectcraft_expr::Expressions));
+        let lid = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": lid, "path": "transform/scale", "value": [stored, stored, 100]})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": lid, "path": "transform/scale", "expression": "[50, 50, 100]"})).unwrap();
+        let r = s.execute("shape.newShape", json!({"layer": lid, "kind": "rect", "size": [640, 360]})).unwrap();
+        let l = layer(&s, lid);
+        let g = l.props.find_group(r["group"].as_u64().unwrap()).unwrap();
+        let size = g.sub("contents").unwrap().groups().next().unwrap().get("size").unwrap().value.components();
+        assert_eq!(size, [1280.0, 720.0], "stored scale {stored}");
+    }
+}
+
 /// The shape tools draw into the selected shape layer's Contents as a new group, as After
 /// Effects does, and a new shape layer only with none selected (#227).
 #[test]
