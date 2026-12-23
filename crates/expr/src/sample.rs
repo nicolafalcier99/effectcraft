@@ -4,8 +4,10 @@
 //! expression (its footage source; [`EvalCtx::footage`]): source → masks → effects for
 //! `postEffect = true`, the bare source otherwise. Points and radii use layer space. Post-effect
 //! shape queries map to the placed composition pixels. Buffers
-//! are cached per thread for the frame, so many expressions sampling the same layer at the same
-//! time render it once, until a source forgets a file. An export's rule for linked footage comes
+//! are cached per thread under the project value's identity
+//! ([`effectcraft_project::ProjectIdentity`]), so many expressions sampling the same layer at the
+//! same time render it once, until a source forgets a file. A changed copy of the project (a
+//! template instance, an export, an edit) renders its own. An export's rule for linked footage comes
 //! with the footage source. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
 //! expressions sample footage lists that footage too (#3184). A buffer rendered while the footage
@@ -33,9 +35,9 @@ struct Sampled {
     mapping: Mat3,
 }
 
-/// Project, comp, layer, time, post, the layer's definition, and the footage generation: a save
-/// that changes only pictures leaves the rest as it was.
-type Key = (usize, u64, u64, u64, bool, u64, u64);
+/// Project value, comp, layer, time, post, the layer's definition, and the footage generation: a
+/// save that changes only pictures leaves the rest as it was.
+type Key = (u64, u64, u64, u64, bool, u64, u64);
 
 /// A sampled buffer (`None`: the layer draws nothing) as the cache keeps it.
 #[derive(Clone)]
@@ -85,15 +87,8 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
         crate::fault();
         return None;
     }
-    let key: Key = (
-        ctx.project as *const _ as usize,
-        comp.0,
-        layer.id.0,
-        t.to_bits(),
-        post,
-        fingerprint(ctx, comp, layer, post),
-        effectcraft_render::footage_generation(),
-    );
+    let key: Key =
+        (ctx.project.identity.number(), comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post), effectcraft_render::footage_generation());
     let note = |files: &ReadFiles| {
         if let Some(log) = ctx.reads {
             log.note_all(files);
