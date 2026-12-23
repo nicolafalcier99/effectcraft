@@ -738,3 +738,74 @@ fn two_running_copies_keep_each_others_presets() {
     assert_eq!(names(&mut a), ["Hero", "Plan"]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Two copies on one settings file. Copy B shows the preset "Hero" in its active pane and has
+/// moved that view; copy A, which also saved "Side", then deletes "Hero". Returns both, Hero's id
+/// and B's moved camera.
+fn moved_then_deleted_elsewhere() -> (Session, Session, u32, effectcraft_render::three_d::camera::ViewCam) {
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let (mut a, mut b) = (session(640, 360), session(640, 360));
+    a.config = Some(store.clone());
+    b.config = Some(store);
+    b.execute("view.3d.default", json!({})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let hero = b.execute("view.savePreset", json!({"name": "Hero"})).unwrap()["id"].as_u64().unwrap() as u32;
+    b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    assert!(vs(&b).is_changed(View3D::Preset(hero)));
+    let moved = vs(&b).cam(View3D::Preset(hero), 640.0, 360.0);
+    a.execute("view.savePreset", json!({"name": "Side"})).unwrap();
+    a.execute("view.deletePreset", json!({"id": hero})).unwrap();
+    (a, b, hero, moved)
+}
+
+/// What the active pane shows.
+fn shown_cam(s: &Session) -> effectcraft_render::three_d::camera::ViewCam {
+    vs(s).cam(vs(s).current, 640.0, 360.0)
+}
+
+/// Save on a moved preset that another running copy deleted is refused, and the angle stays on
+/// screen in the pane's Custom view, where it can be saved as a preset.
+#[test]
+fn updating_a_preset_deleted_by_another_copy_keeps_the_moved_angle_on_screen() {
+    let (mut a, mut b, hero, moved) = moved_then_deleted_elsewhere();
+    assert!(b.execute("view.updatePreset", json!({})).is_err());
+    let views = vs(&b);
+    assert!(matches!(views.current, View3D::Scratch(_)), "{:?}", views.current);
+    assert!(same_cam(&shown_cam(&b), &moved));
+    assert!(!views.cams.contains_key(&View3D::Preset(hero)) && !views.bases.contains_key(&View3D::Preset(hero)));
+    let list = a.execute("view.presets", json!({})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "the deleted preset is not made again: {list}");
+}
+
+/// A Save as Preset that is refused (the other copy has the name) does not lose the moved angle of
+/// a preset deleted elsewhere: the Replace that follows stores it.
+#[test]
+fn replacing_after_a_refused_save_stores_the_moved_angle_of_a_deleted_preset() {
+    let (_a, mut b, _, moved) = moved_then_deleted_elsewhere();
+    assert!(b.execute("view.savePreset", json!({"name": "Side"})).is_err());
+    let id = b.execute("view.savePreset", json!({"name": "Side", "replace": true})).unwrap()["id"].as_u64().unwrap() as u32;
+    let stored = b.prefs.three_d.view_presets.iter().find(|p| p.id == id).unwrap();
+    assert!(same_cam(&crate::cmd::view_presets::preset_cam(stored, 640.0, 360.0), &moved));
+    assert_eq!(vs(&b).current, View3D::Preset(id));
+}
+
+/// Save as Preset on a preset deleted elsewhere shows the new preset in the pane, also when the
+/// pane's own Custom view is locked and so can't take the moved angle over.
+#[test]
+fn saving_a_preset_deleted_by_another_copy_shows_the_new_one() {
+    for lock_own in [false, true] {
+        let (_a, mut b, _, moved) = moved_then_deleted_elsewhere();
+        let own = View3D::Scratch(vs(&b).active() as u8);
+        if lock_own {
+            b.execute("view.lock", json!({"view": own.id(), "value": true})).unwrap();
+        }
+        let before = vs(&b).cam(own, 640.0, 360.0);
+        let id = b.execute("view.savePreset", json!({"name": "New"})).unwrap()["id"].as_u64().unwrap() as u32;
+        assert_eq!(vs(&b).current, View3D::Preset(id), "locked: {lock_own}");
+        assert!(same_cam(&shown_cam(&b), &moved), "locked: {lock_own}");
+        if lock_own {
+            assert!(same_cam(&vs(&b).cam(own, 640.0, 360.0), &before), "a locked view is not written over");
+        }
+    }
+}

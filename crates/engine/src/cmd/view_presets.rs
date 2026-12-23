@@ -148,7 +148,8 @@ pub(crate) fn take_saved_presets(prefs: &mut Prefs, text: &str) -> bool {
 /// the app may have saved, renamed or deleted presets since this one read it. The other settings
 /// stay as they are, and so do the presets when there is no file or its presets don't parse.
 /// A changed list shows in the views at once: a pane on a preset deleted there goes to Default,
-/// and a replaced angle is taken over.
+/// or keeps the angle it moved to as its Custom view ([`keep_moved_view`]), and a replaced angle
+/// is taken over.
 fn reload_presets(s: &mut Session) {
     let Some(text) = s.config.as_ref().and_then(|c| c.read(PREFS_FILE)) else { return };
     if take_saved_presets(&mut s.prefs, &text) {
@@ -319,7 +320,11 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         views(s, cid).cam(shown, w, h)
     };
+    // A session without a settings store holds none of a project's presets and drops none.
+    let held = matches!(shown, View3D::Preset(old) if find(s, old).is_some());
     reload_presets(s);
+    // The pane's preset was deleted by another running copy: the reload took the pane off it.
+    let dropped = held && matches!(shown, View3D::Preset(old) if find(s, old).is_none());
     let existing = s.prefs.three_d.view_presets.iter().position(|v| v.name == name);
     let id = match existing {
         Some(_) if !replace => return Err(bad(CMD, format!("a preset named “{name}” exists"))),
@@ -346,10 +351,10 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     refresh_preset(s, id);
     // `bases` holds the camera as the setting will give it back, so the pane starts unchanged.
     let saved = find(s, id).map(|i| preset_cam(&s.prefs.three_d.view_presets[i], w, h)).unwrap_or(cam);
-    // The pane goes on to show the preset when it showed a Custom view ("Save as Preset…") or this
-    // preset (saved over itself); on the Active Camera, a built-in view or a Custom View 1-3 it
-    // keeps showing that.
-    if matches!(shown, View3D::Scratch(_)) || shown == View3D::Preset(id) {
+    // The pane goes on to show the preset when it showed a Custom view ("Save as Preset…"), this
+    // preset (saved over itself) or a preset the reload dropped; on the Active Camera, a built-in
+    // view or a Custom View 1-3 it keeps showing that.
+    if matches!(shown, View3D::Scratch(_)) || shown == View3D::Preset(id) || dropped {
         show_preset(s, cid, pos, id, saved);
     } else {
         reset_preset(s, cid, id, saved);
@@ -412,6 +417,26 @@ fn drop_preset(vs: &mut Views3D, id: u32) {
     vs.locks.remove(&v);
 }
 
+/// For a preset that is gone without this copy's user deleting it (another running copy did),
+/// before [`drop_preset`]: a pane that had moved its view keeps that angle in its own Custom view,
+/// as an orbit would give it. A locked Custom view is never written over: that pane goes to
+/// Default.
+fn keep_moved_view(vs: &mut Views3D, id: u32) {
+    let v = View3D::Preset(id);
+    if !vs.is_changed(v) {
+        return;
+    }
+    let Some(cam) = vs.cams.get(&v).copied() else { return };
+    for pos in 0..4 {
+        let own = View3D::Scratch(pos as u8);
+        if vs.view_at(pos) == v && !vs.is_locked(own) {
+            vs.bases.insert(own, cam);
+            vs.cams.insert(own, cam);
+            vs.set_view_at(pos, own);
+        }
+    }
+}
+
 /// The highest preset id the views of the open project name (0: none).
 fn highest_named_preset(s: &Session) -> u32 {
     s.state
@@ -436,7 +461,8 @@ pub(crate) fn drop_missing_presets(s: &mut Session) {
 }
 
 /// [`drop_preset`] for every preset that views name and the list in use does not hold, the views
-/// set aside for comps that are out of the project now included.
+/// set aside for comps that are out of the project now included. A moved view stays on screen
+/// ([`keep_moved_view`]).
 fn drop_unlisted_presets(s: &mut Session) {
     let presets = &s.prefs.three_d.view_presets;
     for vs in s.state.views3d.values_mut().chain(s.state.views3d_parked.values_mut()) {
@@ -450,6 +476,7 @@ fn drop_unlisted_presets(s: &mut Session) {
             })
             .collect();
         for id in missing {
+            keep_moved_view(vs, id);
             drop_preset(vs, id);
         }
     }

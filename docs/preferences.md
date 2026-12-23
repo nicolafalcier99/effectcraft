@@ -293,6 +293,11 @@ Commands (CLI, MCP, control channel):
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
 - `threeD.viewPresetNextId`: the id the next saved view preset gets; it only goes up, so a
   deleted preset's id is never given again (`prefs.set` cannot lower it)
+- View presets are shared by all running copies of the app. Deleting one with
+  `view.deletePreset` puts its panes on Default. When a preset is found to be gone otherwise
+  (another copy deleted it, also before a project is opened), a pane that had moved its view keeps
+  that angle as its Custom view, unless that Custom view is locked; any other pane on it shows
+  Default
 - `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
 - `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
 - `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),
