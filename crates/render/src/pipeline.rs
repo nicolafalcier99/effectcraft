@@ -280,6 +280,7 @@ impl<'a> Renderer<'a> {
             through: [None; MAX_THROUGH],
             through_lost: false,
             whole_raster: false,
+            flat_clip: true,
             paired_effect_source: None,
             paired_spread: None,
         }
@@ -416,6 +417,8 @@ impl<'a> Renderer<'a> {
     /// own Motion Blur switch blurs only its own motion here, not the nested layers.
     fn nested_through(&self, ctx: &EvalCtx, layer: &Layer) -> Renderer<'a> {
         let mut sub = self.nested();
+        // The nested comp's frame is drawn as any comp's: its 2D layers may be cut to it.
+        sub.flat_clip = true;
         if self.opts.nested_switches {
             sub.inherited = Some((self.quality(layer), self.comp_motion_blur(ctx)));
         }
@@ -426,6 +429,11 @@ impl<'a> Renderer<'a> {
     /// guide layers render only in their own comp, never when it is nested.
     fn nested_opts(&self) -> RenderOpts {
         RenderOpts { guides: false, ..self.opts }
+    }
+
+    /// This renderer, for a consumer of whole layer-space pixels.
+    fn whole(&self) -> Renderer<'a> {
+        Renderer { whole_raster: true, flat_clip: false, ..*self }
     }
 
     /// A renderer for nested work (precomps, layers read by effects): one level deeper.
@@ -442,6 +450,7 @@ impl<'a> Renderer<'a> {
             through_lost: false,
             // Effects and nested renders need whole layer-space pixels.
             whole_raster: true,
+            flat_clip: false,
             paired_effect_source: None,
             paired_spread: None,
             ..*self
@@ -605,6 +614,21 @@ impl<'a> Renderer<'a> {
     /// up, so vector content is drawn at its final size and stays sharp when scaled up).
     pub fn raster_scale(&self, ctx: &EvalCtx, layer: &Layer) -> f64 {
         let s = self.opts.scale;
+        let Some(k) = self.screen_scale(ctx, layer) else { return s };
+        // Keep the buffer within about 16 million pixels (of the part the output shows, when
+        // only that is rasterised: see `raster_clip`).
+        match paint_bounds(ctx, layer) {
+            Some(b) => {
+                let b = kurbo::Rect::new(b[0], b[1], b[2], b[3]);
+                s * within_pixel_budget(k, self.raster_clip_in(ctx, layer, Some(b)).map_or(b, |c| b.intersect(c)), s)
+            }
+            None => s * k,
+        }
+    }
+
+    /// The on-screen scale of a continuously rasterised layer (quarter-octave steps, rounded
+    /// up), before the pixel budget; `None` for a layer drawn at the output scale.
+    fn screen_scale(&self, ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
         let continuous = match layer.source {
             LayerSource::Text | LayerSource::Shape => true,
             LayerSource::Footage { item } => {
@@ -614,7 +638,7 @@ impl<'a> Renderer<'a> {
             _ => false,
         };
         if !continuous {
-            return s;
+            return None;
         }
         let (l2c, _) = ctx.layer_to_comp(layer);
         let m = self.outer.map_or(l2c, |o| o * l2c);
@@ -624,26 +648,12 @@ impl<'a> Renderer<'a> {
         let py = m.apply(vec2(a[0], a[1] + 1.0));
         let k = ((px.x - p0.x).hypot(px.y - p0.y)).max((py.x - p0.x).hypot(py.y - p0.y));
         if !k.is_finite() || k <= 1e-6 {
-            return s;
+            return None;
         }
         // The step is rounded up past rounding noise only: an unscaled layer whose position isn't
         // a whole number maps the unit vectors to lengths a hair over 1, which must stay 1 (#390:
         // rounded up to 2^¼, unscaled text was drawn larger and resampled, softer).
-        let mut k = 2f64.powf((k.log2() * 4.0 - 1e-6).ceil() / 4.0).clamp(1.0 / 16.0, 64.0);
-        // Keep the buffer within about 16 million pixels (of the part the output shows, when
-        // only that is rasterised: see `raster_clip`).
-        if let Some(b) = paint_bounds(ctx, layer) {
-            let b = match self.raster_clip(ctx, layer) {
-                Some(c) => {
-                    let r = kurbo::Rect::new(b[0], b[1], b[2], b[3]).intersect(c);
-                    [r.x0, r.y0, r.x1, r.y1]
-                }
-                None => b,
-            };
-            let area = ((b[2] - b[0]) * (b[3] - b[1])).max(1.0) * s * s;
-            k = k.min((16.0e6 / area).sqrt().max(1.0));
-        }
-        s * k
+        Some(2f64.powf((k.log2() * 4.0 - 1e-6).ceil() / 4.0).clamp(1.0 / 16.0, 64.0))
     }
 
     /// The scale of the buffer `layer`'s effects run on (pixels per effect-space unit): the
@@ -679,24 +689,40 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// The layer-space part of a 3D text or shape layer the output shows, when only that part
-    /// needs rasterising (#1388: text close to the camera was rasterised whole at up to 16
-    /// million pixels, a quarter gigabyte per frame worker, though the frame showed a fraction
-    /// of it; behind the camera it was rasterised and not drawn). `None` rasterises it whole:
-    /// whenever pixels outside the frame can matter — effects, layer styles, masks, motion blur,
-    /// depth of field, lights (shadows and transmission), Advanced 3D, per-character 3D, a
-    /// collapsed 2D transform — or the visible part can't be bounded (see
-    /// [`three_d::compose::visible_clip`]).
+    /// The layer-space part of a text or shape layer the output shows, when only that part
+    /// needs rasterising; `None` rasterises it whole.
+    ///
+    /// A 3D layer (#1388: text close to the camera was rasterised whole at up to 16 million
+    /// pixels, a quarter gigabyte per frame worker, though the frame showed a fraction of it;
+    /// behind the camera it was rasterised and not drawn) is cut whenever that is safe. A 2D
+    /// layer only when the whole of it does not fit its buffer (a long crawl, a very large
+    /// letter): whole, it would have to be drawn at a lower scale and look soft.
+    ///
+    /// Never cut when pixels outside the frame can matter: see [`Self::needs_whole_layer`], a
+    /// collapsed transform, and for 3D layers also motion blur, depth of field, lights (shadows
+    /// and transmission), Advanced 3D and per-character 3D; or when the visible part can't be
+    /// bounded (see [`three_d::compose::visible_clip`]).
     pub(crate) fn raster_clip(&self, ctx: &EvalCtx, layer: &Layer) -> Option<kurbo::Rect> {
-        if self.whole_raster || !layer.is_3d() || !matches!(layer.source, LayerSource::Text | LayerSource::Shape) || self.outer.is_some() {
+        self.raster_clip_in(ctx, layer, None)
+    }
+
+    /// [`Self::raster_clip`], for a caller that has the layer's painted bounds at hand.
+    fn raster_clip_in(&self, ctx: &EvalCtx, layer: &Layer, painted: Option<kurbo::Rect>) -> Option<kurbo::Rect> {
+        if !matches!(layer.source, LayerSource::Text | LayerSource::Shape) || self.outer.is_some() {
             return None;
         }
-        if (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
-            || layer.masks().is_some_and(|m| !m.children.is_empty())
-            || styles::active(ctx, layer)
+        let painted = || painted.or_else(|| paint_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3])));
+        if !layer.is_3d() {
+            if !self.flat_clip || self.collapse3d.is_some() {
+                return None;
+            }
+            return self.flat_raster_clip(ctx, layer, painted()?);
+        }
+        if self.whole_raster
+            || self.needs_whole_layer(ctx, layer)
             || ctx.comp.layers.iter().any(|l| matches!(l.source, LayerSource::Light { .. }))
             || self.is_adv3d(ctx)
-            || (matches!(layer.source, LayerSource::Text) && (text::per_char_3d(ctx, layer) || text::animator_blur(ctx, layer)))
+            || (matches!(layer.source, LayerSource::Text) && text::per_char_3d(ctx, layer))
         {
             return None;
         }
@@ -705,20 +731,95 @@ impl<'a> Renderer<'a> {
             // Behind the camera.
             return Some(v);
         }
-        let b = paint_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3]))?;
+        let b = painted()?;
         if v.x0 <= b.x0 && v.y0 <= b.y0 && v.x1 >= b.x1 && v.y1 >= b.y1 {
             return None;
         }
-        // Whole cells of a layer-space grid whose cell is about a quarter of the part that shows,
-        // rounded down to a power of two: a moving camera keeps one raster (and its cache entry)
-        // while that part stays within the same cells, and a dolly changes the grid only at each
-        // doubling. The cells cover at most about 2.25 times the part that shows. Worth it only
-        // when it leaves out at least half of the content.
-        let c = 2f64.powf(((v.width().max(v.height()) / 4.0).max(1e-6)).log2().floor());
-        let snap = |v: f64, up: bool| if up { (v / c).ceil() * c } else { (v / c).floor() * c };
-        // (Not cut to the content bounds: a stroke or a glyph's padding reaches past them.)
-        let cells = kurbo::Rect::new(snap(v.x0, false), snap(v.y0, false), snap(v.x1, true), snap(v.y1, true));
+        // Worth it only when it leaves out at least half of the content.
+        let cells = clip_cells(v);
         (cells.is_finite() && cells.intersect(b).area() <= b.area() * 0.5).then_some(cells)
+    }
+
+    /// Whether effects, masks, layer styles or an animator's blur read the layer's pixels
+    /// outside the frame.
+    fn needs_whole_layer(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
+            || layer.masks().is_some_and(|m| !m.children.is_empty())
+            || styles::active(ctx, layer)
+            || (matches!(layer.source, LayerSource::Text) && text::animator_blur(ctx, layer))
+    }
+
+    /// [`Self::raster_clip`] of a 2D layer with painted bounds `b`: the frame, taken back into
+    /// layer space, for a layer whose whole buffer would be drawn below its on-screen scale.
+    fn flat_raster_clip(&self, ctx: &EvalCtx, layer: &Layer, b: kurbo::Rect) -> Option<kurbo::Rect> {
+        let s = self.opts.scale;
+        let wanted = s * within_pixel_budget(self.screen_scale(ctx, layer)?, b, s);
+        // Most layers are far from the buffer's limits: done, without measuring them exactly.
+        if b.width().max(b.height()) * wanted <= text::CONTENT_SIDE * 0.5 {
+            return None;
+        }
+        // The painted bounds leave out the padding the renderer draws: where they fit, measure
+        // what the renderer measures.
+        let reach = text::CONTENT_REACH;
+        let fits = |r: kurbo::Rect| {
+            let r = r.intersect(kurbo::Rect::new(-reach, -reach, reach, reach));
+            text::fitted_window(r, wanted, None, text::CONTENT_SIDE).is_none_or(|w| w.3 >= wanted)
+        };
+        if fits(b) {
+            let exact = match layer.source {
+                LayerSource::Text => text::raster_bounds(ctx, layer, wanted),
+                _ => layer.props.sub("contents").and_then(|c| shapes::raster_bounds(ctx, layer, c)),
+            };
+            if exact.is_none_or(fits) {
+                return None;
+            }
+        }
+        // (an environment light reads its source layer whole)
+        let environment = layer.environment
+            || ctx
+                .comp
+                .layers
+                .iter()
+                .filter(|l| l.is_light())
+                .any(|l| l.props.sub("lightOptions").and_then(|g| g.get("source")).and_then(|p| ctx.value(l, p).as_layer()) == Some(layer.id.0));
+        if environment || self.needs_whole_layer(ctx, layer) {
+            return None;
+        }
+        // With motion blur, everything the frame shows while the shutter is open, and half a
+        // shutter before and after (a smear reaches past the first and last samples).
+        let mut times = vec![ctx.time];
+        if self.mb_on(ctx, layer) {
+            // (content that moves too is drawn once per sample and averaged: whole)
+            if self.content_times(ctx, layer).is_some() {
+                return None;
+            }
+            let (open, close) = self.shutter_span(ctx);
+            times = (0..=16).map(|i| ctx.time + Tick::from_seconds_f64(open + (close - open) * (f64::from(i) / 8.0 - 0.5))).collect();
+        }
+        let (w, h) = match self.roi_offset() {
+            Some((_, _, w, h)) => (w, h),
+            None => crate::frames::frame_size(ctx.comp.width, ctx.comp.height, s),
+        };
+        // The frame and the pixels around it that resampling reads.
+        const PAD: f64 = 4.0;
+        let (x1, y1) = (f64::from(w) + PAD, f64::from(h) + PAD);
+        let mut seen: Option<kurbo::Rect> = None;
+        for t in times {
+            let m = self.out_matrix() * effectcraft_geom::Mat3::scale(vec2(s, s)) * ctx.at(t).layer_to_comp(layer).0;
+            if !m.is_affine() {
+                return None;
+            }
+            let back = m.inverse()?;
+            for (x, y) in [(-PAD, -PAD), (x1, -PAD), (x1, y1), (-PAD, y1)] {
+                let p = back.apply(vec2(x, y));
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return None;
+                }
+                let p = kurbo::Rect::new(p.x, p.y, p.x, p.y);
+                seen = Some(seen.map_or(p, |r| r.union(p)));
+            }
+        }
+        seen.map(clip_cells).filter(kurbo::Rect::is_finite)
     }
 
     /// A layer content cache key that also names the part rasterised ([`Self::raster_clip`]).
@@ -1901,14 +2002,14 @@ impl<'a> Renderer<'a> {
     /// (what the motion tracker analyses, like After Effects' Layer panel). `None` for layers
     /// without pixels.
     pub fn layer_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
-        Renderer { whole_raster: true, ..*self }.source(ctx, layer)
+        self.whole().source(ctx, layer)
     }
 
     /// Pixels after masks and effects, including content outside the viewport. Effected 2D
     /// shapes are in comp space (`EvalCtx::effects_in_comp`), other layers in layer space.
     /// Expression sampleImage maps its layer-space queries into the returned pixel space.
     pub fn layer_content(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Arc<Buf>> {
-        Renderer { whole_raster: true, ..*self }.content_buf(ctx, layer)
+        self.whole().content_buf(ctx, layer)
     }
 
     /// A 3D model or primitive layer rendered on its own, through the comp's camera: what an
@@ -1978,7 +2079,7 @@ impl<'a> Renderer<'a> {
     /// [`Self::layer_input`] itself goes on to use — rather than deriving the answer a second
     /// time alongside it.
     pub fn layer_input_cacheable(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> bool {
-        Renderer { whole_raster: true, ..*self }.whole_layer_input_key(ctx, layer, effects).is_some()
+        self.whole().whole_layer_input_key(ctx, layer, effects).is_some()
     }
 
     /// A layer's input at the context time: source → masks → its first `effects` effects
@@ -1987,7 +2088,7 @@ impl<'a> Renderer<'a> {
     /// so scrubbing reuses frames rendered for earlier output frames.
     pub fn layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
         // The Layer panel, analysis tools and effect inputs read the whole layer, not the viewport.
-        Renderer { whole_raster: true, ..*self }.whole_layer_input(ctx, layer, effects)
+        self.whole().whole_layer_input(ctx, layer, effects)
     }
 
     /// The layer cache key [`Self::whole_layer_input`] keeps its buffer under, `None` when the
@@ -2047,6 +2148,24 @@ fn comp_reads_pixels(ctx: &EvalCtx) -> bool {
         })
     }
     ctx.comp.layers.iter().any(|l| group(&l.props, false))
+}
+
+/// `v` grown to whole cells of a layer-space grid whose cell is about a quarter of `v`, rounded
+/// down to a power of two: a moving camera or layer keeps one raster (and its cache entry) while
+/// the part that shows stays within the same cells, and a zoom changes the grid only at each
+/// doubling. The cells cover at most about 2.25 times the part that shows. (Not cut to the
+/// content bounds: a stroke or a glyph's padding reaches past them.)
+fn clip_cells(v: kurbo::Rect) -> kurbo::Rect {
+    let c = 2f64.powf(((v.width().max(v.height()) / 4.0).max(1e-6)).log2().floor());
+    let snap = |v: f64, up: bool| if up { (v / c).ceil() * c } else { (v / c).floor() * c };
+    kurbo::Rect::new(snap(v.x0, false), snap(v.y0, false), snap(v.x1, true), snap(v.y1, true))
+}
+
+/// On-screen scale `k` lowered so that `b` at output scale `s` stays within about 16 million
+/// pixels, but not below 1.
+fn within_pixel_budget(k: f64, b: kurbo::Rect, s: f64) -> f64 {
+    let area = ((b.x1 - b.x0) * (b.y1 - b.y0)).max(1.0) * s * s;
+    k.min((16.0e6 / area).sqrt().max(1.0))
 }
 
 /// Snap cells can be finer than 1/16 unit: preserve every coordinate bit so visible

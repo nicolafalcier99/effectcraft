@@ -1,11 +1,13 @@
-//! A very long line of text (or a very wide shape) is larger than the biggest content buffer:
-//! its buffer is drawn at a lower scale, never cut at the buffer's edge.
+//! A very long line of text (or a very wide shape) is larger than the biggest content buffer. A
+//! plain 2D layer is then cut to what the frame shows, and stays sharp; otherwise its buffer is
+//! drawn at a lower scale. Its end is never lost.
 
 use effectcraft_color::Label;
-use effectcraft_keyframe::{TextDoc, Value};
+use effectcraft_keyframe::{Keyframe, TextDoc, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::styles;
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
+use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::{EvalCtx, NoFootage, RenderOpts, Renderer};
@@ -64,11 +66,16 @@ fn assert_end_shows(label: &str, mut p: Project, cid: ItemId, mut l: Layer, axis
     set(&mut l, "transform/anchor", Value::Vec3([at[0], at[1], 0.0]));
     set(&mut l, "transform/position", Value::Vec3([f64::from(W) / 2.0, f64::from(H) / 2.0, 0.0]));
     p.comp_mut(cid).unwrap().layers.push(l);
-    let img = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let (mid, size) = ([W / 2, H / 2][axis], [W, H][axis]);
-    let inked = |from: u32, to: u32| (0..H).any(|y| (0..W).any(|x| (from..to).contains(&[x, y][axis]) && img.data[(y * W + x) as usize][3] > 0.5));
-    assert!(inked(mid - 100, mid), "{label}: the end of the content shows");
-    assert!(!inked(mid + 4, size), "{label}: and nothing lies past it");
+    // Cut to the frame, and drawn whole at a lower scale.
+    for cut in [true, false] {
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.flat_clip = cut;
+        let img = r.comp_frame(cid, Tick::ZERO);
+        let inked = |from: u32, to: u32| (0..H).any(|y| (0..W).any(|x| (from..to).contains(&[x, y][axis]) && img.data[(y * W + x) as usize][3] > 0.5));
+        assert!(inked(mid - 100, mid), "{label}, cut {cut}: the end of the content shows");
+        assert!(!inked(mid + 4, size), "{label}, cut {cut}: and nothing lies past it");
+    }
 }
 
 #[test]
@@ -140,4 +147,158 @@ fn a_huge_character_keeps_its_right_side_on_its_own_plane() {
     assert!(glyph.width() > 4096.0, "{glyph:?}");
     let wide = f64::from(buf.img.width);
     assert!(wide >= glyph.width() * buf.scale, "the plane holds the whole character: {wide} px for {glyph:?} at {}", buf.scale);
+}
+
+/// Capitals of one height, no space.
+fn mixed(chars: usize) -> String {
+    "HEFLTZIKNAMVXY".chars().cycle().take(chars).collect()
+}
+
+fn doc(text: String) -> TextDoc {
+    TextDoc { text, size: 100.0, ..Default::default() }
+}
+
+/// Left edges of the characters of `text`, in layer pixels.
+fn lefts(text: &str) -> Vec<f64> {
+    let (mut p, cid, comp) = setup();
+    let l = self::text(&mut p, &comp, doc(text.into()));
+    let ctx = EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::ZERO);
+    crate::text::glyph_paths(&ctx, &l).iter().map(|g| effectcraft_path::bounds(std::slice::from_ref(&g.0)).unwrap().x0).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Look {
+    Plain,
+    Rotated,
+    Doubled,
+    Parented,
+    Matted,
+    InPrecomp,
+    /// Crawls left, motion blurred.
+    Blurred,
+}
+
+/// A comp showing `text` with its layer point `anchor` x at comp (60, 180).
+fn crawl(text: &str, anchor: f64, look: Look) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup();
+    let mut l = self::text(&mut p, &comp, doc(text.into()));
+    set(&mut l, "transform/anchor", Value::Vec3([anchor, 0.0, 0.0]));
+    set(&mut l, "transform/position", Value::Vec3([60.0, 180.0, 0.0]));
+    match look {
+        Look::Plain | Look::InPrecomp => {}
+        Look::Rotated => set(&mut l, "transform/rotation", Value::Scalar(12.0)),
+        Look::Doubled => set(&mut l, "transform/scale", Value::Vec3([200.0, 200.0, 100.0])),
+        Look::Parented => {
+            let mut null = build::layer(&mut p, &comp, "Null", LayerSource::Null, (W, H), None);
+            set(&mut null, "transform/anchor", Value::Vec3([0.0; 3]));
+            set(&mut null, "transform/position", Value::Vec3([-20.0, 30.0, 0.0]));
+            set(&mut l, "transform/position", Value::Vec3([80.0, 150.0, 0.0]));
+            l.parent = Some(null.id);
+            p.comp_mut(cid).unwrap().layers.push(null);
+        }
+        Look::Matted => {
+            let mut matte = shape(&mut p, &comp, 300.0);
+            set(&mut matte, "transform/position", Value::Vec3([200.0, 160.0, 0.0]));
+            matte.switches.video = false;
+            l.track_matte = Some(effectcraft_project::TrackMatte { layer: matte.id, kind: effectcraft_project::MatteKind::Alpha });
+            p.comp_mut(cid).unwrap().layers.push(matte);
+        }
+        Look::Blurred => {
+            l.switches.motion_blur = true;
+            p.comp_mut(cid).unwrap().enable_motion_blur = true;
+            let at = |x: f64| Value::Vec3([x, 180.0, 0.0]);
+            l.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, at(60.0)), Keyframe::new(Tick::from_seconds_f64(1.0), at(-840.0))];
+        }
+    }
+    p.comp_mut(cid).unwrap().layers.push(l);
+    if look == Look::InPrecomp {
+        let outer = Comp::new(W, H, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        let oid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.clone().into()));
+        let nested = build::layer(&mut p, &outer, "Pre", LayerSource::Comp { item: cid }, (W, H), None);
+        p.comp_mut(oid).unwrap().layers.push(nested);
+        return (p, oid);
+    }
+    (p, cid)
+}
+
+fn frame(p: &Project, cid: ItemId, cut: bool) -> Image {
+    let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+    r.flat_clip = cut;
+    r.comp_frame(cid, Tick::ZERO)
+}
+
+/// Mean difference of the alpha of the pixels either frame inks, in columns `x`.
+fn differs(a: &Image, b: &Image, x: std::ops::Range<u32>) -> f32 {
+    let (mut sum, mut n) = (0.0, 0);
+    for y in 0..H {
+        for x in x.clone() {
+            let i = (y * W + x) as usize;
+            let (p, q) = (a.data[i][3], b.data[i][3]);
+            if p > 0.01 || q > 0.01 {
+                sum += (p - q).abs();
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 300, "something to compare ({n} px)");
+    sum / n as f32
+}
+
+/// The visible part of a long line is as sharp as the same characters in a short line at the same
+/// place: at its start, in its middle and at its end.
+#[test]
+fn a_long_line_stays_as_sharp_as_a_short_one() {
+    let long = mixed(330);
+    let x = lefts(&long);
+    assert!(x[x.len() - 1] > 18_000.0, "longer than the biggest buffer: {}", x[x.len() - 1]);
+    // Characters whose left edge falls on the same sub-pixel place as the first one's, also at
+    // twice the size, so that both lines sample the outlines alike.
+    let near = |from: usize| {
+        let off = |k: usize| {
+            let d = (x[k] - x[0]) * 2.0;
+            (d - d.round()).abs()
+        };
+        (from..from + 60).filter(|&k| k + 8 <= x.len()).min_by(|&a, &b| off(a).total_cmp(&off(b))).unwrap()
+    };
+    let spots = [("start", 0), ("middle", near(150)), ("end", x.len() - 8)];
+    for look in [Look::Plain, Look::Rotated, Look::Doubled, Look::Parented, Look::Matted, Look::InPrecomp, Look::Blurred] {
+        for (spot, k) in spots {
+            let short: String = long.chars().skip(k).take(8).collect();
+            let (p, cid) = crawl(&long, x[k], look);
+            let (q, qid) = crawl(&short, lefts(&short)[0], look);
+            let reference = frame(&q, qid, true);
+            // (past the eighth character the long line goes on and the short one does not)
+            let columns = 70..330;
+            let sharp = differs(&frame(&p, cid, true), &reference, columns.clone());
+            // (a precomp's own frame is always cut: compare with the line outside it)
+            let (w, wid) = crawl(&long, x[k], if look == Look::InPrecomp { Look::Plain } else { look });
+            let soft = differs(&frame(&w, wid, false), &reference, columns);
+            eprintln!("{look:?} {spot}: cut {sharp}, whole at a lower scale {soft}");
+            assert!(sharp * 3.0 < soft, "{look:?} {spot}: cut {sharp}, whole at a lower scale {soft}");
+        }
+    }
+}
+
+/// While a long line crawls, each frame drawn with the layer cache of the frames before it is the
+/// frame drawn without: a part cut for one place is not reused where another part shows.
+#[test]
+fn a_crawl_does_not_reuse_the_part_cut_for_another_place() {
+    let (mut p, cid, comp) = setup();
+    let mut l = text(&mut p, &comp, doc(mixed(330)));
+    let at = |x: f64| Value::Vec3([x, 180.0, 0.0]);
+    l.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, at(350.0)), Keyframe::new(Tick::from_seconds_f64(1.0), at(-20_000.0))];
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let cache = crate::LayerCache::default();
+    let mut inked = 0;
+    for f in [0, 1, 2, 7, 15, 16, 29, 2] {
+        let t = Tick::from_seconds_f64(f64::from(f) / 30.0);
+        let fresh = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, t);
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.cache = Some(&cache);
+        assert!(r.comp_frame(cid, t).data == fresh.data, "frame {f}");
+        inked += usize::from(fresh.data.iter().any(|px| px[3] > 0.5));
+    }
+    assert!(inked >= 6, "the line shows while it crawls ({inked})");
 }

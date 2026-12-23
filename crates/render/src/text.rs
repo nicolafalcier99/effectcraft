@@ -1523,16 +1523,9 @@ pub(crate) fn raster_window(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>) -
     Some((w, h, [full[0] - x0, full[1] - y0]))
 }
 
-/// Render a text layer into a layer-space buffer at scale `s`.
-pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
-    render_in(ctx, layer, s, None)
-}
-
-/// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
-/// see `Renderer::raster_clip`).
-pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> Buf {
-    let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: s };
-    let Some(geom) = text_geom(ctx, layer) else { return empty() };
+/// The layer-space part [`render_in`] paints at scale `s` (glyphs with their stroke and blur
+/// padding, and the Background), and the Background to fill; `None` when nothing is drawn.
+fn geom_bounds(geom: &TextGeom, s: f64) -> Option<(kurbo::Rect, Option<&TextBackground>)> {
     let mut bounds: Option<kurbo::Rect> = None;
     for g in &geom.glyphs {
         if let Some(b) = effectcraft_path::bounds(&[g.path()]) {
@@ -1550,13 +1543,32 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>
     // Background). A Background without glyphs is still drawn: the box is measured from the
     // text before a Character Value or Offset animator puts in spaces, as when an Opacity
     // animator hides every letter.
-    let bounds = bounds.or_else(|| background.and_then(|bg| bg.rects.iter().copied().reduce(|a, r| a.union(r))));
-    let Some(mut b) = bounds else { return empty() };
+    let mut b = bounds.or_else(|| background.and_then(|bg| bg.rects.iter().copied().reduce(|a, r| a.union(r))))?;
     if let Some(bg) = background {
         for r in &bg.rects {
             b = grown_by_pixels(b, *r, s);
         }
     }
+    Some((b, background))
+}
+
+/// [`geom_bounds`] of a layer, without painting it.
+pub(crate) fn raster_bounds(ctx: &EvalCtx, layer: &Layer, s: f64) -> Option<kurbo::Rect> {
+    let geom = text_geom(ctx, layer)?;
+    geom_bounds(&geom, s).map(|(b, _)| b)
+}
+
+/// Render a text layer into a layer-space buffer at scale `s`.
+pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
+    render_in(ctx, layer, s, None)
+}
+
+/// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
+/// see `Renderer::raster_clip`).
+pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> Buf {
+    let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: s };
+    let Some(geom) = text_geom(ctx, layer) else { return empty() };
+    let Some((b, background)) = geom_bounds(&geom, s) else { return empty() };
     let b = b.intersect(kurbo::Rect::new(-CONTENT_REACH, -CONTENT_REACH, CONTENT_REACH, CONTENT_REACH));
     let Some((w, h, offset, s)) = fitted_window(b, s, clip, CONTENT_SIDE) else { return empty() };
     let mut img = Image::new(w, h);

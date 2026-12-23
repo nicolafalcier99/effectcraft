@@ -214,7 +214,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Scaled comp pixel → output pixel: the region of interest's offset.
-    fn out_matrix(&self) -> Mat3 {
+    pub(crate) fn out_matrix(&self) -> Mat3 {
         match self.roi_offset() {
             Some((x, y, _, _)) => Mat3::translate(vec2(-x, -y)),
             None => Mat3::IDENTITY,
@@ -260,6 +260,12 @@ impl<'a> Renderer<'a> {
             samples: c.motion_blur_samples,
             limit: c.motion_blur_adaptive_limit,
         }
+    }
+
+    /// When the layer's shutter opens and closes, in seconds from the frame time.
+    pub(crate) fn shutter_span(&self, ctx: &EvalCtx) -> (f64, f64) {
+        let sh = self.shutter(ctx);
+        (sh.offset(0, 2), sh.offset(1, 2))
     }
 
     /// Whether a layer moves within the shutter: its own motion blur, or that of a collapsed
