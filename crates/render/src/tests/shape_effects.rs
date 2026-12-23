@@ -686,12 +686,14 @@ fn collapsed_shape_effect_motion_past_the_sample_limit_is_one_smear() {
         let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
         let inner = project.comp_mut(inner_id).unwrap();
         inner.motion_blur_samples = 2;
+        inner.motion_blur_adaptive_limit = 16;
         let shape = &mut inner.layers[0];
         shape.blend_mode = mode;
         shape.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([5.0, 100.0, 100.0]);
         shape.props.prop_mut("transform/position").unwrap().keys = keys(20.0, 180.0, 50.0);
         let outer = project.comp_mut(comp_id).unwrap();
         outer.motion_blur_samples = 2;
+        outer.motion_blur_adaptive_limit = 16;
         outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(4.0, -4.0, 0.0);
         let image = render_frame(&project, comp_id, time, 1.0);
         for x in 30..170 {
@@ -711,10 +713,34 @@ fn a_thin_paired_move_past_the_sample_limit_is_one_smear() {
     let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
     // 60 px at 10/3 percent; the shape moves 40 px and the precomp 30 px the same way
     let inner = project.comp_mut(inner_id).unwrap();
+    inner.motion_blur_adaptive_limit = 16;
     inner.layers[0].props.prop_mut("transform/scale").unwrap().value = Value::Vec3([10.0 / 3.0, 100.0, 100.0]);
-    project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys = keys(-15.0, 15.0, 0.0);
+    let outer = project.comp_mut(comp_id).unwrap();
+    outer.motion_blur_adaptive_limit = 16;
+    outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(-15.0, 15.0, 0.0);
     let image = render_frame(&project, comp_id, time, 1.0);
     for x in 67..133 {
+        assert!(image.get(x, 50)[3] > 0.005, "separate copies, a hole at {x}");
+    }
+}
+
+/// A 1 px shape whose pictures land 2.1 px apart, just over the two pixels a bilinear sample
+/// covers: they are spread, with no empty column between them.
+#[test]
+fn a_thin_paired_move_just_past_two_pixels_a_sample_has_no_gaps() {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner = project.comp_mut(inner_id).unwrap();
+    inner.motion_blur_adaptive_limit = 16;
+    inner.layers[0].props.prop_mut("transform/scale").unwrap().value = Value::Vec3([5.0 / 3.0, 100.0, 100.0]);
+    let outer = project.comp_mut(comp_id).unwrap();
+    outer.motion_blur_adaptive_limit = 16;
+    // the shape moves 40 px, the precomp 8.5 px back: 31.5 px in 15 steps
+    outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(4.25, -4.25, 0.0);
+    let image = render_frame(&project, comp_id, time, 1.0);
+    for x in 90..111 {
         assert!(image.get(x, 50)[3] > 0.005, "separate copies, a hole at {x}");
     }
 }
@@ -729,11 +755,13 @@ fn capped_paired_scene(width: f64, edit: impl FnOnce(&mut Project, ItemId)) -> (
     let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
     let inner = project.comp_mut(inner_id).unwrap();
     inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 16;
     let shape = &mut inner.layers[0];
     shape.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([width, 100.0, 100.0]);
     shape.props.prop_mut("transform/position").unwrap().keys = keys(24.0, 184.0, 50.0);
     let outer = project.comp_mut(comp_id).unwrap();
     outer.motion_blur_samples = 2;
+    outer.motion_blur_adaptive_limit = 16;
     outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(4.0, -4.0, 0.0);
     edit(&mut project, inner_id);
     (project, comp_id, time)

@@ -40,6 +40,10 @@ const SMEAR_GAP: f64 = 1.1;
 /// neighbouring pictures still touch and that average has no gaps.
 const STACK_SMEAR_GAP: f64 = 2.0;
 
+/// [`STACK_SMEAR_GAP`] for a paired move, which is measured over half a step from one sample to
+/// the next.
+const PAIRED_SMEAR_GAP: f64 = STACK_SMEAR_GAP / 2.0;
+
 /// The most a move between two samples may point away from the move its run is spread along, as
 /// the sine of the angle between them ([`smear_runs`]).
 const SMEAR_TURN: f64 = 0.25;
@@ -457,9 +461,8 @@ impl<'a> Renderer<'a> {
         let ends = [dt - quarter, dt + quarter].map(|dt| at(dt) * back);
         let window = SourceWindow::of(source);
         let matrices = ends.map(|end| self.place_matrix(end * here, window));
-        // (the two are half a sample apart: over a pixel is over two from sample to sample, the
-        // gap whole pictures may have)
-        let runs = smear_runs(&matrices, |_| self.place_matrix(here, window), (source.img.width as f64, source.img.height as f64), SMEAR_GAP);
+        let size = (source.img.width as f64, source.img.height as f64);
+        let runs = smear_runs(&matrices, |_| self.place_matrix(here, window), size, PAIRED_SMEAR_GAP);
         (!runs.is_empty()).then(|| PairedSpread { ends, frame: self.links().next().map_or(ctx.comp, |l| l.comp) })
     }
 
@@ -723,7 +726,7 @@ impl<'a> Renderer<'a> {
         }
         let size = (buf.img.width as f64, buf.img.height as f64);
         if self.paired_spread_for(ctx, layer).is_some() {
-            return smear_runs(&pl.matrices, |_| self.buf_matrix(ctx, layer, buf), size, SMEAR_GAP);
+            return smear_runs(&pl.matrices, |_| self.buf_matrix(ctx, layer, buf), size, PAIRED_SMEAR_GAP);
         }
         let sh = self.shutter(ctx);
         let mid = |i: usize| self.buf_matrix_at(ctx, layer, buf, (sh.offset(i, samples) + sh.offset(i + 1, samples)) * 0.5);
