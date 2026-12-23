@@ -2,7 +2,9 @@
 //!
 //! - A `.craftlink` file dropped or pasted imports as linked footage (the import every media file
 //!   takes); on a composition (its Timeline or its viewer) it also becomes a layer at the current
-//!   time. Drops of these already go through `file.import` in `prefs_live::dropped_files`.
+//!   time. Drops of these already go through `file.import` in `prefs_live::dropped_files`. From
+//!   the Media Browser or File ▸ Import Recent they import in the background too
+//!   ([`import_from_window`]).
 //! - A FilmCraft project (`.fcproj`) dropped, pasted, or imported from the Media Browser or
 //!   File ▸ Import Recent ([`import_from_window`]) opens Import FilmCraft Sequence
 //!   (`panels::craft_link`) on it, so the user picks the sequences; dropped or pasted on a
@@ -169,8 +171,9 @@ pub fn take_filmcraft_drop(app: &mut EffectcraftApp, rest: &mut Vec<String>, pla
 /// Media Browser ▸ Import and File ▸ Import Recent in the window: a FilmCraft project among the
 /// files opens Import FilmCraft Sequence, as a drop does (the engine command alone would link every
 /// sequence at once, on the interface thread); `addToComp` puts the sequences picked into the active
-/// composition too. The other files run command `id` as usual. `None` when there is no FilmCraft
-/// project: the command runs whole.
+/// composition too. The other files run command `id` as usual. With no FilmCraft project but a
+/// `.craftlink` file, the files import in the background ([`import_links`]). `None` with neither:
+/// the command runs whole.
 pub(crate) fn import_from_window(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let mut rest: Vec<String> = match params.get("paths").or_else(|| params.get("path")) {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
@@ -183,7 +186,7 @@ pub(crate) fn import_from_window(app: &mut EffectcraftApp, ctx: &egui::Context, 
         _ => return None,
     };
     if !rest.iter().any(|p| is_filmcraft_project(Path::new(p))) {
-        return None;
+        return import_links(app, ctx, id, params, &rest);
     }
     let add = params.get("addToComp").and_then(Value::as_bool).unwrap_or(false);
     let position = params.get("position").and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -205,6 +208,30 @@ pub(crate) fn import_from_window(app: &mut EffectcraftApp, ctx: &egui::Context, 
         app.ui.status = notes.join("; ");
     }
     Some(answer)
+}
+
+/// A link file the project does not hold yet is read by starting FilmCraft as a helper, which
+/// takes seconds, and the engine commands behind Media Browser ▸ Import and Import Recent read it
+/// before they return. With one among `paths` the files go to a background `file.import` instead,
+/// as a paste does. `None` without one: command `id` runs as usual.
+fn import_links(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: &Value, paths: &[String]) -> Option<Result<Value, String>> {
+    if cfg!(target_arch = "wasm32") || !paths.iter().any(|p| crate::craft_link_clipboard::is_link_file(Path::new(p))) {
+        return None;
+    }
+    let mut import = json!({"paths": paths, "background": true});
+    // (Import Recent's `index` is the recent file's, not a layer's.)
+    let browser = id == "mediaBrowser.import";
+    let keys: &[&str] = if browser { &["addToComp", "index", "time", "position", "skipImported"] } else { &["skipImported"] };
+    for key in keys {
+        if let Some(value) = params.get(*key) {
+            import[*key] = value.clone();
+        }
+    }
+    if browser {
+        // The Media Browser's own default: a numbered still brings its sequence.
+        import["sequence"] = json!(params.get("sequence").and_then(Value::as_bool).unwrap_or(true));
+    }
+    Some(crate::menus::invoke(app, ctx, "file.import", import))
 }
 
 /// Open the dialog on the first of `projects`, unless another dialog is up. What to say about the
@@ -480,6 +507,39 @@ mod tests {
             assert_eq!(app.dialog_state.craft_link.path, "/m/Edit.fcproj");
             assert_eq!(app.session.project.items.len(), items, "nothing is added before the choice");
             assert_eq!(app.dialog_state.craft_link.place, (id == "mediaBrowser.import").then_some(Place { comp, position: None }));
+        }
+    }
+
+    #[test]
+    fn a_link_file_from_import_recent_or_the_media_browser_is_read_in_the_background() {
+        use std::sync::{Arc, Mutex};
+        use std::thread::ThreadId;
+
+        #[derive(Default)]
+        struct Probes(Mutex<Vec<ThreadId>>);
+        impl effectcraft_engine::Importer for Probes {
+            fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+                self.0.lock().unwrap().push(std::thread::current().id());
+                let kind = effectcraft_project::FootageKind::Video;
+                Ok(effectcraft_project::Footage { path: path.into(), kind, width: 32, height: 18, has_video: true, ..Default::default() })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("Edit - Main.craftlink");
+        std::fs::write(&link, br#"{"craftLink":1,"app":"filmcraft","project":"Edit.fcproj","target":"1","name":"Main"}"#).unwrap();
+        let link = link.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        for (id, params) in [("file.importRecent", json!({"index": 0})), ("mediaBrowser.import", json!({"paths": [link.clone()], "addToComp": true}))] {
+            let (mut app, _) = app_with_comp();
+            let probes = Arc::new(Probes::default());
+            app.session.importer = Some(probes.clone());
+            app.session.prefs.recent_footage = vec![link.clone()];
+            let answer = crate::menus::invoke(&mut app, &ctx, id, params).unwrap();
+            assert!(answer.get("job").is_some(), "{id}: {answer}");
+            app.session.execute("jobs.wait", json!({})).unwrap();
+            let threads = probes.0.lock().unwrap();
+            assert!(!threads.is_empty() && !threads.contains(&std::thread::current().id()), "{id}: {threads:?}");
         }
     }
 
