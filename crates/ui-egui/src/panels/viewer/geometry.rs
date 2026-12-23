@@ -2,6 +2,7 @@ use effectcraft_engine::keyframe::Value;
 
 use super::ov::parent_to_comp;
 use super::{CameraState, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, VIEW_CAM, gv2, three_d, vec2};
+use effectcraft_engine::VertexRef;
 
 /// The camera the viewer shows (view camera or the comp's active camera).
 pub(super) fn cam_state(ctx: &EvalCtx) -> CameraState {
@@ -105,6 +106,80 @@ pub(super) fn stored_position(ctx: &EvalCtx, l: &Layer) -> [f64; 3] {
     match one("positionX") {
         Some(x) => [x, one("positionY").unwrap_or(0.0), one("positionZ").unwrap_or(0.0)],
         None => stored_value(ctx, l, "position").map_or([0.0; 3], |v| v.as_vec3()),
+    }
+}
+
+/// The selected path points layer by layer, in selection order: each layer's selected points and
+/// the same as a `mask.moveVertices` `vertices` list. Layers have their own transforms, so one
+/// comp-space move is a different layer-space delta on each (#4817).
+pub(crate) fn vertices_by_layer(sel: &[VertexRef]) -> Vec<(Vec<VertexRef>, Vec<serde_json::Value>)> {
+    let mut out: Vec<(Vec<VertexRef>, Vec<serde_json::Value>)> = vec![];
+    for v in sel {
+        let me = serde_json::json!({"layer": v.layer.0, "mask": v.mask, "index": v.index});
+        match out.iter_mut().find(|(refs, _)| refs.first().is_some_and(|f| f.layer == v.layer)) {
+            Some((refs, list)) => {
+                refs.push(*v);
+                list.push(me);
+            }
+            None => out.push((vec![*v], vec![me])),
+        }
+    }
+    out
+}
+
+/// The comp-space step `delta` as the layer-space step of `v`'s path at `v`: its layer's (and, on
+/// a shape layer, its shape group's) transform through the current 3D view. An affine transform
+/// does not depend on where the point is, so `v` need not exist on the path at this time.
+fn vertex_step(ctx: &EvalCtx, comp: &Comp, v: VertexRef, delta: [f64; 2]) -> Option<[f64; 2]> {
+    let layer = comp.layer(v.layer)?;
+    let item = effectcraft_engine::render::shapes::item_matrix(ctx, layer, v.mask).unwrap_or(Mat3::IDENTITY);
+    let m = l2c(ctx, layer).0 * item;
+    if m.is_affine() {
+        return path_vertex_delta(&drag_inverse(&m)?, [0.0; 2], delta);
+    }
+    let value = ctx.value(layer, layer.props.find_group(v.mask)?.get("path")?);
+    let point = value.as_path()?.vertices.get(v.index)?;
+    let at = m.apply(gv2(point[0], point[1]));
+    path_vertex_delta(&drag_inverse(&m)?, [at.x, at.y], delta)
+}
+
+/// A drag step of the selected path points: `lead` is the grabbed point's layer and its
+/// layer-space step (`None` when the step was refused there), `total` the comp-space move of the
+/// whole drag so far. `others` holds the comp-space move each other layer's points have taken so
+/// far; each takes the rest of `total` through its own layer's transform, so all of them move the
+/// same distance in the comp (#4817), and a step one layer refuses is caught up on the next one.
+pub(super) fn move_dragged_vertices(
+    app: &mut EffectcraftApp,
+    ctx: &EvalCtx,
+    comp: &Comp,
+    lead: (LayerId, Option<[f64; 2]>),
+    total: [f64; 2],
+    others: &mut Vec<(LayerId, [f64; 2])>,
+    merge: &str,
+) {
+    let mut moves = vec![];
+    for (refs, list) in vertices_by_layer(&app.session.state.selected_vertices) {
+        let Some(id) = refs.first().map(|v| v.layer) else { continue };
+        if id == lead.0 {
+            moves.extend(lead.1.map(|d| (list, d)));
+            continue;
+        }
+        let done = others.iter().find(|(l, _)| *l == id).map_or([0.0; 2], |(_, a)| *a);
+        let delta = [total[0] - done[0], total[1] - done[1]];
+        // The first selected point that exists now: an animated path can have fewer points at
+        // this time than when a point was selected.
+        if let Some(d) = refs.iter().find_map(|v| vertex_step(ctx, comp, *v, delta)) {
+            match others.iter_mut().find(|(l, _)| *l == id) {
+                Some((_, a)) => *a = total,
+                None => others.push((id, total)),
+            }
+            moves.push((list, d));
+        }
+    }
+    for (list, d) in moves {
+        if d != [0.0; 2] {
+            let _ = app.session.execute("mask.moveVertices", serde_json::json!({"vertices": list, "delta": d, "merge": merge}));
+        }
     }
 }
 

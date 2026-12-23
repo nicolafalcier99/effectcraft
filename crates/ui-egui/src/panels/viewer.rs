@@ -1554,7 +1554,7 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
         let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift}));
     }
     let src = h.l2c.apply(gv2(h.vertex[0], h.vertex[1]));
-    Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer })
+    Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer, others: vec![] })
 }
 
 /// Pull new symmetric tangents out of a path point.
@@ -1910,7 +1910,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 // is not dragged.
                 let inv = drag_inverse(&p.m)?;
                 // What snaps is the outline where it was taken, not the pointer a few points beside it.
-                Some(Gesture::Vertices { start: map.to_comp(press), src: edge, applied: [0.0; 2], inv, layer: p.layer })
+                Some(Gesture::Vertices { start: map.to_comp(press), src: edge, applied: [0.0; 2], inv, layer: p.layer, others: vec![] })
             }),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
@@ -2335,7 +2335,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     draw_shape_ghost(&painter, &map, app, &d, &t);
                 }
             }
-            Gesture::Vertices { start, src, applied, inv, layer } => {
+            Gesture::Vertices { start, src, applied, inv, layer, mut others } => {
                 // The grabbed vertex snaps (to other layers' vertices and features, guides, grid);
                 // Shift keeps it to one axis, as a layer move does (#1964), snapping too (#3229).
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
@@ -2346,12 +2346,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let total = [want[0] + c[0], want[1] + c[1]];
                 let origin = [src[0] + applied[0], src[1] + applied[1]];
                 let delta = [total[0] - applied[0], total[1] - applied[1]];
-                if let Some(d) = path_vertex_delta(&inv, origin, delta) {
-                    if d != [0.0; 2] {
-                        let _ = app.session.execute("mask.moveVertices", json!({"delta": d, "merge": merge}));
-                    }
-                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied: total, inv, layer }));
-                }
+                let d = path_vertex_delta(&inv, origin, delta);
+                move_dragged_vertices(app, ectx, v.comp, (layer, d), total, &mut others, &merge);
+                let applied = if d.is_some() { total } else { applied };
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied, inv, layer, others }));
             }
             Gesture::Overlay(d) => match d {
                 ov::Drag::Guide { index, vertical } => {
@@ -2905,12 +2903,12 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
-    resize_cursor, rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, move_dragged_vertices, one_axis, project_segment,
+    quad_intersects_box, resize_cursor, rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};
-pub(crate) use geometry::{drag_inverse, from_effect_space, fx2c, in_front, l2c, layer_outline, layer_quad, path_vertex_delta};
+pub(crate) use geometry::{drag_inverse, from_effect_space, fx2c, in_front, l2c, layer_outline, layer_quad, path_vertex_delta, vertices_by_layer};
 use geometry::{stored_position, stored_value};
 use gesture::{Gesture, HANDLE, ROTO_HINT, VERTEX_GRAB, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use multiview::{close_menu as close_view_menu, toggle_menu as toggle_view_menu, view_menu};
