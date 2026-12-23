@@ -41,8 +41,10 @@ const SMEAR_GAP: f64 = 1.1;
 /// neighbouring pictures still touch and that average has no gaps.
 const STACK_SMEAR_GAP: f64 = 2.0;
 
-/// [`SMEAR_GAP`] for a paired shape and precomp move ([`PairedMotion`]): pictures up to this far
-/// apart stay the plain average of sharp frames.
+/// The most [`SMEAR_GAP`] can be for a paired shape and precomp move ([`PairedMotion`]): pictures
+/// that overlap and are up to this far apart stay the plain average of sharp frames. A shape
+/// painted thinner than that along its move is spread from its own thickness on, at least
+/// [`STACK_SMEAR_GAP`] ([`paired_gap`]).
 const PAIRED_SMEAR_GAP: f64 = 6.0;
 
 /// The most a move between two samples may point away from the move its run is spread along, as
@@ -453,8 +455,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// The samples of a paired move (see [`Self::paired_effect_motion`]). Where the net move of
-    /// ancestor and child puts two sample pictures over [`PAIRED_SMEAR_GAP`] apart (past the
-    /// Adaptive Sample Limit), they are spread along it; moves that cancel need none. A layer
+    /// ancestor and child puts two sample pictures apart (past the Adaptive Sample Limit: over
+    /// [`PAIRED_SMEAR_GAP`], or less for a shape thinner than that, see [`paired_gap`]), they are
+    /// spread along it; moves that cancel need none. A layer
     /// with a track matte, layer styles, Preserve Transparency or a stencil or silhouette mode is
     /// only averaged: spreading its finished pictures would blur the matte's edge or the backdrop.
     pub fn paired_motion(&self, ctx: &EvalCtx, layer: &Layer) -> Option<PairedMotion> {
@@ -472,7 +475,7 @@ impl<'a> Renderer<'a> {
             };
             let matrices: Vec<Mat3> = (0..samples).map(|i| at(shutter.offset(i, samples))).collect();
             let mid = |i: usize| at((shutter.offset(i, samples) + shutter.offset(i + 1, samples)) * 0.5);
-            smear_runs(&matrices, mid, (source.img.width as f64, source.img.height as f64), PAIRED_SMEAR_GAP)
+            smear_runs(&matrices, mid, (source.img.width as f64, source.img.height as f64), paired_gap(&matrices, &source.img))
         };
         Some(PairedMotion { source, samples, smear })
     }
@@ -1294,6 +1297,40 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
     }
     runs.extend(open.map(close));
     if runs.iter().all(|r| r.step.is_none()) { Vec::new() } else { runs }
+}
+
+/// The gap for [`smear_runs`] of a paired move of `img` placed by `matrices`: how long what is
+/// painted is along the move, where it is shortest, between [`STACK_SMEAR_GAP`] and
+/// [`PAIRED_SMEAR_GAP`]. Painted is the box of the pixels with at least half the strongest alpha,
+/// which leaves out the raster window's padding and anti-aliased edges.
+fn paired_gap(matrices: &[Mat3], img: &Image) -> f64 {
+    let half = img.data.iter().map(|px| px[3]).fold(0.0, f32::max) * 0.5;
+    let width = (img.width as usize).max(1);
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (i, _) in img.data.iter().enumerate().filter(|(_, px)| px[3] > 0.0 && px[3] >= half) {
+        let (x, y) = (i % width, i / width);
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+    }
+    if x1 == 0 {
+        return PAIRED_SMEAR_GAP;
+    }
+    let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+    let points = [(x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) * 0.5, (y0 + y1) * 0.5)].map(|(x, y)| vec2(x, y));
+    let mut gap = PAIRED_SMEAR_GAP;
+    for (a, b) in matrices.iter().zip(matrices.iter().skip(1)) {
+        let Some(back) = a.inverse() else { continue };
+        for p in points {
+            let to = b.apply(p);
+            // the move in buffer pixels, and how much of it stays within the painted box
+            let v = back.apply(to) - p;
+            let within = ((x1 - x0) / v.x.abs()).min((y1 - y0) / v.y.abs());
+            let along = within * (to - a.apply(p)).length();
+            if along.is_finite() {
+                gap = gap.min(along);
+            }
+        }
+    }
+    gap.max(STACK_SMEAR_GAP)
 }
 
 /// The buffers of a styled layer placed at shared motion-blur sub-samples (see

@@ -692,6 +692,24 @@ fn collapsed_shape_effect_motion_past_the_sample_limit_is_one_smear() {
     }
 }
 
+/// A thin shape's pictures stop touching long before a wide one's do: 2 px wide and about 4.7 px
+/// from one sample to the next, it is one streak and not separate copies.
+#[test]
+fn a_thin_paired_move_past_the_sample_limit_is_one_smear() {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    // 60 px at 10/3 percent; the shape moves 40 px and the precomp 30 px the same way
+    let inner = project.comp_mut(inner_id).unwrap();
+    inner.layers[0].props.prop_mut("transform/scale").unwrap().value = Value::Vec3([10.0 / 3.0, 100.0, 100.0]);
+    project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys = keys(-15.0, 15.0, 0.0);
+    let image = render_frame(&project, comp_id, time, 1.0);
+    for x in 67..133 {
+        assert!(image.get(x, 50)[3] > 0.005, "separate copies, a hole at {x}");
+    }
+}
+
 /// A collapsed shape `width` percent of 60 px wide whose paired move is past the sample limit:
 /// its centre crosses from x = 28 to x = 180 in 16 samples, about 10 px apart. `edit` changes the
 /// shape's comp.
