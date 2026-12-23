@@ -286,6 +286,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 {
                     s.events.push(crate::Event::PurgeCaches);
                 }
+                drop_changed_held(s, &mut pending);
                 skip_landed(s, &mut pending, &p, &sources, &mut probed);
                 let made = pending.comps.len() + probed.iter().flatten().filter(|r| r.is_ok()).count();
                 let held = pending.already.len();
@@ -449,7 +450,27 @@ fn skip_landed(s: &Session, pending: &mut PendingImport, p: &Value, sources: &[S
         if let Some(item) = index.find(src, pending.prober.page) {
             pending.already.push(held_row(s, src, item));
             pending.held.push((k, item));
+            pending.picked.push(src.clone());
             *answer = None;
+        }
+    }
+}
+
+/// The project can change while a background import reads its files: a held file whose item is gone
+/// or reads another file by now is an error that names it, and the item is not used for it.
+fn drop_changed_held(s: &Session, pending: &mut PendingImport) {
+    let held = std::mem::take(&mut pending.held);
+    let picked = std::mem::take(&mut pending.picked);
+    let rows = std::mem::take(&mut pending.already);
+    for ((at, src), row) in held.into_iter().zip(picked).zip(rows) {
+        // the same rules as when it was picked, over its item alone
+        let (k, item) = at;
+        if HeldFootage::of(s.project.item(item).into_iter(), &s.stored_paths).find(&src, pending.prober.page).is_some() {
+            pending.held.push((k, item));
+            pending.picked.push(src);
+            pending.already.push(row);
+        } else {
+            pending.errors.push(format!("{}: the project item holding it was deleted or changed during the import; import it again", src.path()));
         }
     }
 }
@@ -475,6 +496,8 @@ struct PendingImport {
     already: Vec<Value>,
     /// The items of `already`, each with the number of `sources` picked before it.
     held: Vec<(usize, ItemId)>,
+    /// The picked files the items of `held` stand for, in the same order.
+    picked: Vec<Source>,
     /// Held files a background import's job reads again.
     reread: Option<crate::footage_reload::HeldReads>,
 }
@@ -493,8 +516,12 @@ struct HeldFootage<'a> {
 
 impl<'a> HeldFootage<'a> {
     fn new(project: &'a Project, stored: &'a StoredPaths) -> Self {
+        Self::of(project.items.values(), stored)
+    }
+
+    fn of(items: impl Iterator<Item = &'a effectcraft_project::Item>, stored: &'a StoredPaths) -> Self {
         let mut held = Self { by_path: HashMap::new(), by_name: HashMap::new(), on_disk: HashMap::new(), stored };
-        for item in project.items.values() {
+        for item in items {
             // one layer of a file is not the file
             let ItemKind::Footage(f) = &item.kind else { continue };
             if f.layer.is_some() {
@@ -887,6 +914,7 @@ fn prepare_import(s: &mut Session, p: &Value, background: bool) -> Result<Pendin
     // holding it is named
     let mut already = vec![];
     let mut held = vec![];
+    let mut picked = vec![];
     // a requested Photoshop layer is never the whole file an item holds, so it is always read
     let layer = p.get("layer").is_some_and(|l| !l.is_null());
     if b_p(p, "skipImported").unwrap_or(false) && !layer {
@@ -896,6 +924,7 @@ fn prepare_import(s: &mut Session, p: &Value, background: bool) -> Result<Pendin
             Some(item) => {
                 already.push(held_row(s, src, item));
                 held.push((kept, item));
+                picked.push(src.clone());
                 false
             }
             None => {
@@ -916,7 +945,7 @@ fn prepare_import(s: &mut Session, p: &Value, background: bool) -> Result<Pendin
         page,
         psd_layer: p.get("layer").cloned(),
     };
-    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already, held, reread })
+    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already, held, picked, reread })
 }
 
 /// The last part of an import: add the probed files to the project (one undo step) and select

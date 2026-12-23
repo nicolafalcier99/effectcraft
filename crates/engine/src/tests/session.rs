@@ -324,6 +324,39 @@ fn skip_imported_compares_the_page_only_for_files_with_pages() {
     assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
 }
 
+/// A background import notes the item holding a file before it reads the others. If that item is deleted or reads
+/// another file by the time they arrive, the result says so and doesn't use it.
+#[test]
+fn a_held_item_that_changed_during_a_background_import_is_an_error() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            if path.ends_with(".xyz") {
+                return Err("unsupported file".into());
+            }
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    // replacing footage looks for the new file
+    let other = std::env::temp_dir().join(format!("ec-test-held-changed-{}.png", std::process::id()));
+    std::fs::write(&other, b"").unwrap();
+    for change in ["project.delete", "file.replaceFootage"] {
+        let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+        let held = s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap()["items"][0].clone();
+        // the new file can't be read, so the held one is all the composition could be made of
+        let params = json!({"paths": ["/drop/a.png", "/drop/b.xyz"], "background": true, "skipImported": true, "newComp": true});
+        let r = s.execute("file.import", params).unwrap();
+        assert_eq!(r["alreadyImported"][0]["item"], held, "the premise: {r}");
+        s.execute(change, json!({"items": [held], "item": held, "path": other.to_str().unwrap()})).unwrap();
+        s.execute("jobs.wait", json!({})).unwrap();
+        let done = s.job_log.last().unwrap();
+        assert!(done.message.contains("/drop/a.png"), "{change}: the file is named: {}", done.message);
+        assert!(s.active_comp().is_none(), "{change}: no composition of what the item holds now");
+    }
+    let _ = std::fs::remove_file(&other);
+}
+
 /// A held file reached through a linked folder is the same file.
 #[cfg(unix)]
 #[test]

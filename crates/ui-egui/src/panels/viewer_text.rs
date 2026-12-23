@@ -1286,7 +1286,13 @@ pub fn hook(
                 exec(app, "text.setSelection", json!({"anchor": r.start, "caret": r.end}));
                 owns = true;
             }
-            _ if !on_gizmo && !nav_key && !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
+            // The zoom goes by Z at the press, so the text does too: Z may be up by this release.
+            _ if !on_gizmo
+                && !nav_key
+                && !matches!(super::viewer::navigate::tool_for_click(app, ui.ctx()), Tool::Hand | Tool::Zoom)
+                && !tool.is_pen()
+                && !type_tool =>
+            {
                 if let Some(e) = text_layer_at(app, ectx, map, p, false, None) {
                     exec(app, "text.edit", json!({"layer": e.layer.id.0}));
                     ui.memory_mut(|m| m.request_focus(focus_id()));

@@ -94,7 +94,7 @@ pub(super) fn z_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
 
 /// The tool a click or double-click ending now acts with: the Zoom tool when Z was held as its
 /// button went down ([`z_held`]), else the selected tool.
-pub(super) fn tool_for_click(app: &EffectcraftApp, ctx: &egui::Context) -> Tool {
+pub(crate) fn tool_for_click(app: &EffectcraftApp, ctx: &egui::Context) -> Tool {
     if z_held(app, ctx) { Tool::Zoom } else { app.ui.tool }
 }
 
