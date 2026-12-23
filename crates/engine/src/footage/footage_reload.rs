@@ -16,7 +16,8 @@
 //! changed, so a file on a slow network share never holds up the interface and an idle app never
 //! redraws for footage that didn't change; `footage.reloadChanged` takes the stamps on the spot
 //! (CLI, agents, tests). Like the footage check after File ▸ Open, an automatic reload records
-//! the state of the disk: it is not an undo step and doesn't modify the project.
+//! the state of the disk: it is not an undo step and doesn't modify the project, unless a data
+//! file's text, which the project keeps, is new.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -803,7 +804,8 @@ pub fn forget_links(s: &mut Session, links: &[String]) {
 }
 
 /// Puts reloaded footage into the project: an undoable edit, or (not undoable) a disk change
-/// that leaves the project's dirty state as it was.
+/// that leaves the project's dirty state as it was, except that new text of a data file, which
+/// the project holds, leaves it modified.
 fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: bool) -> crate::Result<()> {
     if undoable {
         s.edit("Reload Footage", None, |proj, _| {
@@ -820,6 +822,10 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
         let updates: Vec<_> =
             updates.into_iter().filter(|(i, f)| s.project.item(*i).is_some_and(|it| !matches!(&it.kind, ItemKind::Footage(cur) if cur == f))).collect();
         if !updates.is_empty() {
+            // A data file's text is kept in the project: new text is not in the saved file.
+            let new_text = updates.iter().any(
+                |(i, f)| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(cur)) if f.kind == FootageKind::Data && cur.data != f.data),
+            );
             let p = Arc::make_mut(&mut s.project);
             for (i, f) in updates {
                 if let Some(it) = p.item_mut(i) {
@@ -828,7 +834,7 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
             }
             let dirty = s.is_dirty();
             s.bump();
-            if !dirty {
+            if !dirty && !new_text {
                 // Only the disk changed: the project isn't modified.
                 s.mark_saved();
             }

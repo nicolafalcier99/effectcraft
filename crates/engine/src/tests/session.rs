@@ -450,6 +450,50 @@ fn skip_imported_reads_a_changed_held_file_again_and_leaves_an_unchanged_one() {
     assert_eq!(length(&s), Tick::from_seconds_f64(30.0));
 }
 
+/// The project keeps a data file's text, so new text read from disk on its own leaves it modified:
+/// closing asks, and saving keeps the new numbers. A file written again with the same text doesn't.
+#[test]
+fn new_text_of_a_data_file_read_from_disk_leaves_the_project_modified() {
+    use effectcraft_project::{Footage, ItemKind};
+    struct NoData;
+    impl crate::Importer for NoData {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Err(format!("unsupported: {path}"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, old, new) in [("a.csv", "n\n1\n", "n\n200\n"), ("a.tsv", "n\n1\n", "n\n200\n"), ("a.json", "[1]", "[200]")] {
+        for picked_again in [false, true] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, old).unwrap();
+            let path = file.to_string_lossy().to_string();
+            let mut s = Session { importer: Some(std::sync::Arc::new(NoData)), ..Default::default() };
+            let id = effectcraft_project::ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+            let text = |s: &Session| match &s.project.item(id).unwrap().kind {
+                ItemKind::Footage(f) => f.data.clone().unwrap(),
+                _ => panic!("footage"),
+            };
+            let look = |s: &mut Session| match picked_again {
+                true => s.execute("file.import", json!({"paths": [&path], "skipImported": true})).unwrap(),
+                false => s.execute("footage.reloadChanged", json!({})).unwrap(),
+            };
+            look(&mut s);
+            s.mark_saved();
+
+            // the same text, the file written again
+            std::fs::write(&file, old).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            look(&mut s);
+            assert!(!s.is_dirty(), "{name}, picked again {picked_again}: nothing of the project changed");
+
+            std::fs::write(&file, new).unwrap();
+            look(&mut s);
+            assert_eq!(text(&s), new, "{name}, picked again {picked_again}: the premise");
+            assert!(s.is_dirty(), "{name}, picked again {picked_again}: the new text is not in the saved file");
+        }
+    }
+}
+
 /// A held data file that changed gives its new text, picked again or with Reload Footage, though
 /// the media importer cannot read data files.
 #[test]
