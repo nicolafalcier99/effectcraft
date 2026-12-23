@@ -332,6 +332,35 @@ fn rings_and_scale_handles_of_a_side_pane_work_in_the_same_press() {
     assert!(s[0] > 130.0 && s[1] == 100.0 && s[2] == 100.0, "{s:?}");
 }
 
+/// While a layer's mask points are selected, a press finds no gizmo on it, so a side pane shows
+/// none (the press that activates the pane would move the layer freely instead). Deselecting the
+/// points brings it back, and its X arrow moves the layer along X only.
+#[test]
+fn a_side_pane_shows_no_gizmo_while_the_layers_mask_points_are_selected() {
+    let (mut h, solid) = harness(4, "effectcraft");
+    // In the solid's top-left corner, clear of the arrows.
+    let corners = [[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 50.0]];
+    let mask = h.state_mut().session.execute("mask.new", json!({"layer": solid, "vertices": corners, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let all: Vec<_> = (0..4).map(|i| json!({"layer": solid, "mask": mask, "index": i})).collect();
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": all})).unwrap();
+    settle(&mut h);
+    assert_eq!(views(&h).active(), 3);
+    // The Front pane (position 1).
+    for part in ["x", "ring.z", "scale.x"] {
+        assert!(!has(&h, &format!("viewer.pane.1.gizmo.{solid}.{part}")), "{part} is offered");
+    }
+    assert!(!has(&h, &format!("viewer.pane.1.anchor.{solid}")));
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.pane.1.gizmo.{solid}.x"));
+    let p0 = pos3(&mut h, solid, "position");
+    drag_with(&mut h, x, x + egui::vec2(30.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(views(&h).active(), 1, "the Front pane became active");
+    let p1 = pos3(&mut h, solid, "position");
+    assert!(p1[0] - p0[0] > 5.0 && p1[1] == p0[1] && p1[2] == p0[2], "moved along X: {p0:?} -> {p1:?}");
+}
+
 /// Option + drag on a ring or a scale handle keeps After Effects' meaning (DESIGN §6): it copies
 /// the layer and turns or scales the copy, one undo step, and never orbits the view.
 #[test]
