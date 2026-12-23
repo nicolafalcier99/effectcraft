@@ -18,7 +18,8 @@
 //! (CLI, agents, tests). Like the footage check after File ▸ Open, an automatic reload records
 //! the state of the disk: it is not an undo step and doesn't modify the project.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::availability::{self, Source};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -26,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, SourceLayer};
+use effectcraft_time::FrameRate;
 use serde_json::{Value, json};
 
 use crate::{Services, Session};
@@ -233,25 +235,229 @@ impl Scan {
     }
 }
 
-/// Size and position in the stack of Photoshop layer `l` in the file at `path` now: the layer
+/// Size and position in the stack of Photoshop layer `l` in the file `psd` now: the layer
 /// at its recorded index when the name still matches, else the first layer with its name.
-fn psd_layer(s: &Session, path: &str, l: &SourceLayer) -> Option<(u32, Option<(u32, u32)>)> {
-    let psd = effectcraft_psd::Psd::parse(s.services.read_file(path).ok()?).ok()?;
+fn psd_layer(psd: &effectcraft_psd::Psd, l: &SourceLayer) -> Option<(u32, Option<(u32, u32)>)> {
     let found = psd.layers.get(l.index as usize).filter(|x| x.name == l.name).or_else(|| psd.layers.iter().find(|x| x.name == l.name))?;
     let size = (!found.rect.is_empty()).then(|| (found.rect.width(), found.rect.height()));
     Some((u32::try_from(found.index).ok()?, size))
 }
 
-/// The pixel size of vector footage `f` as its file is now (its page, framing and layer), or
-/// `None` when the file cannot be read or shows nothing.
-fn vector_size(s: &Session, f: &Footage) -> Option<(u32, u32)> {
-    let bytes = s.services.read_file(&f.path).ok()?;
-    let doc = crate::vector::footage_doc(f, &bytes)?.ok()?;
+/// The pixel size of vector footage `f` in the file `bytes` (its page, framing and layer), or
+/// `None` when it cannot be read or shows nothing.
+fn vector_size(f: &Footage, bytes: &[u8]) -> Option<(u32, u32)> {
+    let doc = crate::vector::footage_doc(f, bytes)?.ok()?;
     (!doc.root.children.is_empty()).then(|| doc.pixel_size())
 }
 
+/// What the layer an item shows is in its file now.
+#[derive(Clone, Copy)]
+enum LayerNow {
+    /// A layer of a vector file: the pixel size of what it draws.
+    Vector(Option<(u32, u32)>),
+    /// A Photoshop layer: its index and own size; `None` when it is gone.
+    Psd(Option<(u32, Option<(u32, u32)>)>),
+}
+
+/// The files layers are looked up in, each read once.
+#[derive(Default)]
+struct LayerFiles {
+    vector: HashMap<String, Option<Vec<u8>>>,
+    psd: HashMap<String, Option<effectcraft_psd::Psd>>,
+}
+
+impl LayerFiles {
+    /// `None` when `f` shows no layer whose size its file decides.
+    fn look(&mut self, services: &dyn Services, f: &Footage) -> Option<LayerNow> {
+        // A smart object's size is its embedded file's, recorded at import.
+        let l = f.layer.as_ref().filter(|l| l.embedded.is_none())?;
+        if crate::vector::is_vector(f) {
+            let bytes = self.vector.entry(f.path.clone()).or_insert_with(|| services.read_file(&f.path).ok());
+            Some(LayerNow::Vector(bytes.as_deref().and_then(|b| vector_size(f, b))))
+        } else {
+            let psd = self.psd.entry(f.path.clone()).or_insert_with(|| services.read_file(&f.path).ok().and_then(|b| effectcraft_psd::Psd::parse(b).ok()));
+            Some(LayerNow::Psd(psd.as_ref().and_then(|psd| psd_layer(psd, l))))
+        }
+    }
+}
+
+/// What reading an item's file anew gave: the importer's look and what it left out.
+type Probe = Result<(Footage, Option<String>), String>;
+
+/// Which read an item asks of its file; items asking the same one share its answer.
+type ReadKey = (String, u8, bool);
+
+fn read_key(f: &Footage) -> ReadKey {
+    let way = match f.kind {
+        FootageKind::Sequence => 0,
+        FootageKind::Data => 1,
+        FootageKind::Video => 2,
+        _ => 3,
+    };
+    (f.path.clone(), way, f.mpeg_picture_clock)
+}
+
+/// Read the file of item footage `f` anew. `data` reads a data file (`None`: not one).
+fn probe_item(
+    importer: &dyn crate::Importer,
+    services: &dyn Services,
+    rate: FrameRate,
+    data: &dyn Fn(&str) -> Option<Result<Footage, String>>,
+    f: &Footage,
+) -> Probe {
+    // A sequence is probed the way it imports by default, so its run is found again; any
+    // other item is its one file, not the run a numbered still sits in (#2074).
+    if f.kind == FootageKind::Sequence {
+        crate::sequence::probe_path(importer, services, &f.path, rate).map(|p| (p, None))
+    } else if f.kind == FootageKind::Data
+        && let Some(data) = data(&f.path)
+    {
+        // Data files are text kept in the project: the media importer can't read them.
+        // One that does read data still has its say where the text can't be read.
+        data.or_else(|why| importer.probe(&f.path).ok().filter(|p| p.kind == FootageKind::Data).ok_or(why)).map(|p| (p, None))
+    } else if f.kind == FootageKind::Video {
+        importer.probe_reload(&f.path, f.mpeg_picture_clock)
+    } else {
+        importer.probe_noting(&f.path)
+    }
+}
+
+/// The files of held items that an import hands to its worker to read again, with the items as
+/// they were then: one gone or changed meanwhile is left alone ([`apply_held`]).
+pub(crate) struct HeldReads {
+    /// By file: the items reading it.
+    files: BTreeMap<String, Vec<(ItemId, Footage)>>,
+    rate: FrameRate,
+}
+
+/// What a worker read for [`HeldReads`].
+#[derive(Default)]
+pub(crate) struct HeldAnswers {
+    probes: HashMap<ReadKey, Probe>,
+    layers: HashMap<ItemId, LayerNow>,
+    /// Taken before the files were read.
+    stamps: HashMap<String, Stamp>,
+}
+
+impl HeldReads {
+    /// The reads the items showing `paths` ask for.
+    pub(crate) fn new(s: &Session, paths: &[String]) -> Self {
+        let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if paths.contains(&f.path))).map(|i| i.id).collect();
+        let mut blocked = BTreeSet::new();
+        if let Some(importer) = &s.importer {
+            importer.reload_begins(&s.project);
+            // Decided before anything is read (see [`blocked_paths`]).
+            blocked = blocked_paths(s, importer.as_ref(), &ids);
+        }
+        let mut files: BTreeMap<String, Vec<(ItemId, Footage)>> = BTreeMap::new();
+        for id in ids {
+            if let Some(ItemKind::Footage(f)) = s.project.item(id).map(|i| &i.kind)
+                && !blocked.contains(&f.path)
+                && s.stored_paths.check(f).is_ok()
+            {
+                files.entry(f.path.clone()).or_default().push((id, f.clone()));
+            }
+        }
+        Self { files, rate: s.sequence_rate() }
+    }
+
+    /// How many files there are to read.
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Read every file once (on a worker thread). `next` is told each file's path ahead of its
+    /// read; `false` from it gives up (`None`).
+    pub(crate) fn read(
+        &self,
+        importer: Option<&dyn crate::Importer>,
+        services: &dyn Services,
+        data: &dyn Fn(&str) -> Option<Result<Footage, String>>,
+        next: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<HeldAnswers> {
+        let mut out = HeldAnswers::default();
+        let mut layers = LayerFiles::default();
+        for (path, items) in &self.files {
+            if !next(path) {
+                return None;
+            }
+            for p in items.iter().flat_map(|(_, f)| std::iter::once(&f.path).chain(&f.sequence)) {
+                if let Entry::Vacant(e) = out.stamps.entry(p.clone())
+                    && let Some(stamp) = services.stamp(p)
+                {
+                    e.insert(stamp);
+                }
+            }
+            let Some(importer) = importer else { continue };
+            for (id, f) in items {
+                out.probes.entry(read_key(f)).or_insert_with(|| probe_item(importer, services, self.rate, data, f));
+                if let Some(layer) = layers.look(services, f) {
+                    out.layers.insert(*id, layer);
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Put what a worker read for `reads` into the items still as they were, with no undo step.
+/// Returns whether pictures were let go (the caller then asks for the caches to be purged).
+pub(crate) fn apply_held(s: &mut Session, reads: &HeldReads, answers: &HeldAnswers) -> crate::Result<bool> {
+    let ids: Vec<ItemId> = reads
+        .files
+        .values()
+        .flatten()
+        // (the footage check may have found a missing one meanwhile: that is no other item)
+        .filter(|(id, then)| {
+            matches!(s.project.item(*id).map(|i| &i.kind), Some(ItemKind::Footage(now)) if Footage { missing: then.missing, ..now.clone() } == *then)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let paths: Vec<String> = reads.files.keys().cloned().collect();
+    reread_held(s, &paths, &answers.stamps, Some((ids.as_slice(), answers)))
+}
+
+/// [`reread`] for held files picked again: also let go of the pictures of the items that changed,
+/// and leave what was read to the watcher until it changes again. `answers`: the items to update
+/// from what a worker read, instead of reading the files here. Returns whether pictures were let go.
+pub(crate) fn reread_held(
+    s: &mut Session,
+    paths: &[String],
+    before: &HashMap<String, Stamp>,
+    answers: Option<(&[ItemId], &HeldAnswers)>,
+) -> crate::Result<bool> {
+    let was = s.project.clone();
+    match answers {
+        None => {
+            reread(s, paths, before, false)?;
+        }
+        Some((ids, answers)) => {
+            if !ids.is_empty() && s.importer.is_some() {
+                let done = reload(s, ids, false, false, Some(answers))?;
+                note_read(s, ids, &done.probed, before);
+            }
+        }
+    }
+    let mut purge = false;
+    // Another size or length now: the pictures kept are of the old file.
+    for item in s.project.items.values() {
+        if let ItemKind::Footage(f) = &item.kind
+            && paths.contains(&f.path)
+            && let Some(ItemKind::Footage(old)) = was.item(item.id).map(|it| &it.kind)
+            && old != f
+        {
+            s.forget_decoded(old);
+            purge = true;
+        }
+    }
+    // read now: the watcher leaves them alone until they change again
+    let read: Vec<_> = before.iter().filter(|(p, stamp)| s.probed_stamp(p) == Some(**stamp)).map(|(p, stamp)| (p.clone(), *stamp)).collect();
+    s.footage_stamps.extend(read);
+    Ok(purge)
+}
+
 /// Footage `f` as its file is now, given the importer's fresh look at the file (`probed`).
-fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
+fn refreshed(f: &Footage, probed: Footage, layer: Option<LayerNow>) -> Footage {
     let mut nf = f.clone();
     nf.missing = false;
     // A profile read from the file is read again (the file may now carry other primaries, or
@@ -292,9 +498,9 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
     match &f.layer {
         // A smart object's size is its embedded file's, recorded at import.
         Some(l) if l.embedded.is_some() => (w, h) = (f.width, f.height),
-        Some(_) if crate::vector::is_vector(f) => (w, h) = vector_size(s, f).unwrap_or((f.width, f.height)),
-        Some(l) => match psd_layer(s, &f.path, l) {
-            Some((index, size)) => {
+        Some(l) => match layer {
+            Some(LayerNow::Vector(size)) => (w, h) = size.unwrap_or((f.width, f.height)),
+            Some(LayerNow::Psd(Some((index, size)))) => {
                 if let Some(nl) = nf.layer.as_mut() {
                     nl.index = index;
                 }
@@ -304,7 +510,7 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
                 }
             }
             // The layer is gone from the file: keep the item as it was.
-            None => (w, h) = (f.width, f.height),
+            _ => (w, h) = (f.width, f.height),
         },
         // A placed page of an After Effects project keeps the size After Effects stored: the
         // layers' anchors and masks are measured against it, and the page is drawn to fill it
@@ -330,7 +536,7 @@ pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
         })
         .collect();
     let before: HashMap<String, Stamp> = item_files(s, ids, &all).into_iter().filter_map(|p| s.services.stamp(&p).map(|stamp| (p, stamp))).collect();
-    let done = reload(s, ids, true, true)?;
+    let done = reload(s, ids, true, true, None)?;
     note_read(s, ids, &done.probed, &before);
     Ok(done.count)
 }
@@ -366,13 +572,39 @@ struct Reloaded {
     probed: BTreeSet<String>,
 }
 
+/// The files of items `ids` that a reload nobody asked for must not read. A browser probe
+/// installs bytes shared by every edit of a path, so the most restrictive clock is checked before
+/// even an indexed sibling can update the pool.
+fn blocked_paths(s: &Session, importer: &dyn crate::Importer, ids: &[ItemId]) -> BTreeSet<String> {
+    let own: Vec<&Footage> = ids
+        .iter()
+        .filter_map(|id| match s.project.item(*id).map(|i| &i.kind) {
+            Some(ItemKind::Footage(f)) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let targets: BTreeSet<&str> = own.iter().map(|f| f.path.as_str()).collect();
+    // An enabled proxy of the same file decodes those shared bytes too.
+    let proxies =
+        s.project.items.values().filter_map(|i| i.proxy.as_deref().filter(|p| p.enabled && targets.contains(p.footage.path.as_str()))).map(|p| &p.footage);
+    let mut blocked = BTreeSet::new();
+    let mut checked = BTreeSet::new();
+    for f in own.iter().copied().chain(proxies) {
+        if f.mpeg_picture_clock && checked.insert(&f.path) && (s.stored_paths.check(f).is_err() || !importer.can_refresh_picture_source(&f.path)) {
+            blocked.insert(f.path.clone());
+        }
+    }
+    blocked
+}
+
 /// Reload items `ids`. `undoable` makes it an edit; otherwise it records the disk without
 /// modifying the project, an item whose file can't be read now (another app is still writing
 /// it) keeps its saved metadata, and an image sequence keeps the frames it names (the ones
 /// picked: a range of its run, or Force Alphabetical Order). Only an undoable reload may change
 /// the MPEG clock. `forget`: also let go of the pictures of everything read (otherwise the
-/// caller does so for what changed).
-fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool) -> crate::Result<Reloaded> {
+/// caller does so for what changed). `answers`: what a worker already read of the files, instead
+/// of reading them here.
+fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool, answers: Option<&HeldAnswers>) -> crate::Result<Reloaded> {
     let Some(importer) = s.importer.clone() else {
         return Err(crate::EngineError::Other("media import is not available in this build".into()));
     };
@@ -384,26 +616,8 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool) -> crat
     let mut failed = BTreeSet::new();
     let mut read = BTreeSet::new();
     let mut deferred = BTreeSet::new();
-    // A browser probe installs bytes shared by every edit of this path. Check the
-    // most restrictive clock before even an indexed sibling can update the pool.
     if !undoable {
-        let own: Vec<&Footage> = ids
-            .iter()
-            .filter_map(|id| match s.project.item(*id).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) => Some(f),
-                _ => None,
-            })
-            .collect();
-        let targets: BTreeSet<&str> = own.iter().map(|f| f.path.as_str()).collect();
-        // An enabled proxy of the same file decodes those shared bytes too.
-        let proxies =
-            s.project.items.values().filter_map(|i| i.proxy.as_deref().filter(|p| p.enabled && targets.contains(p.footage.path.as_str()))).map(|p| &p.footage);
-        let mut checked = BTreeSet::new();
-        for f in own.iter().copied().chain(proxies) {
-            if f.mpeg_picture_clock && checked.insert(&f.path) && (s.stored_paths.check(f).is_err() || !importer.can_refresh_picture_source(&f.path)) {
-                failed.insert(f.path.clone());
-            }
-        }
+        failed = blocked_paths(s, importer.as_ref(), ids);
     }
     let blocked = failed.clone();
     for i in ids {
@@ -411,23 +625,10 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool) -> crat
             if blocked.contains(&f.path) {
                 continue;
             }
-            // A sequence is probed the way it imports by default, so its run is found again; any
-            // other item is its one file, not the run a numbered still sits in (#2074). A path
-            // that is not followed is not read.
-            let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| {
-                if f.kind == FootageKind::Sequence {
-                    s.probe_footage(&f.path).map(|p| (p, None))
-                } else if f.kind == FootageKind::Data
-                    && let Some(data) = s.read_data_footage(&f.path)
-                {
-                    // Data files are text kept in the project: the media importer can't read them.
-                    // One that does read data still has its say where the text can't be read.
-                    data.or_else(|why| importer.probe(&f.path).ok().filter(|p| p.kind == FootageKind::Data).ok_or(why)).map(|p| (p, None))
-                } else if f.kind == FootageKind::Video {
-                    importer.probe_reload(&f.path, f.mpeg_picture_clock)
-                } else {
-                    importer.probe_noting(&f.path)
-                }
+            // A path that is not followed is not read.
+            let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| match answers {
+                Some(a) => a.probes.get(&read_key(f)).cloned().unwrap_or_else(|| Err("not read".into())),
+                None => probe_item(importer.as_ref(), s.services.as_ref(), s.sequence_rate(), &|p| s.read_data_footage(p), f),
             });
             let nf = match probed {
                 // A file still being written can probe successfully on a different
@@ -441,7 +642,11 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool) -> crat
                         s.events.push(crate::Event::Toast { message, error: false });
                     }
                     read.insert(f.path.clone());
-                    let mut nf = refreshed(s, f, p);
+                    let layer = match answers {
+                        Some(a) => a.layers.get(i).copied(),
+                        None => LayerFiles::default().look(s.services.as_ref(), f),
+                    };
+                    let mut nf = refreshed(f, p, layer);
                     // Nobody asked for this reload: other frames than the project names would
                     // show. File ▸ Reload Footage picks up added ones.
                     if !undoable && f.kind == FootageKind::Sequence {
@@ -504,24 +709,24 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool, forget: bool) -> crat
 /// Read the items of the Craft Link files `links` again after a project opened: a project of the
 /// other application saved while this one was closed may have another size or length now. No
 /// message and no undo step, the project stays unmodified, and an item that cannot be read now
-/// keeps what it says. Returns how many items were read.
-pub fn reload_links(s: &mut Session, links: &[String]) -> crate::Result<usize> {
-    reread(s, links, &HashMap::new(), true)
+/// keeps what it says. Returns the files that could not be read.
+pub fn reload_links(s: &mut Session, links: &[String]) -> crate::Result<BTreeSet<String>> {
+    Ok(reread(s, links, &HashMap::new(), true)?.failed)
 }
 
 /// [`reload_links`] for any files: `before` holds the stamps the caller took ahead of the read,
 /// `forget` is [`reload`]'s.
-pub(crate) fn reread(s: &mut Session, paths: &[String], before: &HashMap<String, Stamp>, forget: bool) -> crate::Result<usize> {
+fn reread(s: &mut Session, paths: &[String], before: &HashMap<String, Stamp>, forget: bool) -> crate::Result<Reloaded> {
     if s.importer.is_none() {
-        return Ok(0);
+        return Ok(Reloaded::default());
     }
     let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if paths.contains(&f.path))).map(|i| i.id).collect();
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(Reloaded::default());
     }
-    let done = reload(s, &ids, false, forget)?;
+    let done = reload(s, &ids, false, forget, None)?;
     note_read(s, &ids, &done.probed, before);
-    Ok(done.count)
+    Ok(done)
 }
 
 /// One linked file to read again away from the interface thread ([`link_reads`]): the read asks
@@ -577,7 +782,7 @@ pub fn apply_link(s: &mut Session, answer: LinkAnswer) -> crate::Result<Option<b
         .values()
         .filter_map(|item| match &item.kind {
             ItemKind::Footage(f) if f.path == answer.path && s.stored_paths.check(f).is_ok() => {
-                let new = refreshed(s, f, probed.clone());
+                let new = refreshed(f, probed.clone(), LayerFiles::default().look(s.services.as_ref(), f));
                 (new != *f).then_some((item.id, new))
             }
             _ => None,
@@ -674,7 +879,7 @@ pub fn apply_stamps(s: &mut Session, now: Vec<(String, Option<Stamp>)>) -> crate
         return Ok(json!({"files": 0, "reloaded": 0}));
     }
     let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path))).map(|i| i.id).collect();
-    let done = if ids.is_empty() { Reloaded::default() } else { reload(s, &ids, false, true)? };
+    let done = if ids.is_empty() { Reloaded::default() } else { reload(s, &ids, false, true, None)? };
     if !done.probed.is_empty() {
         let seen = s.footage_stamps.clone();
         note_read(s, &ids, &done.probed, &seen);

@@ -213,7 +213,9 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 /// With `background` (files dropped on the window or picked in the Import dialog) the files are
 /// probed on a background thread, so decoding a slow video doesn't freeze the app: the job shows
 /// the file being read and how many are left (Window ▸ Progress, `jobs.list`), then adds them in
-/// one undo step, selects them and reports how many arrived ("Imported 3 items").
+/// one undo step, selects them and reports how many arrived ("Imported 3 items"). Files the
+/// project holds already (`skipImported`) that need a new look are read by the same job, which
+/// starts for them alone too.
 fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // A position that cannot be read is refused before anything is imported. `newComp` comes
     // first and never reads it ([`finish_import`]).
@@ -221,13 +223,17 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         super::layer::index_p(p, "file.import")?;
     }
     let target = s.active_comp_id();
-    let mut pending = prepare_import(s, p)?;
-    if b_p(p, "background").unwrap_or(false) && !pending.sources.is_empty() {
+    let background = b_p(p, "background").unwrap_or(false);
+    let mut pending = prepare_import(s, p, background)?;
+    if background && (!pending.sources.is_empty() || pending.reread.is_some()) {
         let sources = std::mem::take(&mut pending.sources);
-        let total = sources.len();
+        let reread = pending.reread.take();
+        let new = sources.len();
+        let total = new + reread.as_ref().map_or(0, crate::footage_reload::HeldReads::len);
         let label = match sources.first() {
-            Some(one) if total == 1 => format!("Importing {}", one.name()),
-            _ => format!("Importing {total} files"),
+            Some(one) if new == 1 => format!("Importing {}", one.name()),
+            Some(_) => format!("Importing {new} files"),
+            None => "Checking files already in the project".to_string(),
         };
         let p = p.clone();
         let immediate_errors = pending.errors.clone();
@@ -248,23 +254,51 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let job_warnings = immediate_warnings.clone();
         let mut result = s.spawn_task("import", label, false, move |ctl| {
-            let mut probed = Vec::with_capacity(total);
+            let mut probed = Vec::with_capacity(new);
             for (k, src) in sources.iter().enumerate() {
                 ctl.message(format!("{} ({} of {total})", src.name(), k + 1));
                 if !ctl.progress(k as u64, total as u64) {
                     return Err(crate::render_queue::CANCELLED.into());
                 }
-                probed.push(pending.prober.probe(src));
+                probed.push(Some(pending.prober.probe(src)));
             }
+            // Held files, with the stamps taken ahead of each read.
+            let answers = match &reread {
+                Some(reads) => {
+                    let services = pending.prober.services.clone();
+                    let mut k = new;
+                    let answers =
+                        reads.read(pending.prober.importer.as_deref(), services.as_ref(), &|path| data_footage(services.as_ref(), path), &mut |path| {
+                            ctl.message(format!("{} ({} of {total})", crate::sequence::file_name(path), k + 1));
+                            let go = ctl.progress(k as u64, total as u64);
+                            k += 1;
+                            go
+                        });
+                    Some(answers.ok_or_else(|| crate::render_queue::CANCELLED.to_string())?)
+                }
+                None => None,
+            };
             ctl.progress(total as u64, total as u64);
             let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| {
-                let made = pending.comps.len() + probed.iter().filter(|r| r.is_ok()).count();
+                // Ahead of the import's undo step, so undoing it keeps what was read.
+                if let (Some(reads), Some(answers)) = (&reread, &answers)
+                    && crate::footage_reload::apply_held(s, reads, answers)?
+                {
+                    s.events.push(crate::Event::PurgeCaches);
+                }
+                skip_landed(s, &mut pending, &p, &sources, &mut probed);
+                let made = pending.comps.len() + probed.iter().flatten().filter(|r| r.is_ok()).count();
+                let held = pending.already.len();
                 let mut r = add_footage(s, pending, probed)?;
                 if let Some(w) = r.get_mut("warnings").and_then(Value::as_array_mut) {
                     w.splice(0..0, job_warnings.into_iter().map(Value::from));
                 }
                 finish_import(s, &mut r, target, &p);
-                let mut toast = format!("Imported {made} item{}", if made == 1 { "" } else { "s" });
+                let mut toast = if made == 0 && held > 0 {
+                    format!("{held} file{} already in the project", if held == 1 { "" } else { "s" })
+                } else {
+                    format!("Imported {made} item{}", if made == 1 { "" } else { "s" })
+                };
                 let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 match errors.as_slice() {
                     [] => {}
@@ -293,7 +327,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(result);
     }
-    let probed = pending.sources.iter().map(|src| pending.prober.probe(src)).collect();
+    let probed = pending.sources.iter().map(|src| Some(pending.prober.probe(src))).collect();
     let mut r = add_footage(s, pending, probed)?;
     finish_import(s, &mut r, target, p);
     Ok(r)
@@ -397,9 +431,32 @@ fn new_comp(s: &mut Session, r: &Value) -> Vec<String> {
 
 /// File ▸ Import, all in one go (scripts and commands built on it); see [`import_cmd`].
 pub(crate) fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let pending = prepare_import(s, p)?;
-    let probed = pending.sources.iter().map(|src| pending.prober.probe(src)).collect();
+    let pending = prepare_import(s, p, false)?;
+    let probed = pending.sources.iter().map(|src| Some(pending.prober.probe(src))).collect();
     add_footage(s, pending, probed)
+}
+
+/// Another import may have brought a file in while this background one read it: with
+/// `skipImported` it is held now, so it is left out of `probed` (the answers for `sources`) and
+/// named with the files held from the start.
+fn skip_landed(s: &Session, pending: &mut PendingImport, p: &Value, sources: &[Source], probed: &mut [Option<std::result::Result<Probed, String>>]) {
+    let layer = p.get("layer").is_some_and(|l| !l.is_null());
+    if !b_p(p, "skipImported").unwrap_or(false) || layer {
+        return;
+    }
+    let mut index = HeldFootage::new(&s.project, &s.stored_paths);
+    for (k, (src, answer)) in sources.iter().zip(probed).enumerate() {
+        if let Some(item) = index.find(src, pending.prober.page) {
+            pending.already.push(held_row(s, src, item));
+            pending.held.push((k, item));
+            *answer = None;
+        }
+    }
+}
+
+/// How `alreadyImported` names the file `src` and the item holding it.
+fn held_row(s: &Session, src: &Source, item: ItemId) -> Value {
+    json!({"path": src.path(), "item": item.0, "folder": s.project.item(item).and_then(|it| it.parent).map(|f| f.0)})
 }
 
 /// An import whose layered files are already compositions: the files and image sequences left
@@ -418,6 +475,8 @@ struct PendingImport {
     already: Vec<Value>,
     /// The items of `already`, each with the number of `sources` picked before it.
     held: Vec<(usize, ItemId)>,
+    /// Held files a background import's job reads again.
+    reread: Option<crate::footage_reload::HeldReads>,
 }
 
 /// The project's footage items by the path they read, for one import's check of the files the
@@ -528,10 +587,12 @@ fn first_match(items: &[(ItemId, &Footage)], src: &Source, page: u32, frames: im
 /// probed ([`Session::probed_stamp`]) may have been rendered anew: they are read again (size,
 /// length, data text; the interpretation and the frames of a sequence stay) and so are its pixels.
 /// With `background` or `defer_links` a link file is left to the window's worker where there is
-/// one ([`Session::link_read_queue`]). None of this is an undo step.
-fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool, defer_links: bool) -> Result<()> {
+/// one ([`Session::link_read_queue`]). With `background` no file is read here: those to read are
+/// returned, for the import's job. None of this is an undo step.
+fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool, defer_links: bool) -> Result<Option<crate::footage_reload::HeldReads>> {
     let mut missing = vec![];
     let mut links: Vec<String> = vec![];
+    let mut later: Vec<String> = vec![];
     let mut stamps = HashMap::new();
     let mut purge = false;
     for &(_, id) in held {
@@ -556,28 +617,15 @@ fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool, def
             && let Some(queue) = &mut s.link_read_queue
         {
             queue.insert(f.path);
+        } else if background {
+            later.push(f.path);
         } else {
             stamps.extend(now.into_iter().filter_map(|(p, stamp)| Some((p, stamp?))));
             links.push(f.path);
         }
     }
     if !links.is_empty() {
-        let was = s.project.clone();
-        crate::footage_reload::reread(s, &links, &stamps, false)?;
-        // Another size or length now: the pictures kept are of the old file.
-        for item in s.project.items.values() {
-            if let ItemKind::Footage(f) = &item.kind
-                && links.contains(&f.path)
-                && let Some(ItemKind::Footage(old)) = was.item(item.id).map(|it| &it.kind)
-                && old != f
-            {
-                s.forget_decoded(old);
-                purge = true;
-            }
-        }
-        // read now: the watcher leaves them alone until they change again
-        let read: Vec<_> = stamps.into_iter().filter(|(p, stamp)| s.probed_stamp(p) == Some(*stamp)).collect();
-        s.footage_stamps.extend(read);
+        purge |= crate::footage_reload::reread_held(s, &links, &stamps, None)?;
     }
     if purge {
         s.events.push(crate::Event::PurgeCaches);
@@ -585,7 +633,7 @@ fn refresh_held(s: &mut Session, held: &[(usize, ItemId)], background: bool, def
     if !missing.is_empty() {
         crate::footage_check::start(s, Some(missing), !background)?;
     }
-    Ok(())
+    Ok((!later.is_empty()).then(|| crate::footage_reload::HeldReads::new(s, &later)))
 }
 
 /// Everything probing a file needs, apart from the session (it can run on a background thread).
@@ -707,7 +755,8 @@ impl Prober {
 /// The first part of an import: read the parameters, note the files as recent footage, and
 /// import layered files (Photoshop, PDF, Illustrator, EPS) as compositions when `importAs` (or,
 /// for dropped files, Default Drag Import As) asks for that. The other files are left to probe.
-fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
+/// `background`: the caller runs a job, which also reads the held files that need it.
+fn prepare_import(s: &mut Session, p: &Value, background: bool) -> Result<PendingImport> {
     let paths: Vec<String> = match p.get("paths").or(p.get("path")) {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         Some(Value::String(x)) => vec![x.clone()],
@@ -845,7 +894,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         let mut kept = 0_usize;
         sources.retain(|src| match index.find(src, page) {
             Some(item) => {
-                already.push(json!({"path": src.path(), "item": item.0, "folder": s.project.item(item).and_then(|it| it.parent).map(|f| f.0)}));
+                already.push(held_row(s, src, item));
                 held.push((kept, item));
                 false
             }
@@ -856,7 +905,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         });
     }
     // (`deferLinks`: Media Browser and Import Recent, which import before they return)
-    refresh_held(s, &held, b_p(p, "background").unwrap_or(false), b_p(p, "deferLinks").unwrap_or(false))?;
+    let reread = refresh_held(s, &held, background, b_p(p, "deferLinks").unwrap_or(false))?;
     let prober = Prober {
         importer: s.importer.clone(),
         services: s.services.clone(),
@@ -867,15 +916,17 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         page,
         psd_layer: p.get("layer").cloned(),
     };
-    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already, held })
+    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already, held, reread })
 }
 
 /// The last part of an import: add the probed files to the project (one undo step) and select
 /// everything the import made, so the Project panel shows it.
-fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result::Result<Probed, String>>) -> Result<Value> {
+fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<Option<std::result::Result<Probed, String>>>) -> Result<Value> {
     let PendingImport { comps, mut items, mut errors, mut warnings, projects, already, held, .. } = pending;
     let mut found = vec![];
     for (k, r) in probed.into_iter().enumerate() {
+        // (`None`: held since it was picked, see [`skip_landed`])
+        let Some(r) = r else { continue };
         match r {
             Ok(f) => {
                 warnings.extend(f.warning.clone());
@@ -1282,7 +1333,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Import"],
             Some("Cmd+I"),
-            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
+            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}; with skipImported the job also reads the held files that changed or were not read since the project opened, and a file another import added meanwhile counts as held), skipImported?: bool (leave out files the project holds already as footage; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
             always,
             import_cmd
         ),

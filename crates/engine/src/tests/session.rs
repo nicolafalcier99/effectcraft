@@ -1576,3 +1576,87 @@ fn a_history_jump_between_comps_with_one_id_gives_each_its_3d_views() {
     assert_eq!(s.state.views3d.get(&a), Some(&b_views), "B has its own views again");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Reads files while `open` is set, as a movie as long as `seconds` says. A read while it is shut
+/// waits (5 s at most, so an import that waits for one fails its test instead of hanging it).
+struct Shutter {
+    open: std::sync::atomic::AtomicBool,
+    seconds: std::sync::atomic::AtomicU32,
+}
+
+impl Shutter {
+    fn new(open: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { open: open.into(), seconds: 10.into() })
+    }
+}
+
+impl crate::Importer for Shutter {
+    fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+        use std::sync::atomic::Ordering;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.open.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let duration = effectcraft_time::Tick::from_seconds_f64(f64::from(self.seconds.load(Ordering::SeqCst)));
+        let kind = effectcraft_project::FootageKind::Video;
+        Ok(effectcraft_project::Footage { path: path.into(), kind, width: 64, height: 32, has_video: true, duration, ..Default::default() })
+    }
+}
+
+/// A project just opened has probed nothing, so every held file picked again needs a look: a
+/// background import leaves it to its job, not to the thread that asked.
+#[test]
+fn a_background_import_reads_held_files_in_its_job() {
+    use effectcraft_project::{ItemId, ItemKind};
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.mp4");
+    std::fs::write(&file, b"").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let project = dir.path().join("p.ecproj");
+    let movie = Shutter::new(true);
+    let mut s = Session { importer: Some(movie.clone()), ..Default::default() };
+    let held = ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    s.execute("file.saveAs", json!({"path": project})).unwrap();
+    s.execute("file.open", json!({"path": project})).unwrap();
+    let length = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => f.duration.seconds(),
+        _ => panic!("footage"),
+    };
+    // rendered anew while the project was closed
+    movie.seconds.store(20, Ordering::SeqCst);
+    movie.open.store(false, Ordering::SeqCst);
+    let undo = s.history.undo.len();
+
+    let r = s.execute("file.import", json!({"paths": [&path], "skipImported": true, "background": true})).unwrap();
+    assert!(r["job"].is_string(), "not read before the answer: {r}");
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(length(&s), 10.0);
+
+    movie.open.store(true, Ordering::SeqCst);
+    s.wait_jobs();
+    assert_eq!(length(&s), 20.0, "read by the job");
+    assert_eq!(s.history.undo.len(), undo, "no undo step");
+    assert!(!s.is_dirty(), "only the disk changed");
+    let rec = s.job_log.last().unwrap();
+    assert_eq!(rec.status, "done");
+    assert!(rec.message.contains("already in the project"), "{}", rec.message);
+}
+
+/// The same file dropped again while its first import is still being read is held by the time the
+/// second one lands: with `skipImported` it makes no second item.
+#[test]
+fn a_file_dropped_again_while_it_is_read_is_imported_once() {
+    use effectcraft_project::ItemKind;
+    use std::sync::atomic::Ordering;
+    let gate = Shutter::new(false);
+    let mut s = Session { importer: Some(gate.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 4})).unwrap();
+    let pick = json!({"paths": ["/drop/a.mp4"], "background": true, "skipImported": true, "addToComp": true});
+    s.execute("file.import", pick.clone()).unwrap();
+    s.execute("file.import", pick).unwrap();
+    gate.open.store(true, Ordering::SeqCst);
+    s.wait_jobs();
+    assert_eq!(s.project.items.values().filter(|i| matches!(i.kind, ItemKind::Footage(_))).count(), 1);
+    assert_eq!(s.active_comp().unwrap().layers.len(), 2, "both drops made their layer");
+}
