@@ -204,6 +204,44 @@ fn a_ring_seen_at_a_slant_turns_the_layer_as_far_as_the_pointer_goes_along_it() 
     }
 }
 
+/// On a ring seen nearly edge-on the drag along it passes close to the anchor point on screen,
+/// but not through the ring's middle: with X Rotation 80° a drag along the Z ring from its 40° to
+/// its 140° point turns Rotation by all of those 100°.
+#[test]
+fn a_steeply_slanted_ring_keeps_up_where_it_runs_close_to_the_anchor_point() {
+    for view in ["view.3d.front", "view.3d.back"] {
+        let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+        h.state_mut().session.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 80.0})).unwrap();
+        h.state_mut().session.execute(view, json!({})).unwrap();
+        settle(&mut h);
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let (ex, ey) = (centre(&h, &format!("viewer.handle.{solid}.5")) - a, centre(&h, &format!("viewer.handle.{solid}.6")) - a);
+        let q = centre(&h, &format!("viewer.gizmo.{solid}.ring.z")) - a;
+        let det = ex.x * ey.y - ex.y * ey.x;
+        let k = egui::vec2((q.x * ey.y - q.y * ey.x) / det, (ex.x * q.y - ex.y * q.x) / det).length();
+        let along: Vec<Pos2> = (0..=10u8)
+            .map(|i| {
+                let (s, c) = (40.0 + 10.0 * f32::from(i)).to_radians().sin_cos();
+                a + (ex * c + ey * s) * k
+            })
+            .collect();
+        h.event(egui::Event::PointerMoved(along[0]));
+        h.step();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(button(along[0], true));
+        for p in &along {
+            h.event(egui::Event::PointerMoved(*p));
+            h.step();
+        }
+        h.event(button(along[10], false));
+        settle(&mut h);
+        let (x, y, z) = (rot(&mut h, solid, "rotationX"), rot(&mut h, solid, "rotationY"), rot(&mut h, solid, "rotation"));
+        assert!(x == 80.0 && y == 0.0, "{view}: the Z ring took the press: {x} {y} {z}");
+        assert!((z - 100.0).abs() < 2.0, "{view}: the pointer went 100° along the ring, the layer {z}°");
+    }
+}
+
 /// A parent whose source has pixels twice as wide as the comp's hands that stretch on to no child:
 /// the child's ring is a circle from the front, and the layer turns as far as the pointer goes round
 /// it. Breaks if the ring takes the parent's own stretched world matrix.

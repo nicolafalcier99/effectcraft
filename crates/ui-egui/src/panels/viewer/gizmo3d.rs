@@ -438,6 +438,18 @@ fn plane_angle(plane: &[[f64; 3]; 3], p: [f64; 2]) -> f64 {
     if w > 0.0 { b.atan2(a).to_degrees() } else { f64::NAN }
 }
 
+/// Whether the pointer's step from screen point `from` to `to` goes into or through the middle of
+/// the ring of plane `plane`: its inner [`ARROW_FREE`] share, measured in the ring's own plane
+/// (where its radius is 1), not on screen, where a ring seen at a steep slant runs that close to
+/// the anchor point itself. Not for a step from or to beyond the plane's horizon.
+fn crosses_middle(plane: &[[f64; 3]; 3], from: Pos2, to: Pos2) -> bool {
+    let on_plane = |p: Pos2| {
+        let [a, b, w] = plane.map(|r| r[0] * p.x as f64 + r[1] * p.y as f64 + r[2]);
+        (w > 0.0).then(|| Pos2::new((a / w) as f32, (b / w) as f32))
+    };
+    on_plane(from).zip(on_plane(to)).is_some_and(|(p, q)| segment_distance(Pos2::ZERO, [p, q]) < ARROW_FREE)
+}
+
 /// [`plane_angle`] of screen point `p`.
 fn plane_angle_at(plane: &[[f64; 3]; 3], p: Pos2) -> f64 {
     plane_angle(plane, [p.x as f64, p.y as f64])
@@ -611,17 +623,15 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
     let layer = LayerId(*ids.first()?);
     let rest = ids.iter().skip(1).map(|id| LayerId(*id)).zip(others);
     Some(match &part.kind {
-        PartKind::Ring { pivot, plane, free, .. } => Gesture::RotateAxis {
+        PartKind::Ring { plane, .. } => Gesture::RotateAxis {
             layer,
             axis: part.axis,
-            pivot: *pivot,
             last: press,
             last_angle: plane_angle_at(plane, press),
             turned: 0.0,
             start: turned_from(l),
             others: rest.map(|(id, o)| (id, turned_from(o), signs.get(&o.id).copied().unwrap_or(1.0))).collect(),
             plane: *plane,
-            free: *free,
         },
         PartKind::Scale { dir, .. } => Gesture::ScaleAxis {
             layer,
@@ -646,13 +656,11 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
 /// to where no point of the ring's plane in front of the camera shows adds nothing either
 /// ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, pivot, last, last_angle, turned, start, others, plane, free } = g else { return };
+    let Gesture::RotateAxis { layer, axis, last, last_angle, turned, start, others, plane } = g else { return };
     let angle = plane_angle_at(&plane, pos);
-    let middle = segment_distance(pivot, [last, pos]) < free;
+    let middle = crosses_middle(&plane, last, pos);
     let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
-    ui.data_mut(|d| {
-        d.insert_temp(gid, Gesture::RotateAxis { layer, axis, pivot, last: pos, last_angle: angle, turned, start, others: others.clone(), plane, free })
-    });
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: pos, last_angle: angle, turned, start, others: others.clone(), plane }));
     if middle {
         return;
     }

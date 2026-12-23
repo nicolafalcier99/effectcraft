@@ -89,8 +89,6 @@ pub(super) enum Gesture {
     RotateAxis {
         layer: LayerId,
         axis: usize,
-        /// The anchor point on screen as the drag began.
-        pivot: Pos2,
         /// The pointer on the last frame (screen points).
         last: Pos2,
         /// The pointer's angle about the anchor point in the ring's plane on the last frame
@@ -106,9 +104,6 @@ pub(super) enum Gesture {
         /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a screen point to
         /// the point of the plane it shows, whose angle round the anchor point is the Rotation's.
         plane: [[f64; 3]; 3],
-        /// The ring's middle round `pivot` (points), where the pointer's angle means nothing: the
-        /// turn waits while the pointer is there.
-        free: f32,
     },
     /// A scale handle of the 3D gizmo (`gizmo3d`): scales axis `axis` of `layer` (Shift: all
     /// three) by 1 + the pointer's travel along `dir`, the handle's unit direction on screen, / 72
