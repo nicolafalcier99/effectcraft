@@ -402,10 +402,34 @@ impl Session {
     /// is no more (its id can be given to a new camera). A preset not moved in its view shows its
     /// angle as the settings have it now.
     fn check_restored_views(&mut self) {
-        commands::view_presets::drop_missing_presets(self);
+        // Only a session with a settings store knows that a preset is gone. One without it (the
+        // command line, an agent) holds no presets at all, and saving the project must keep the
+        // panes, moved angles and locks that name one.
+        if self.config.is_some() {
+            commands::view_presets::drop_missing_presets(self);
+        }
         let project = self.project.clone();
         self.retain_camera_picks_in(&project);
         commands::view_presets::fit_bases_to_comps(self);
+    }
+
+    /// Whether an orbit of view `v` of comp `comp` leaves that view alone and turns the pane into
+    /// its Custom view: a fixed view, or any flat one (a preset saved from such a view). The
+    /// camera commands and the viewer both ask this, so that a locked Custom view is never
+    /// written over. (The Active Camera view starts a Custom view from its camera instead.)
+    pub fn orbit_replaces_view(&self, comp: ItemId, v: effectcraft_render::three_d::View3D) -> bool {
+        use effectcraft_render::three_d::View3D;
+        if v == View3D::ActiveCamera {
+            return false;
+        }
+        v.is_fixed()
+            || self.project.comp(comp).is_some_and(|c| {
+                let (w, h) = (c.width as f64, c.height as f64);
+                match self.state.views3d.get(&comp) {
+                    Some(views) => views.cam(v, w, h).ortho,
+                    None => effectcraft_render::three_d::Views3D::default().cam(v, w, h).ortho,
+                }
+            })
     }
 
     /// The 3D view camera of a comp's viewer (None = the active camera). A picked camera layer is

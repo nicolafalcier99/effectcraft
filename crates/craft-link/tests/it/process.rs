@@ -216,21 +216,30 @@ fn the_helper_is_started_again_after_shutdown() {
 /// nothing to look at.)
 #[cfg(unix)]
 mod on_unix {
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Once;
     use std::time::{Duration, Instant};
 
+    use craft_link::App;
+    use craft_link::client::{shared, shutdown_all};
+    use craft_link::locate::{env_var, set_override};
+
     use super::{Scratch, TARGET, client_for, fake_helper, note_once, open_target};
 
     static NO_PS: Once = Once::new();
 
+    /// Set only in the child run of [`shutting_all_down_ends_a_busy_helper_and_starts_no_other`]:
+    /// the helper copy that run was started with.
+    const CHILD_HELPER: &str = "CRAFT_LINK_TEST_CHILD_HELPER";
+
     /// The helper under a path of this test's own.
     fn own_copy(helper: &Path, scratch: &Scratch) -> PathBuf {
         let own = scratch.dir.join("fake_helper_of_this_test");
-        if std::fs::hard_link(helper, &own).is_err() {
-            std::fs::copy(helper, &own).unwrap();
-        }
+        // A copy, not a hard link: linking the helper while other tests start it has macOS kill
+        // some of those starts (SIGKILL before the helper answers).
+        std::fs::copy(helper, &own).unwrap();
         own
     }
 
@@ -288,6 +297,71 @@ mod on_unix {
         let second = running(&own).unwrap();
         assert_eq!(second.len(), 1, "one client runs one helper: {second:?}");
         assert_ne!(second, first, "a new process answers");
+    }
+
+    /// What the application does when it quits, with a helper that hangs on a request. (The only
+    /// test here that uses the shared clients: `shutdown_all` retires them for the whole process.)
+    #[test]
+    fn shutting_all_down_ends_a_busy_helper_and_starts_no_other() {
+        let Some(helper) = fake_helper() else { return };
+        // The environment variable wins over the override: never start what it names. Where it
+        // names anything but this test's helper, this test runs again in a process of its own
+        // where it does.
+        let variable = env_var(App::Effectcraft);
+        let named = std::env::var_os(variable);
+        let of_parent = std::env::var_os(CHILD_HELPER);
+        if named.is_some() && named != of_parent {
+            let scratch = Scratch::new("exit-named");
+            run_again_with(variable, &own_copy(&helper, &scratch));
+            return;
+        }
+        let scratch = Scratch::new("exit");
+        let project = scratch.project("a project");
+        let own = match named {
+            Some(own) => PathBuf::from(own),
+            None => own_copy(&helper, &scratch),
+        };
+        // Held to the end: a client looks for its helper again at every start, and without the
+        // override it would start an application installed on this computer.
+        set_override(App::Effectcraft, Some(own.clone()));
+        let client = shared(App::Effectcraft).unwrap();
+        open_target(&client, &project);
+        let Some(live) = running(&own) else { return };
+        assert_eq!(live.len(), 1, "one client runs one helper: {live:?}");
+        // Stopped, the helper takes the request and never answers it.
+        let stopped = Command::new("kill").arg("-STOP").arg(live[0].to_string()).status().unwrap();
+        assert!(stopped.success(), "could not stop the helper");
+        let asking = {
+            let (client, project) = (client.clone(), project.clone());
+            std::thread::spawn(move || client.frame(&project, TARGET, 0, 0, false))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let quitting = Instant::now();
+        shutdown_all();
+        // Far below the time a request may take.
+        assert!(quitting.elapsed() < Duration::from_secs(20), "quitting waited for the request");
+        assert!(asking.join().unwrap().is_err(), "the request cannot have been answered");
+        assert!(ended(&own), "the busy helper outlived the shutdown");
+        assert!(client.hello().is_err(), "a request after the shutdown started a helper again");
+        assert!(running(&own).is_none_or(|pids| pids.is_empty()), "a helper is running after the shutdown");
+        set_override(App::Effectcraft, None);
+    }
+
+    /// Runs the shutdown test in a child of this test binary, with `variable` naming `own`.
+    fn run_again_with(variable: &str, own: &Path) {
+        // The test's name as the harness knows it: the module path without the crate.
+        let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+        let test = format!("{module}::shutting_all_down_ends_a_busy_helper_and_starts_no_other");
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture"])
+            .env(variable, own)
+            .env(CHILD_HELPER, own)
+            .output()
+            .unwrap();
+        // What the child said on standard error (a skip note) is not to be lost.
+        let _ = std::io::stderr().write_all(&out.stderr);
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && report.contains("1 passed"), "{test} in a process of its own: {report}");
     }
 
     #[test]

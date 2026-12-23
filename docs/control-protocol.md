@@ -259,7 +259,7 @@ with 3D layers makes it the active pane), its `viewer.pane.<pos>.view` (the view
 `viewer.view.<n>.type` with `n` = position + 1),
 `viewer.pane.<pos>.lock`, `viewer.pane.<pos>.save|saveAs` (a preset whose angle changed, a view turned
 free of its preset), `viewer.pane.<pos>.anchor.<layer>` and
-`viewer.pane.<pos>.gizmo.<layer>.<x|y|z>` (the selected layers' controls a side pane shows). The view menu
+`viewer.pane.<pos>.gizmo.<layer>.<x|y|z>` (the selected layers' controls a side pane shows; none for a layer whose mask or shape path is being edited). The view menu
 registers `<menu>.item.<view id>`, `<menu>.item.camera<layer>`, `<menu>.item.preset<id>`, `<menu>.flat`,
 `<menu>.presets` and `<menu>.saveAs`, where `<menu>` is `viewer.pane.<pos>.menu` in a pane and
 `viewer.view3d` in the bottom bar. The active pane's gizmo adds `viewer.gizmo.<layer>.ring.<x|y|z>` and

@@ -146,7 +146,7 @@ fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
         _ => s.prefs.recent_footage.first().cloned().ok_or_else(|| bad("file.importRecent", "no recent footage"))?,
     };
-    let mut q = json!({"paths": [path]});
+    let mut q = json!({"paths": [path], "deferLinks": true});
     if let Some(skip) = p.get("skipImported") {
         q["skipImported"] = skip.clone();
     }

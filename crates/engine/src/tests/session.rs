@@ -365,6 +365,148 @@ fn skip_imported_refreshes_the_held_file_picked_again() {
     assert_eq!(s.history.undo.len(), undo, "no undo step");
 }
 
+/// A held file rendered anew says its new length when picked again, with no undo step; one whose
+/// stamp is the one last seen is left alone, the previews of all compositions kept.
+#[test]
+fn skip_imported_reads_a_changed_held_file_again_and_leaves_an_unchanged_one() {
+    use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
+    use effectcraft_time::Tick;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// A movie as long as it says now.
+    struct Movie(AtomicU32);
+    impl crate::Importer for Movie {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            let duration = Tick::from_seconds_f64(f64::from(self.0.load(Ordering::Relaxed)));
+            Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 64, height: 32, has_video: true, duration, ..Default::default() })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.mp4");
+    std::fs::write(&file, b"").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let movie = std::sync::Arc::new(Movie(AtomicU32::new(10)));
+    let mut s = Session { importer: Some(movie.clone()), ..Default::default() };
+    let held = ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    let length = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => f.duration,
+        _ => panic!("footage"),
+    };
+    let again = |s: &mut Session| {
+        s.drain_events();
+        s.execute("file.import", json!({"paths": [&path], "skipImported": true})).unwrap();
+        s.drain_events().contains(&crate::Event::PurgeCaches)
+    };
+    let undo = s.history.undo.len();
+    // rendered anew: another length in another file
+    std::fs::write(&file, b"anew").unwrap();
+    movie.0.store(20, Ordering::Relaxed);
+    assert!(again(&mut s), "not the file that was read");
+    assert_eq!(length(&s), Tick::from_seconds_f64(20.0));
+    assert_eq!(s.history.undo.len(), undo, "no undo step");
+    assert!(!again(&mut s), "unchanged since it was read");
+
+    // The watcher's first look at a new render (soon after a project opens) only remembers it: the
+    // item was never read at that stamp.
+    std::fs::write(&file, b"rendered again").unwrap();
+    movie.0.store(30, Ordering::Relaxed);
+    s.footage_stamps.clear();
+    let stamp = s.services.stamp(&path);
+    crate::footage_reload::apply_stamps(&mut s, vec![(path.clone(), stamp)]).unwrap();
+    assert_eq!(length(&s), Tick::from_seconds_f64(20.0), "the premise: only remembered");
+    assert!(again(&mut s), "read again");
+    assert_eq!(length(&s), Tick::from_seconds_f64(30.0));
+}
+
+/// A held data file that changed gives its new text, picked again or with Reload Footage, though
+/// the media importer cannot read data files.
+#[test]
+fn a_changed_data_file_is_read_again() {
+    use effectcraft_project::{Footage, ItemId, ItemKind};
+    struct NoData;
+    impl crate::Importer for NoData {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Err(format!("unsupported: {path}"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.csv");
+    std::fs::write(&file, "a\n1\n").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let mut s = Session { importer: Some(std::sync::Arc::new(NoData)), ..Default::default() };
+    let held = ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    let read = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => (f.data.clone().unwrap_or_default(), f.missing),
+        _ => panic!("footage"),
+    };
+
+    std::fs::write(&file, "a\n22\n").unwrap();
+    s.execute("file.import", json!({"paths": [&path], "skipImported": true})).unwrap();
+    assert_eq!(read(&s), ("a\n22\n".into(), false));
+
+    std::fs::write(&file, "a\n333\n").unwrap();
+    s.execute("file.reloadFootage", json!({"items": [held.0]})).unwrap();
+    assert_eq!(read(&s), ("a\n333\n".into(), false));
+}
+
+/// Reading a link file asks the other application and can take minutes: an import in the window
+/// (`background`) leaves a held one to the window's worker.
+#[test]
+fn a_held_link_file_picked_again_is_left_to_the_windows_worker() {
+    use effectcraft_project::{Footage, FootageKind};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    #[derive(Default)]
+    struct Links(AtomicU32);
+    impl crate::Importer for Links {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cut.craftlink");
+    std::fs::write(&file, b"{}").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let links = std::sync::Arc::new(Links::default());
+    let mut s = Session { importer: Some(links.clone()), ..Default::default() };
+    s.execute("file.import", json!({"paths": [&path]})).unwrap();
+    std::fs::write(&file, b"{ }").unwrap();
+    let probes = links.0.load(Ordering::Relaxed);
+    let pick = json!({"paths": [&path], "skipImported": true, "background": true});
+
+    s.link_read_queue = Some(Default::default());
+    s.execute("file.import", pick).unwrap();
+    assert_eq!(links.0.load(Ordering::Relaxed), probes, "not read on this thread");
+    assert!(s.link_read_queue.as_ref().is_some_and(|q| q.contains(&path)));
+
+    // Media Browser and Import Recent import before they return, and leave it to the window too
+    for (command, params) in
+        [("mediaBrowser.import", json!({"paths": [&path], "skipImported": true})), ("file.importRecent", json!({"path": &path, "skipImported": true}))]
+    {
+        s.link_read_queue = Some(Default::default());
+        s.execute(command, params).unwrap();
+        assert_eq!(links.0.load(Ordering::Relaxed), probes, "{command}: not read on this thread");
+        assert!(s.link_read_queue.as_ref().is_some_and(|q| q.contains(&path)), "{command}");
+    }
+
+    // without `background` (command line, agents) the answer has it read
+    s.execute("file.import", json!({"paths": [&path], "skipImported": true})).unwrap();
+    assert!(links.0.load(Ordering::Relaxed) > probes);
+}
+
+/// A file name with an accent is one file in either spelling.
+#[cfg(target_os = "macos")]
+#[test]
+fn skip_imported_knows_a_held_file_in_the_other_spelling_of_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let composed = dir.path().join("caf\u{e9}.png");
+    let decomposed = dir.path().join("cafe\u{301}.png");
+    std::fs::write(&composed, b"").unwrap();
+    let mut s = stills();
+    s.execute("file.import", json!({"paths": [composed.to_str().unwrap()]})).unwrap();
+    let r = s.execute("file.import", json!({"paths": [decomposed.to_str().unwrap()], "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
 /// Import Recent Footage takes `skipImported` as `file.import` does.
 #[test]
 fn import_recent_footage_can_leave_out_a_held_file() {
@@ -1433,4 +1575,88 @@ fn a_history_jump_between_comps_with_one_id_gives_each_its_3d_views() {
     assert!(s.goto_history(&b_state));
     assert_eq!(s.state.views3d.get(&a), Some(&b_views), "B has its own views again");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Reads files while `open` is set, as a movie as long as `seconds` says. A read while it is shut
+/// waits (5 s at most, so an import that waits for one fails its test instead of hanging it).
+struct Shutter {
+    open: std::sync::atomic::AtomicBool,
+    seconds: std::sync::atomic::AtomicU32,
+}
+
+impl Shutter {
+    fn new(open: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { open: open.into(), seconds: 10.into() })
+    }
+}
+
+impl crate::Importer for Shutter {
+    fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+        use std::sync::atomic::Ordering;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.open.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let duration = effectcraft_time::Tick::from_seconds_f64(f64::from(self.seconds.load(Ordering::SeqCst)));
+        let kind = effectcraft_project::FootageKind::Video;
+        Ok(effectcraft_project::Footage { path: path.into(), kind, width: 64, height: 32, has_video: true, duration, ..Default::default() })
+    }
+}
+
+/// A project just opened has probed nothing, so every held file picked again needs a look: a
+/// background import leaves it to its job, not to the thread that asked.
+#[test]
+fn a_background_import_reads_held_files_in_its_job() {
+    use effectcraft_project::{ItemId, ItemKind};
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.mp4");
+    std::fs::write(&file, b"").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let project = dir.path().join("p.ecproj");
+    let movie = Shutter::new(true);
+    let mut s = Session { importer: Some(movie.clone()), ..Default::default() };
+    let held = ItemId(s.execute("file.import", json!({"paths": [&path]})).unwrap()["items"][0].as_u64().unwrap());
+    s.execute("file.saveAs", json!({"path": project})).unwrap();
+    s.execute("file.open", json!({"path": project})).unwrap();
+    let length = |s: &Session| match s.project.item(held).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => f.duration.seconds(),
+        _ => panic!("footage"),
+    };
+    // rendered anew while the project was closed
+    movie.seconds.store(20, Ordering::SeqCst);
+    movie.open.store(false, Ordering::SeqCst);
+    let undo = s.history.undo.len();
+
+    let r = s.execute("file.import", json!({"paths": [&path], "skipImported": true, "background": true})).unwrap();
+    assert!(r["job"].is_string(), "not read before the answer: {r}");
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(length(&s), 10.0);
+
+    movie.open.store(true, Ordering::SeqCst);
+    s.wait_jobs();
+    assert_eq!(length(&s), 20.0, "read by the job");
+    assert_eq!(s.history.undo.len(), undo, "no undo step");
+    assert!(!s.is_dirty(), "only the disk changed");
+    let rec = s.job_log.last().unwrap();
+    assert_eq!(rec.status, "done");
+    assert!(rec.message.contains("already in the project"), "{}", rec.message);
+}
+
+/// The same file dropped again while its first import is still being read is held by the time the
+/// second one lands: with `skipImported` it makes no second item.
+#[test]
+fn a_file_dropped_again_while_it_is_read_is_imported_once() {
+    use effectcraft_project::ItemKind;
+    use std::sync::atomic::Ordering;
+    let gate = Shutter::new(false);
+    let mut s = Session { importer: Some(gate.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 4})).unwrap();
+    let pick = json!({"paths": ["/drop/a.mp4"], "background": true, "skipImported": true, "addToComp": true});
+    s.execute("file.import", pick.clone()).unwrap();
+    s.execute("file.import", pick).unwrap();
+    gate.open.store(true, Ordering::SeqCst);
+    s.wait_jobs();
+    assert_eq!(s.project.items.values().filter(|i| matches!(i.kind, ItemKind::Footage(_))).count(), 1);
+    assert_eq!(s.active_comp().unwrap().layers.len(), 2, "both drops made their layer");
 }

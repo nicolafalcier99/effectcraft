@@ -555,7 +555,9 @@ fn an_opened_project_shows_presets_as_the_settings_have_them() {
     let want = crate::cmd::view_presets::preset_cam(&changed[0], 640.0, 360.0);
     assert!(same_cam(&vs(&s2).cam(v, 640.0, 360.0), &want), "before any edit");
 
-    let mut s3 = Session::default();
+    // With a settings store the session knows the preset is gone.
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s3 = Session { config: Some(store), ..Default::default() };
     s3.execute("file.open", json!({"path": path})).unwrap();
     let back = vs(&s3);
     assert_eq!(back.current, View3D::Default);
@@ -608,4 +610,202 @@ fn last_view_copies_another_panes_custom_view() {
     assert!(matches!(views.current, View3D::Scratch(_)));
     assert_ne!(views.current, first);
     assert!(same_cam(&views.cam(views.current, 640.0, 360.0), &cam));
+}
+
+/// A session without a settings store (the command line, an agent) holds no presets. Opening and
+/// saving a project there keeps the preset pane, its moved angle and its lock, so they are there
+/// again where the presets are.
+#[test]
+fn a_save_without_a_settings_store_keeps_the_preset_panes() {
+    use crate::config::MemoryConfig;
+    let (dir, path) = temp_project("preset-no-store");
+    let (mut s, id) = hero(640, 360);
+    let v = View3D::Preset(id);
+    s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    s.execute("view.lock", json!({"value": true})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let left = vs(&s);
+
+    let mut agent = Session::default();
+    agent.execute("file.open", json!({"path": path})).unwrap();
+    // A preset the agent saves takes no id the project's views name: that would put its angle
+    // on their view and drop the move.
+    let own = agent.execute("view.savePreset", json!({"name": "Agent"})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_ne!(own, id);
+    agent.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut back = Session { config: Some(std::sync::Arc::new(MemoryConfig::default())), ..Default::default() };
+    back.prefs.three_d.view_presets = s.prefs.three_d.view_presets.clone();
+    back.execute("file.open", json!({"path": path})).unwrap();
+    let views = vs(&back);
+    assert_eq!(views.current, v, "the pane is on the preset");
+    assert!(views.is_locked(v) && views.is_changed(v), "locked and moved as it was left");
+    assert!(same_cam(&views.cam(v, 640.0, 360.0), &left.cam(v, 640.0, 360.0)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Switch to Last 3D View does not copy another pane's Custom view over this pane's own locked one.
+#[test]
+fn last_view_leaves_a_locked_custom_view_as_it_is() {
+    let mut s = session(640, 360);
+    s.execute("view.activatePane", json!({"position": 3})).unwrap();
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": -40.0})).unwrap();
+    s.execute("view.lock", json!({"value": true})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.execute("view.activatePane", json!({"position": 0})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    s.execute("view.3d.front", json!({})).unwrap();
+    s.execute("view.activatePane", json!({"position": 3})).unwrap();
+    let before = vs(&s);
+    let error = s.execute("view.3d.last", json!({})).unwrap_err().to_string();
+    assert!(error.contains("locked"), "{error}");
+    assert_eq!(vs(&s), before, "the cameras and the current view stay");
+}
+
+/// Two running copies of the app share one settings file: each preset command works on what the
+/// other saved, and a project opened in the copy that started earlier keeps its preset panes.
+#[test]
+fn two_running_copies_keep_each_others_presets() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use crate::prefs::PREFS_FILE;
+    let (dir, path) = temp_project("preset-two-copies");
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let copy = || {
+        let mut s = session(640, 360);
+        s.config = Some(store.clone());
+        s
+    };
+    let names = |s: &mut Session| {
+        let list = s.execute("view.presets", json!({})).unwrap();
+        list.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let save = |s: &mut Session, name: &str| s.execute("view.savePreset", json!({"name": name})).unwrap()["id"].as_u64().unwrap() as u32;
+    let (mut a, mut b) = (copy(), copy());
+
+    b.execute("layer.newSolid", json!({"color": "#ff0000", "width": 50, "height": 50})).unwrap();
+    b.execute("view.3d.default", json!({})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let hero = save(&mut b, "Hero");
+    let v = View3D::Preset(hero);
+    b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    b.execute("view.lock", json!({"value": true})).unwrap();
+    b.execute("file.saveAs", json!({"path": path})).unwrap();
+    let left = vs(&b);
+
+    a.execute("view.3d.front", json!({})).unwrap();
+    let side = save(&mut a, "Side");
+    assert_ne!(side, hero);
+    assert_eq!(names(&mut a), ["Hero", "Side"]);
+    a.execute("file.open", json!({"path": path})).unwrap();
+    let views = vs(&a);
+    assert_eq!(views.current, v, "the pane is on the preset");
+    assert!(views.is_locked(v) && views.is_changed(v), "locked and moved as it was left");
+    assert!(same_cam(&views.cam(v, 640.0, 360.0), &left.cam(v, 640.0, 360.0)));
+
+    let plan = save(&mut b, "Plan");
+    // Panes of B on a preset A is about to delete, and on one A is about to replace.
+    b.execute("view.applyPreset", json!({"id": side, "position": 1})).unwrap();
+    b.execute("view.applyPreset", json!({"id": plan, "position": 2})).unwrap();
+    let old = vs(&b).cam(View3D::Preset(plan), 640.0, 360.0);
+    a.execute("view.deletePreset", json!({"id": side})).unwrap();
+    a.execute("view.3d.top", json!({})).unwrap();
+    a.execute("view.savePreset", json!({"name": "Plan", "replace": true})).unwrap();
+    assert_eq!(names(&mut b), ["Hero", "Plan"], "the delete leaves the other copy's new preset");
+    let views = vs(&b);
+    assert_eq!(views.view_at(1), View3D::Default, "the pane of the deleted preset");
+    assert!(!views.bases.contains_key(&View3D::Preset(side)));
+    assert_eq!(views.view_at(2), View3D::Preset(plan));
+    let new = views.cam(View3D::Preset(plan), 640.0, 360.0);
+    let saved = b.prefs.three_d.view_presets.iter().find(|p| p.id == plan).unwrap();
+    assert!(!same_cam(&new, &old), "the angle A saved, without a project edit");
+    assert!(same_cam(&new, &crate::cmd::view_presets::preset_cam(saved, 640.0, 360.0)));
+
+    // Any other save of the settings leaves what the other copy saved since.
+    save(&mut b, "Top");
+    a.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(names(&mut b), ["Hero", "Plan", "Top"]);
+    // A preset list set by name is the new list.
+    a.execute("prefs.set", json!({"key": "threeD.viewPresets", "value": []})).unwrap();
+    assert!(names(&mut b).is_empty());
+    save(&mut b, "Hero");
+    save(&mut b, "Plan");
+
+    // A damaged settings file empties nothing.
+    assert_eq!(names(&mut a), ["Hero", "Plan"]);
+    store.write(PREFS_FILE, "{").unwrap();
+    assert_eq!(names(&mut a), ["Hero", "Plan"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two copies on one settings file. Copy B shows the preset "Hero" in its active pane and has
+/// moved that view; copy A, which also saved "Side", then deletes "Hero". Returns both, Hero's id
+/// and B's moved camera.
+fn moved_then_deleted_elsewhere() -> (Session, Session, u32, effectcraft_render::three_d::camera::ViewCam) {
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let (mut a, mut b) = (session(640, 360), session(640, 360));
+    a.config = Some(store.clone());
+    b.config = Some(store);
+    b.execute("view.3d.default", json!({})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let hero = b.execute("view.savePreset", json!({"name": "Hero"})).unwrap()["id"].as_u64().unwrap() as u32;
+    b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+    assert!(vs(&b).is_changed(View3D::Preset(hero)));
+    let moved = vs(&b).cam(View3D::Preset(hero), 640.0, 360.0);
+    a.execute("view.savePreset", json!({"name": "Side"})).unwrap();
+    a.execute("view.deletePreset", json!({"id": hero})).unwrap();
+    (a, b, hero, moved)
+}
+
+/// What the active pane shows.
+fn shown_cam(s: &Session) -> effectcraft_render::three_d::camera::ViewCam {
+    vs(s).cam(vs(s).current, 640.0, 360.0)
+}
+
+/// Save on a moved preset that another running copy deleted is refused, and the angle stays on
+/// screen in the pane's Custom view, where it can be saved as a preset.
+#[test]
+fn updating_a_preset_deleted_by_another_copy_keeps_the_moved_angle_on_screen() {
+    let (mut a, mut b, hero, moved) = moved_then_deleted_elsewhere();
+    assert!(b.execute("view.updatePreset", json!({})).is_err());
+    let views = vs(&b);
+    assert!(matches!(views.current, View3D::Scratch(_)), "{:?}", views.current);
+    assert!(same_cam(&shown_cam(&b), &moved));
+    assert!(!views.cams.contains_key(&View3D::Preset(hero)) && !views.bases.contains_key(&View3D::Preset(hero)));
+    let list = a.execute("view.presets", json!({})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "the deleted preset is not made again: {list}");
+}
+
+/// A Save as Preset that is refused (the other copy has the name) does not lose the moved angle of
+/// a preset deleted elsewhere: the Replace that follows stores it.
+#[test]
+fn replacing_after_a_refused_save_stores_the_moved_angle_of_a_deleted_preset() {
+    let (_a, mut b, _, moved) = moved_then_deleted_elsewhere();
+    assert!(b.execute("view.savePreset", json!({"name": "Side"})).is_err());
+    let id = b.execute("view.savePreset", json!({"name": "Side", "replace": true})).unwrap()["id"].as_u64().unwrap() as u32;
+    let stored = b.prefs.three_d.view_presets.iter().find(|p| p.id == id).unwrap();
+    assert!(same_cam(&crate::cmd::view_presets::preset_cam(stored, 640.0, 360.0), &moved));
+    assert_eq!(vs(&b).current, View3D::Preset(id));
+}
+
+/// Save as Preset on a preset deleted elsewhere shows the new preset in the pane, also when the
+/// pane's own Custom view is locked and so can't take the moved angle over.
+#[test]
+fn saving_a_preset_deleted_by_another_copy_shows_the_new_one() {
+    for lock_own in [false, true] {
+        let (_a, mut b, _, moved) = moved_then_deleted_elsewhere();
+        let own = View3D::Scratch(vs(&b).active() as u8);
+        if lock_own {
+            b.execute("view.lock", json!({"view": own.id(), "value": true})).unwrap();
+        }
+        let before = vs(&b).cam(own, 640.0, 360.0);
+        let id = b.execute("view.savePreset", json!({"name": "New"})).unwrap()["id"].as_u64().unwrap() as u32;
+        assert_eq!(vs(&b).current, View3D::Preset(id), "locked: {lock_own}");
+        assert!(same_cam(&shown_cam(&b), &moved), "locked: {lock_own}");
+        if lock_own {
+            assert!(same_cam(&vs(&b).cam(own, 640.0, 360.0), &before), "a locked view is not written over");
+        }
+    }
 }

@@ -1124,6 +1124,84 @@ fn a_z_release_lost_to_a_dialog_never_runs_a_later_shortcut_twice() {
     assert_eq!(layer_count(&h), n + 1, "the release runs nothing more");
 }
 
+/// Fast typing presses the next key before Z is up: the Z tap runs first, so Z then V ends on the
+/// Selection tool, in one frame or over several. A tap whose release was lost runs nothing when a
+/// later key is pressed. Breaks if the tap waits for its release whatever is typed meanwhile.
+#[test]
+fn a_key_typed_before_z_is_up_runs_after_the_z_tap() {
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let (mut h, _) = harness(1, "aeBlender");
+    let typed = [key(Key::Z, true), key(Key::V, true), key(Key::Z, false), key(Key::V, false)];
+    h.state_mut().ui.tool = Tool::Hand;
+    h.input_mut().events.extend(typed.clone());
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "in one frame");
+    h.state_mut().ui.tool = Tool::Hand;
+    for e in typed {
+        h.event(e);
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().ui.tool, Tool::Selection, "over several frames");
+
+    // The release comes with the Escape that closes a dialog, so the shortcuts never see it.
+    h.event(key(Key::Z, true));
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
+    h.input_mut().events.extend([key(Key::Escape, true), key(Key::Z, false)]);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "Escape closed the dialog");
+    h.key_press(Key::PageDown);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "the lost tap stayed unrun");
+}
+
+/// A modifier arrives as a key press of its own, and Space held is the Hand tool: neither types
+/// anything, so pressed after Z and before the drag they leave the tap armed for the drag to
+/// cancel. Breaks if such a press runs the tap, leaving the Zoom tool selected.
+#[test]
+fn a_modifier_or_space_pressed_while_z_is_held_picks_no_tool() {
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    for (held, mods) in [(Key::ShiftLeft, Modifiers::SHIFT), (Key::AltLeft, Modifiers::ALT), (Key::Space, Modifiers::NONE)] {
+        let (mut h, _) = harness(1, "aeBlender");
+        h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+        settle(&mut h);
+        let c = empty_point(&h, 3);
+        let e0 = eye(&h, View3D::Custom1);
+        h.event(key(Key::Z, true, Modifiers::NONE));
+        h.event(egui::Event::ModifiersChanged(mods));
+        h.event(key(held, true, mods));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.tool, Tool::Selection, "{held:?}: down");
+        drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, mods, &[], &[]);
+        h.event(key(held, false, Modifiers::NONE));
+        h.event(key(Key::Z, false, Modifiers::NONE));
+        h.run_steps(2);
+        assert_ne!(eye(&h, View3D::Custom1), e0, "{held:?}: the drag moved the view");
+        assert_eq!(h.state().ui.tool, Tool::Selection, "{held:?}: a Z drag is no tap");
+    }
+}
+
+/// Space tapped before Z is up is typed after Z: the Z tap runs as the Space tap completes, before
+/// its shortcut. Breaks if the Z tap waits for its own release.
+#[test]
+fn a_space_tapped_before_z_is_up_runs_after_the_z_tap() {
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let (mut h, _) = harness(1, "aeBlender");
+    h.event(key(Key::Z, true));
+    h.event(key(Key::Space, true));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Space held: not yet");
+    h.event(key(Key::Space, false));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom, "with the Space tap");
+    let pb = &h.state().playback;
+    assert!(pb.playing || pb.caching || pb.plan.is_some(), "Space previews");
+    h.event(key(Key::Z, false));
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom);
+}
+
 /// The viewer as the focused widget still leaves Z and X to navigation and the layer drag.
 #[test]
 fn z_and_the_axis_keys_work_with_the_viewer_focused() {
@@ -1231,6 +1309,30 @@ fn a_locked_custom_view_is_not_written_over() {
     check(&mut h, "F");
     drag_with(&mut h, c, c + egui::vec2(40.0, 0.0), PointerButton::Middle, Modifiers::NONE, &[], &[]);
     assert_eq!(h.state().ui.viewer.pan, [40.0, 0.0], "the picture still pans");
+
+    // A preset saved from a flat view is orbited into the Custom view too.
+    let s = &mut h.state_mut().session;
+    s.execute("view.set3DView", json!({"view": "front"})).unwrap();
+    let id = s.execute("view.savePreset", json!({"name": "Flat"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    settle(&mut h);
+    let custom = |h: &Harness<'_, EffectcraftApp>| {
+        let views = views(h);
+        (views.cams.get(&View3D::Scratch(3)).copied(), views.bases.get(&View3D::Scratch(3)).copied())
+    };
+    let kept = custom(&h);
+    let check = |h: &mut Harness<'_, EffectcraftApp>, what: &str| {
+        assert_eq!(views(h).current, View3D::Preset(id), "{what}");
+        assert_eq!(custom(h), kept, "{what}");
+        assert_eq!(h.state().ui.status, "This pane's Custom view is locked", "{what}");
+        h.state_mut().ui.status.clear();
+    };
+    h.state_mut().ui.status.clear();
+    let c = empty_point(&h, 3);
+    drag_with(&mut h, c, c + egui::vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    check(&mut h, "orbit of the preset");
+    wheel(&mut h, c, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, true, Modifiers::NONE);
+    check(&mut h, "swipe over the preset");
 }
 
 /// Z held is the Zoom tool: a double-click over a text layer starts no text editing.
@@ -1257,5 +1359,41 @@ fn a_double_click_with_z_held_edits_no_text() {
         }
         h.run_steps(5);
         assert_eq!(h.state().session.state.text_edit.is_some(), !held, "Z held {held}: a zoom edits no text");
+    }
+}
+
+/// Shift and Alt belong to the whole swipe: let go before the fingers lift, the rest of a pan or
+/// a dolly does not turn into an orbit.
+#[test]
+fn letting_go_of_shift_or_alt_during_a_swipe_never_orbits() {
+    for mods in [Modifiers::SHIFT, Modifiers::ALT] {
+        for (command, view) in [("view.3d.activeCamera", View3D::ActiveCamera), ("view.3d.top", View3D::Top)] {
+            let (mut h, _) = harness(1, "aeBlender");
+            h.state_mut().session.execute(command, json!({})).unwrap();
+            settle(&mut h);
+            let at = centre(&h, "viewer.pane.3");
+            let state = |h: &Harness<'_, EffectcraftApp>| (views(h).cam(View3D::Top, 640.0, 360.0), h.state().ui.viewer.pan, h.state().ui.viewer.zoom);
+            let before = state(&h);
+            let event = |phase, delta, modifiers| egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                modifiers,
+                phase,
+                source: egui::MouseWheelSource::Trackpad,
+            };
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+            h.event(egui::Event::ModifiersChanged(mods));
+            h.event(event(egui::TouchPhase::Start, egui::Vec2::ZERO, mods));
+            h.event(event(egui::TouchPhase::Move, egui::vec2(0.0, 40.0), mods));
+            h.run_steps(3);
+            h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+            h.event(event(egui::TouchPhase::Move, egui::vec2(0.0, 40.0), Modifiers::NONE));
+            h.run_steps(3);
+            h.event(event(egui::TouchPhase::End, egui::Vec2::ZERO, Modifiers::NONE));
+            h.run_steps(30);
+            assert_eq!(views(&h).current, view, "{mods:?}: the view keeps its name");
+            assert_ne!(state(&h), before, "{mods:?} on {view:?}: it moved the view or the picture");
+        }
     }
 }

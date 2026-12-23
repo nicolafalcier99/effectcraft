@@ -1141,3 +1141,106 @@ fn a_script_render_can_be_paused_and_resumed() {
     s.script_ui.render_host = None;
     stop_and_wait(&mut s, tx);
 }
+
+// ---- How a render ended, across saving, undo and redo ----
+
+#[test]
+fn a_project_auto_saved_during_a_paused_render_opens_with_the_item_queued() {
+    let (mut s, _ex, tx) = stepped(4);
+    let dir = std::env::temp_dir().join(format!("effectcraft-rq-autosave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    s.execute("file.saveAs", json!({"path": dir.join("Paused.ecproj").to_string_lossy()})).unwrap();
+    add_out(&mut s, "autosaved");
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    feed(&tx, 1);
+    wait_for(&mut s, "one frame", |l| l["progress"]["done"] == 1);
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    feed(&tx, 1);
+    wait_for(&mut s, "the worker to stand still", |l| l["progress"]["held"] == true);
+    let path = s.autosave_now().unwrap();
+    s.autosave_wait().unwrap();
+
+    let (mut other, _) = rq_session();
+    other.execute("file.open", json!({"path": path})).unwrap();
+    let item = &other.project.render_queue[0];
+    assert_eq!((&item.status, item.started), (&RenderStatus::Queued, None));
+    assert!(!other.is_dirty());
+    assert!(other.is_enabled("renderQueue.render"));
+    stop_and_wait(&mut s, tx);
+}
+
+#[test]
+fn undo_after_a_render_does_not_queue_a_finished_item_that_was_waiting() {
+    let (mut s, _ex, tx) = stepped(2);
+    let (_a, b) = (add_out(&mut s, "waited_a"), add_out(&mut s, "waited_b"));
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    feed(&tx, 1);
+    wait_for(&mut s, "one frame", |l| l["progress"]["done"] == 1);
+    // The state before this add holds the second item as waiting.
+    add_out(&mut s, "waited_c");
+    feed(&tx, 3);
+    wait_for(&mut s, "the end", |l| l["rendering"] == false);
+    s.undo();
+    let l = rq_list(&mut s);
+    assert_eq!(status_of(&l, b), "Done", "{l}");
+    assert!(!s.project.render_queue[1].render && s.project.render_queue[1].last_output.is_some(), "{l}");
+    let e = s.execute("renderQueue.render", json!({})).unwrap_err().to_string();
+    assert!(e.contains("nothing is queued"), "{e}");
+}
+
+#[test]
+fn an_item_ticked_again_on_purpose_stays_queued_across_undo_and_redo() {
+    let (mut s, _ex, tx) = stepped(1);
+    let a = add_out(&mut s, "ticked_again");
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    add_out(&mut s, "ticked_again_b");
+    s.undo();
+    assert_eq!(status_of(&rq_list(&mut s), a), "Queued");
+    s.undo();
+    assert_eq!(status_of(&rq_list(&mut s), a), "Done");
+    s.redo();
+    assert_eq!(status_of(&rq_list(&mut s), a), "Queued");
+    assert!(s.project.render_queue[0].render);
+}
+
+#[test]
+fn redo_of_an_add_undone_during_its_render_brings_back_the_result() {
+    let (mut s, _ex, tx, a) = rendering_one(2, "redo_ended");
+    s.undo();
+    assert!(s.project.render_queue.is_empty());
+    feed(&tx, 1);
+    wait_for(&mut s, "the end", |l| l["rendering"] == false);
+    s.redo();
+    let l = rq_list(&mut s);
+    assert_eq!(status_of(&l, a), "Done", "{l}");
+    let item = &s.project.render_queue[0];
+    assert!(!item.render && item.last_output.is_some() && item.render_time.is_some(), "{l}");
+}
+
+/// An undo during the render puts back a copy of the item from before it started. How the render
+/// ended stays through later undo and redo all the same.
+#[test]
+fn an_item_finished_after_an_undo_during_its_render_stays_done() {
+    for undos in [1, 2] {
+        let (mut s, _ex, tx) = stepped(2);
+        let a = add_out(&mut s, &format!("undone_mid_{undos}"));
+        s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
+        s.execute("layer.newSolid", json!({"color": "#00ff00"})).unwrap();
+        s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+        feed(&tx, 1);
+        wait_for(&mut s, "one frame", |l| l["progress"]["done"] == 1);
+        for _ in 0..undos {
+            assert!(s.undo());
+        }
+        feed(&tx, 1);
+        wait_for(&mut s, "the end", |l| l["rendering"] == false);
+        // One more step back, or forward again after two.
+        assert!(if undos == 1 { s.undo() } else { s.redo() });
+        let l = rq_list(&mut s);
+        assert_eq!(status_of(&l, a), "Done", "{undos}: {l}");
+        assert!(!s.project.render_queue[0].render, "{undos}: {l}");
+    }
+}

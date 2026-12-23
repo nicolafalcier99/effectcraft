@@ -23,7 +23,7 @@ use effectcraft_effects::audio_fx;
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, Project};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
 
-use crate::{EvalCtx, ExprHost, FootageSource};
+use crate::{EvalCtx, ExprHost, FootageSource, LinkedReads};
 
 const MAX_DEPTH: usize = 16;
 
@@ -49,8 +49,29 @@ const MAX_PEAK_SECONDS: i64 = 24 * 3600;
 /// interleaved (L R L R …).
 pub fn mix_comp(project: &Project, footage: &dyn FootageSource, expr: Option<&dyn ExprHost>, comp: ItemId, start: Tick, frames: usize, rate: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * 2];
-    mix_into(&AudioSources { project, footage, expr, rate }, comp, start, &mut out, 0);
+    mix_into(&AudioSources { project, footage, expr, rate, linked: None }, comp, start, &mut out, 0);
     out
+}
+
+/// [`mix_comp`] for an export: linked footage is read under [`LinkedReads`], and the error is why
+/// its sound is missing, instead of silence. Other footage that cannot be read is silent, as in
+/// [`mix_comp`]. `span` is the start time and the number of sample frames.
+pub fn try_mix_comp(
+    project: &Project,
+    footage: &dyn FootageSource,
+    expr: Option<&dyn ExprHost>,
+    comp: ItemId,
+    span: (Tick, usize),
+    rate: u32,
+    linked: LinkedReads,
+) -> Result<Vec<f32>, String> {
+    let (start, frames) = span;
+    let mut out = vec![0.0f32; frames * 2];
+    mix_into(&AudioSources { project, footage, expr, rate, linked: Some(linked) }, comp, start, &mut out, 0);
+    match linked.failure.get() {
+        Some(why) => Err(why.clone()),
+        None => Ok(out),
+    }
 }
 
 /// Whether the comp has anything audible (footage with audio, a sound generator, or a precomp
@@ -156,6 +177,7 @@ struct MixEnv<'a> {
     comp: &'a Comp,
     rate: u32,
     depth: usize,
+    linked: Option<LinkedReads<'a>>,
 }
 
 impl MixEnv<'_> {
@@ -246,7 +268,20 @@ impl MixEnv<'_> {
         let src_n = ((frac + m as f64 * speed).ceil() as usize).saturating_add(usize::from(!same)).max(1);
         let buf = match &l.source {
             LayerSource::Footage { item } => match self.project.item(*item).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) if f.has_audio => self.footage.audio(*item, f, from, src_n, rate).unwrap_or_else(|| vec![0.0; src_n * 2]),
+                Some(ItemKind::Footage(f)) if f.has_audio => match self.linked {
+                    None => self.footage.audio(*item, f, from, src_n, rate),
+                    Some(linked) => linked.read(
+                        &f.path,
+                        || self.footage.called_off(),
+                        || {
+                            self.footage.try_audio(*item, f, from, src_n, rate).unwrap_or_else(|e| {
+                                log::warn!("audio of {}: {e}", f.path);
+                                None
+                            })
+                        },
+                    ),
+                }
+                .unwrap_or_else(|| vec![0.0; src_n * 2]),
                 _ => return None,
             },
             LayerSource::Comp { item } => {
@@ -254,7 +289,8 @@ impl MixEnv<'_> {
                     return None;
                 }
                 let mut sub = vec![0.0f32; src_n * 2];
-                mix_into(&AudioSources { project: self.project, footage: self.footage, expr: self.expr, rate }, *item, from, &mut sub, self.depth + 1);
+                let sources = AudioSources { project: self.project, footage: self.footage, expr: self.expr, rate, linked: self.linked };
+                mix_into(&sources, *item, from, &mut sub, self.depth + 1);
                 sub
             }
             _ => return None,
@@ -364,15 +400,16 @@ struct AudioSources<'a> {
     footage: &'a dyn FootageSource,
     expr: Option<&'a dyn ExprHost>,
     rate: u32,
+    linked: Option<LinkedReads<'a>>,
 }
 
 fn mix_into(sources: &AudioSources<'_>, comp_id: ItemId, start: Tick, out: &mut [f32], depth: usize) {
-    let AudioSources { project, footage, expr, rate } = *sources;
+    let AudioSources { project, footage, expr, rate, linked } = *sources;
     let Some(comp) = project.comp(comp_id) else { return };
     if depth >= MAX_DEPTH || rate == 0 {
         return;
     }
-    let env = MixEnv { project, footage, expr, comp_id, comp, rate, depth };
+    let env = MixEnv { project, footage, expr, comp_id, comp, rate, depth, linked };
     let frames = out.len() / 2;
     let any_solo = comp.layers.iter().any(|l| l.switches.solo && audible(project, l));
     let s0 = start.to_units_floor(rate as i64);

@@ -2,8 +2,11 @@
 //!
 //! - A `.craftlink` file dropped or pasted imports as linked footage (the import every media file
 //!   takes); on a composition (its Timeline or its viewer) it also becomes a layer at the current
-//!   time. Drops of these already go through `file.import` in `prefs_live::dropped_files`.
-//! - A FilmCraft project (`.fcproj`) dropped or pasted opens Import FilmCraft Sequence
+//!   time. Drops of these already go through `file.import` in `prefs_live::dropped_files`. From
+//!   the Media Browser or File ▸ Import Recent they import in the background too
+//!   ([`import_from_window`]).
+//! - A FilmCraft project (`.fcproj`) dropped, pasted, or imported from the Media Browser or
+//!   File ▸ Import Recent ([`import_from_window`]) opens Import FilmCraft Sequence
 //!   (`panels::craft_link`) on it, so the user picks the sequences; dropped or pasted on a
 //!   composition, the sequences picked also become layers of it at the current time
 //!   (`link.placeLinked`) once the import is done (the dialog closes by itself). One project at a
@@ -15,7 +18,7 @@
 //! keyframes, effects) is not pasted; otherwise Paste does what it always did. A copy in the app
 //! replaces the system clipboard with text (`menus::frontend`), so files found there were copied
 //! after anything copied in the app: the newest copy wins, as for SVG markup. Where it lands
-//! follows the focused panel: Timeline or Composition = the active composition too; any other
+//! follows the focused panel: Timeline, Composition or an extra viewer = the active composition too; any other
 //! panel = the Project panel only. Other files on the clipboard (a movie, a still) are left out
 //! and the status line says how many. A link file to one of THIS app's compositions (what Copy in
 //! the Project panel puts there) is left to the usual paste: it is not footage from FilmCraft.
@@ -165,6 +168,72 @@ pub fn take_filmcraft_drop(app: &mut EffectcraftApp, rest: &mut Vec<String>, pla
     open_first(app, &projects, place)
 }
 
+/// Media Browser ▸ Import and File ▸ Import Recent in the window: a FilmCraft project among the
+/// files opens Import FilmCraft Sequence, as a drop does (the engine command alone would link every
+/// sequence at once, on the interface thread); `addToComp` puts the sequences picked into the active
+/// composition too. The other files run command `id` as usual. With no FilmCraft project but a
+/// `.craftlink` file, the files import in the background ([`import_links`]). `None` with neither:
+/// the command runs whole.
+pub(crate) fn import_from_window(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let mut rest: Vec<String> = match params.get("paths").or_else(|| params.get("path")) {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        Some(Value::String(one)) => vec![one.clone()],
+        // Import Recent names its file by index (the first without one).
+        _ if id == "file.importRecent" => {
+            let index = params.get("index").and_then(Value::as_u64).map_or(Some(0), |i| usize::try_from(i).ok());
+            index.and_then(|i| app.session.prefs.recent_footage.get(i)).cloned().into_iter().collect()
+        }
+        _ => return None,
+    };
+    if !rest.iter().any(|p| is_filmcraft_project(Path::new(p))) {
+        return import_links(app, ctx, id, params, &rest);
+    }
+    let add = params.get("addToComp").and_then(Value::as_bool).unwrap_or(false);
+    let position = params.get("position").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let place = app.session.active_comp_id().filter(|_| add).map(|comp| Place { comp: comp.0, position });
+    let notes = take_filmcraft_drop(app, &mut rest, place);
+    let answer = if !rest.is_empty() {
+        let mut others = params.clone();
+        if let Some(o) = others.as_object_mut() {
+            o.remove("path");
+            o.insert("paths".into(), json!(rest));
+        }
+        crate::menus::invoke(app, ctx, id, others)
+    } else if app.dialog == Some(crate::Dialog::CraftLinkImport) {
+        Ok(json!({"dialog": "craftLinkImport"}))
+    } else {
+        Ok(Value::Null)
+    };
+    if !notes.is_empty() {
+        app.ui.status = notes.join("; ");
+    }
+    Some(answer)
+}
+
+/// A link file the project does not hold yet is read by starting FilmCraft as a helper, which
+/// takes seconds, and the engine commands behind Media Browser ▸ Import and Import Recent read it
+/// before they return. With one among `paths` the files go to a background `file.import` instead,
+/// as a paste does. `None` without one: command `id` runs as usual.
+fn import_links(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: &Value, paths: &[String]) -> Option<Result<Value, String>> {
+    if cfg!(target_arch = "wasm32") || !paths.iter().any(|p| crate::craft_link_clipboard::is_link_file(Path::new(p))) {
+        return None;
+    }
+    let mut import = json!({"paths": paths, "background": true});
+    // (Import Recent's `index` is the recent file's, not a layer's.)
+    let browser = id == "mediaBrowser.import";
+    let keys: &[&str] = if browser { &["addToComp", "index", "time", "position", "skipImported"] } else { &["skipImported"] };
+    for key in keys {
+        if let Some(value) = params.get(*key) {
+            import[*key] = value.clone();
+        }
+    }
+    if browser {
+        // The Media Browser's own default: a numbered still brings its sequence.
+        import["sequence"] = json!(params.get("sequence").and_then(Value::as_bool).unwrap_or(true));
+    }
+    Some(crate::menus::invoke(app, ctx, "file.import", import))
+}
+
 /// Open the dialog on the first of `projects`, unless another dialog is up. What to say about the
 /// projects not opened.
 fn open_first(app: &mut EffectcraftApp, projects: &[String], place: Option<Place>) -> Vec<String> {
@@ -208,10 +277,10 @@ pub fn drop_place_at_pointer(app: &EffectcraftApp, ctx: &egui::Context, handed_b
     drop_place(app, over_timeline, viewer_point, has_project)
 }
 
-/// Where a paste lands besides the Project panel: the active composition when its Timeline or
-/// viewer has the focus.
+/// Where a paste lands besides the Project panel: the active composition when its Timeline or one
+/// of its viewers has the focus.
 pub fn paste_place(app: &EffectcraftApp) -> Option<Place> {
-    if !matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Composition) {
+    if !matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Composition | PanelKind::Viewer(_)) {
         return None;
     }
     Some(Place { comp: app.session.active_comp_id()?.0, position: None })
@@ -418,6 +487,60 @@ mod tests {
         // Link files take the paste too (they import as footage), whatever the import then says.
         app.dialog = None;
         assert!(paste(&mut app, &ctx, &mut clip(&["/m/Craft Link/Edit - Main.craftlink"])).is_some());
+    }
+
+    #[test]
+    fn a_paste_with_an_extra_viewer_focused_lands_in_the_composition() {
+        let (mut app, comp) = app_with_comp();
+        app.ui.focused = PanelKind::Viewer(1);
+        assert_eq!(paste_place(&app), Some(Place { comp, position: None }));
+    }
+
+    #[test]
+    fn a_filmcraft_project_from_import_recent_or_the_media_browser_lists_its_sequences_first() {
+        let ctx = egui::Context::default();
+        for (id, params) in [("file.importRecent", json!({"index": 0})), ("mediaBrowser.import", json!({"paths": ["/m/Edit.fcproj"], "addToComp": true}))] {
+            let (mut app, comp) = app_with_comp();
+            app.session.prefs.recent_footage = vec!["/m/Edit.fcproj".into()];
+            let items = app.session.project.items.len();
+            assert_eq!(crate::menus::invoke(&mut app, &ctx, id, params), Ok(json!({"dialog": "craftLinkImport"})), "{id}");
+            assert_eq!(app.dialog_state.craft_link.path, "/m/Edit.fcproj");
+            assert_eq!(app.session.project.items.len(), items, "nothing is added before the choice");
+            assert_eq!(app.dialog_state.craft_link.place, (id == "mediaBrowser.import").then_some(Place { comp, position: None }));
+        }
+    }
+
+    #[test]
+    fn a_link_file_from_import_recent_or_the_media_browser_is_read_in_the_background() {
+        use std::sync::{Arc, Mutex};
+        use std::thread::ThreadId;
+
+        #[derive(Default)]
+        struct Probes(Mutex<Vec<ThreadId>>);
+        impl effectcraft_engine::Importer for Probes {
+            fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+                self.0.lock().unwrap().push(std::thread::current().id());
+                let kind = effectcraft_project::FootageKind::Video;
+                Ok(effectcraft_project::Footage { path: path.into(), kind, width: 32, height: 18, has_video: true, ..Default::default() })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("Edit - Main.craftlink");
+        std::fs::write(&link, br#"{"craftLink":1,"app":"filmcraft","project":"Edit.fcproj","target":"1","name":"Main"}"#).unwrap();
+        let link = link.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        for (id, params) in [("file.importRecent", json!({"index": 0})), ("mediaBrowser.import", json!({"paths": [link.clone()], "addToComp": true}))] {
+            let (mut app, _) = app_with_comp();
+            let probes = Arc::new(Probes::default());
+            app.session.importer = Some(probes.clone());
+            app.session.prefs.recent_footage = vec![link.clone()];
+            let answer = crate::menus::invoke(&mut app, &ctx, id, params).unwrap();
+            assert!(answer.get("job").is_some(), "{id}: {answer}");
+            app.session.execute("jobs.wait", json!({})).unwrap();
+            let threads = probes.0.lock().unwrap();
+            assert!(!threads.is_empty() && !threads.contains(&std::thread::current().id()), "{id}: {threads:?}");
+        }
     }
 
     #[test]

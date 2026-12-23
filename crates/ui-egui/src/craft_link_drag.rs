@@ -10,13 +10,14 @@
 //!
 //! The system drag takes the mouse from the window, so the window never sees the button go up:
 //! [`release_after_drag`] (from the app's raw-input hook) adds that release once, so egui does not
-//! keep a stuck press.
+//! keep a stuck press. The hook speaks for the main window only: a drag that began in a floating
+//! panel's own window has its press ended by [`watch`] in that window's next pass.
 //!
 //! The state lives in the egui context's temporary data, so tests drive it with a bare context.
 
 use std::path::PathBuf;
 
-use egui::{Context, Event, Id, PointerButton, Pos2, RawInput};
+use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, ViewportId};
 use serde_json::{Value, json};
 
 use crate::EffectcraftApp;
@@ -29,10 +30,11 @@ pub enum Phase {
     /// No drag out: the Project panel's own drag (if any) is still in the window.
     #[default]
     Idle,
-    /// Link files written; waiting for the app to start the system drag.
-    Pending(Vec<PathBuf>),
-    /// The system drag runs; the window owes egui a button release.
-    Started,
+    /// Link files written; waiting for the app to start the system drag. With the window
+    /// (viewport) the drag began in: that one holds the press.
+    Pending(ViewportId, Vec<PathBuf>),
+    /// The system drag runs; that window owes egui a button release.
+    Started(ViewportId),
     /// Nothing to drag out this time (not a comp, or the files could not be written); back to
     /// [`Phase::Idle`] when the button goes up.
     Declined,
@@ -54,16 +56,20 @@ fn set_phase(ctx: &Context, phase: Phase) {
 /// The files the app should drag out now, if a drag left the window.
 pub fn pending(ctx: &Context) -> Option<Vec<PathBuf>> {
     match phase(ctx) {
-        Phase::Pending(files) => Some(files),
+        Phase::Pending(_, files) => Some(files),
         _ => None,
     }
 }
 
 /// The app started the system drag: the Project panel's own drag ends (nothing is dropped in
-/// this window) and the next input gets the release the window will not see.
+/// this window) and the window the drag began in gets the release it will not see.
 pub fn started(ctx: &Context) {
+    let Phase::Pending(window, _) = phase(ctx) else {
+        return;
+    };
     egui::DragAndDrop::clear_payload(ctx);
-    set_phase(ctx, Phase::Started);
+    set_phase(ctx, Phase::Started(window));
+    ctx.request_repaint_of(window);
 }
 
 /// The system drag could not start: the panel's drag goes on in the window; `error` is shown.
@@ -128,10 +134,24 @@ fn write_link_files(app: &mut EffectcraftApp, comps: &[u64]) -> Result<Vec<PathB
 pub(crate) fn watch(app: &mut EffectcraftApp, ctx: &Context) {
     let (primary_down, latest, hover) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.hover_pos()));
     let current = phase(ctx);
+    // A floating window's press: the raw-input hook speaks for the main window only.
+    if let Phase::Started(window) = current
+        && window != ViewportId::ROOT
+    {
+        if window == ctx.viewport_id() {
+            ctx.input_mut(|i| i.pointer = Default::default());
+            ctx.stop_dragging();
+            set_phase(ctx, Phase::Idle);
+        } else if ctx.input(|i| i.pointer.primary_pressed()) {
+            // The panel has left that window since: a new press here starts over.
+            set_phase(ctx, Phase::Idle);
+        }
+        return;
+    }
     if !primary_down {
         // The button went up: a drag that never left (or was declined) is over. `Started`
         // waits for its release in `release_after_drag`.
-        if matches!(current, Phase::Pending(_) | Phase::Declined) {
+        if matches!(current, Phase::Pending(..) | Phase::Declined) {
             set_phase(ctx, Phase::Idle);
         }
         return;
@@ -154,7 +174,7 @@ pub(crate) fn watch(app: &mut EffectcraftApp, ctx: &Context) {
         return;
     }
     match write_link_files(app, &comps) {
-        Ok(files) => set_phase(ctx, Phase::Pending(files)),
+        Ok(files) => set_phase(ctx, Phase::Pending(ctx.viewport_id(), files)),
         Err(e) => {
             app.ui.status = format!("Craft Link: {e}");
             set_phase(ctx, Phase::Declined);
@@ -163,9 +183,19 @@ pub(crate) fn watch(app: &mut EffectcraftApp, ctx: &Context) {
 }
 
 /// From the app's raw-input hook: after the system drag started, give egui the button release
-/// the window did not get (once), at the last pointer position.
+/// the main window did not get (once), at the last pointer position. A drag from another window
+/// adds nothing here ([`watch`] ends it there); if that window has closed, the drag is over.
 pub fn release_after_drag(ctx: &Context, raw: &mut RawInput) {
-    if phase(ctx) != Phase::Started {
+    let Phase::Started(window) = phase(ctx) else {
+        return;
+    };
+    if raw.viewport_id != ViewportId::ROOT {
+        return;
+    }
+    if window != ViewportId::ROOT {
+        if !raw.viewports.contains_key(&window) {
+            set_phase(ctx, Phase::Idle);
+        }
         return;
     }
     let (pos, modifiers) = ctx.input(|i| (i.pointer.latest_pos().unwrap_or(Pos2::ZERO), i.modifiers));
@@ -210,7 +240,7 @@ mod tests {
     fn a_started_drag_releases_the_button_once() {
         let ctx = Context::default();
         egui::DragAndDrop::set_payload(&ctx, DragPayload::Item(7));
-        set_phase(&ctx, Phase::Pending(vec![PathBuf::from("/a/x.craftlink")]));
+        set_phase(&ctx, Phase::Pending(ViewportId::ROOT, vec![PathBuf::from("/a/x.craftlink")]));
         assert_eq!(pending(&ctx), Some(vec![PathBuf::from("/a/x.craftlink")]));
         started(&ctx);
         assert!(egui::DragAndDrop::payload::<DragPayload>(&ctx).is_none());
@@ -222,5 +252,59 @@ mod tests {
         let mut again = RawInput::default();
         release_after_drag(&ctx, &mut again);
         assert!(again.events.is_empty());
+    }
+
+    /// The main window's input, with `others` open beside it.
+    fn main_input(others: &[ViewportId]) -> RawInput {
+        let mut raw = RawInput::default();
+        for other in others {
+            raw.viewports.insert(*other, egui::ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() });
+        }
+        raw
+    }
+
+    /// One pass of the floating window `child`, with a widget that can be dragged and the
+    /// Project panel's `watch`; the widget being dragged in it.
+    fn child_pass(app: &mut EffectcraftApp, ctx: &Context, child: ViewportId, events: Vec<Event>) -> Option<Id> {
+        let raw = RawInput { viewport_id: child, screen_rect: Some(window()), events, ..main_input(&[child]) };
+        let mut dragged = None;
+        ctx.run_ui(raw, |ui| {
+            ui.interact(Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0)), Id::unique("grab"), egui::Sense::drag());
+            watch(app, ui.ctx());
+            dragged = ui.ctx().dragged_id();
+        })
+        .textures_delta
+        .clear();
+        dragged
+    }
+
+    #[test]
+    fn a_drag_out_of_a_floating_window_ends_the_press_there() {
+        let child = ViewportId::from_hash_of("floating");
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = Context::default();
+        let down = |ctx: &Context| ctx.input_for(child, |i| i.pointer.primary_down());
+        child_pass(&mut app, &ctx, child, vec![]);
+        let pos = pos2(10.0, 10.0);
+        let press = Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        child_pass(&mut app, &ctx, child, vec![Event::PointerMoved(pos), press]);
+        assert!(child_pass(&mut app, &ctx, child, vec![Event::PointerMoved(pos2(40.0, 40.0))]).is_some() && down(&ctx));
+        set_phase(&ctx, Phase::Pending(child, vec![PathBuf::from("/a/x.craftlink")]));
+        started(&ctx);
+
+        let mut main = main_input(&[child]);
+        release_after_drag(&ctx, &mut main);
+        assert!(main.events.is_empty(), "the main window had no press");
+        child_pass(&mut app, &ctx, child, vec![]);
+        assert!(!down(&ctx));
+        assert_eq!(phase(&ctx), Phase::Idle);
+        assert!(child_pass(&mut app, &ctx, child, vec![]).is_none());
+
+        // The window closed before its next pass.
+        set_phase(&ctx, Phase::Started(child));
+        let mut main = main_input(&[]);
+        release_after_drag(&ctx, &mut main);
+        assert!(main.events.is_empty());
+        assert_eq!(phase(&ctx), Phase::Idle);
     }
 }

@@ -368,7 +368,7 @@ fn tab_body(
                 ui.label(tr("Frame Rate:"));
                 ui.horizontal(|ui| {
                     // Any rate can be typed; the list holds the common ones.
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.fps).range(1.0..=999.0).speed(0.01).max_decimals(3)));
+                    let r = ui.add(crate::widgets::drag_value_reading(egui::DragValue::new(&mut d.fps).range(1.0..=999.0).speed(0.01).max_decimals(3), "fps"));
                     auto.add("dialog.comp.frameRate", r.rect, "Frame Rate");
                     let r = egui::ComboBox::from_id_salt("comp-fps").width(18.0).selected_text("").show_ui(ui, |ui| {
                         for f in FRAME_RATES {

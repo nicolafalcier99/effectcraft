@@ -6,6 +6,7 @@
 //! tests assert how the answers relate to the project and to each other, not exact pixel values.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use craft_link::framing::{read_response, write_request};
@@ -13,6 +14,7 @@ use craft_link::proto::PROTOCOL;
 use craft_link::{Alpha, App, FrameData, LinkHost, Op, Reply, Request, Response, Stamp, TargetInfo};
 use effectcraft_engine::Session;
 use effectcraft_link_host::host::EffectCraftHost;
+use effectcraft_link_host::project_cache::{FOOTAGE_CHECK_EVERY, ProjectCache};
 use serde_json::json;
 
 const COMP: &str = "Link Test";
@@ -112,6 +114,45 @@ fn one_colour(rgba: &[u8]) -> bool {
 /// How many pixels differ between two frames of the same size.
 fn pixels_differing(a: &[u8], b: &[u8]) -> usize {
     a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(x, y)| x != y).count()
+}
+
+/// Write a 64 x 64 PNG of one colour at `path`.
+fn paint(path: &Path, colour: &str) {
+    let mut s = Session::new();
+    s.execute("comp.new", json!({"name": "Paint", "width": 64, "height": 64, "frameRate": FPS, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({"color": colour})).unwrap();
+    s.execute("comp.saveFrameAs", json!({"path": path})).unwrap();
+}
+
+#[test]
+fn replaced_footage_shows_without_saving_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap();
+    let (picture, project) = (folder.join("picture.png"), folder.join("footage.ecproj"));
+    paint(&picture, "#ff0000");
+    let mut s = effectcraft_host::headless_session();
+    let item = s.execute("file.import", json!({"paths": [picture]})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": COMP, "width": 64, "height": 64, "frameRate": FPS, "duration": 1})).unwrap();
+    s.execute("layer.addItem", json!({"item": item})).unwrap();
+    let comp = s.active_comp_id().unwrap().0.to_string();
+    s.execute("file.saveAs", json!({"path": project})).unwrap();
+
+    let mut host = EffectCraftHost::new();
+    let before = full_frame(&mut host, &project, &comp, 0);
+    assert!(before.rgba[0] > before.rgba[1], "the picture is red: {:?}", &before.rgba[..4]);
+    let mut cache = ProjectCache::new();
+    let loaded = cache.get(&project).unwrap();
+    let reloads = loaded.session.footage_reloads.load(Ordering::Relaxed);
+    std::thread::sleep(FOOTAGE_CHECK_EVERY);
+    loaded.refresh_footage();
+    assert_eq!(loaded.session.footage_reloads.load(Ordering::Relaxed), reloads, "unchanged footage is not read again");
+
+    // Only the picture is written; the project file stays as it is.
+    paint(&picture, "#00ff00");
+    std::thread::sleep(FOOTAGE_CHECK_EVERY);
+    let after = full_frame(&mut host, &project, &comp, 0);
+    assert!(after.rgba[1] > after.rgba[0], "the picture is green now: {:?}", &after.rgba[..4]);
+    assert_eq!(after.stamp, before.stamp);
 }
 
 #[test]

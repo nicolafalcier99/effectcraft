@@ -1608,6 +1608,10 @@ fn a_display_frame_runs_the_cameras_expressions_once_per_sample() {
     }
     let Some(g) = gpu() else { return };
     let mut s = Scene::new(BitDepth::Bpc8);
+    // A size the YUV kernel takes.
+    let comp = s.p.comp_mut(s.cid).unwrap();
+    (comp.width, comp.height) = (96, 60);
+    s.comp = comp.clone();
     for i in 0..5 {
         let mut l = s.solid([0.2 * i as f32, 0.5, 0.5], 20, 20);
         l.switches.three_d = true;
@@ -1632,6 +1636,10 @@ fn a_display_frame_runs_the_cameras_expressions_once_per_sample() {
     let read_back = |r: &Renderer| drop(r.comp_frame(s.cid, Tick::ZERO));
     assert_eq!(runs(false, &display), 1, "one camera for five layers");
     assert_eq!(runs(true, &display), runs(true, &read_back), "the cameras of the motion blur's samples, as in a frame that is read back");
+    // The H.264 export's frame, converted on the GPU.
+    let yuv = |r: &Renderer| drop(effectcraft_render::Accelerator::comp_frame_yuv420(g, r, s.cid, Tick::ZERO, [0.0; 3]).expect("YUV frame"));
+    assert_eq!(runs(false, &yuv), 1, "one camera for five layers in a YUV frame");
+    assert_eq!(runs(true, &yuv), runs(true, &read_back), "and the motion blur's samples in a YUV frame");
 }
 
 /// The display texture carries a full mip chain, each level the 2 × 2 mean of the one above, so the

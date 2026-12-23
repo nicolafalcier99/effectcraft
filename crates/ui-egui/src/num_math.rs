@@ -95,6 +95,39 @@ pub fn without_unit<'a>(text: &'a str, unit: &str) -> &'a str {
     if tail.chars().flat_map(char::to_lowercase).eq(unit.chars().flat_map(char::to_lowercase)) { number.trim_end() } else { text }
 }
 
+/// [`without_unit`] for the first of `units` the text ends with; a longer spelling comes first.
+pub fn without_any_unit<'a>(text: &'a str, units: &[&str]) -> &'a str {
+    let text = text.trim();
+    units.iter().map(|unit| without_unit(text, unit)).find(|number| number.len() < text.len()).unwrap_or(text)
+}
+
+/// The spellings `unit` may be typed with, long and short (a longer spelling comes first). Only
+/// units the app writes itself are known; anything else has none.
+pub fn unit_spellings(unit: &str) -> &'static [&'static str] {
+    match unit {
+        "degrees" => &["degrees", "deg", "°"],
+        "pixels" => &["pixels", "px"],
+        "seconds" | "s" => &["seconds", "sec", "s"],
+        "percent" | "%" => &["percent", "%"],
+        "fps" => &["fps"],
+        "kbps" => &["kbps"],
+        "MB" => &["MB"],
+        "times" => &["times"],
+        _ => &[],
+    }
+}
+
+/// The units a number may be typed with in a field whose fixed label ends in one of them, in
+/// brackets ("Feather (pixels)"). A label made from a name the user typed says nothing about
+/// units: such a field names its own (`Field::with_units`).
+pub fn label_units(label: &str) -> &'static [&'static str] {
+    let label = label.trim_end_matches(':').trim_end();
+    match label.strip_suffix(')').and_then(|l| l.rsplit_once('(')) {
+        Some((_, unit)) => unit_spellings(unit),
+        None => &[],
+    }
+}
+
 /// The value typed `text` stands for: [`read`], with a step applied to `current` (the value the
 /// field showed; without it a leading `*` or `/` is no value and `+` only a sign).
 pub fn calc(text: &str, current: Option<f64>) -> Option<f64> {
@@ -430,6 +463,19 @@ mod tests {
         ] {
             assert_eq!(super::without_unit(text, unit).trim(), want, "{text:?} in a field of {unit:?}");
         }
+    }
+
+    /// Only units the app writes are read from a label: a number in brackets is not one (it took
+    /// the last digit off "12" in a property named "Size (2)").
+    #[test]
+    fn a_label_names_only_known_units() {
+        use super::label_units;
+        for label in ["Size (2)", "Frames between key frames (0 = every 2 s)", "Position (percent of the composition)", "Frame rate"] {
+            assert!(label_units(label).is_empty(), "{label:?}");
+        }
+        assert_eq!(super::without_any_unit("50 percent", label_units("Opacity (%)")), "50");
+        assert_eq!(super::without_any_unit("25%", super::unit_spellings("percent")), "25");
+        assert_eq!(super::without_any_unit("2 px", label_units("Tolerance (pixels)")), "2");
     }
 
     /// One pass per event list over a 400 x 300 screen that shows `field`.

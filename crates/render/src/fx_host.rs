@@ -215,7 +215,17 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let st = other.layer_time(Tick::from_seconds_f64(start));
-        self.r.read(|| self.r.footage.audio(item, f, st, frames, rate))
+        if self.r.linked.is_none() {
+            return self.r.read(|| self.r.footage.audio(item, f, st, frames, rate));
+        }
+        // In an export, linked sound that an effect reads is asked again and fails the job, as
+        // the mix and the pictures do.
+        self.r.linked_read(f, || {
+            self.r.footage.try_audio(item, f, st, frames, rate).unwrap_or_else(|e| {
+                log::warn!("audio of {}: {e}", f.path);
+                None
+            })
+        })
     }
 
     fn self_at(&self, layer_time: f64, effects: usize) -> Option<Buf> {

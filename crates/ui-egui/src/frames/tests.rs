@@ -4990,3 +4990,44 @@ fn a_side_pane_never_goes_back_to_an_older_angle() {
     insert_own(&f, view(8), 0, 1);
     assert!(f.pane_stand_in(0, &view(10), Some(&view(9))).is_none());
 }
+
+/// A frame of the active pane that takes many passes to render still stands in when it lands: a
+/// drag asks for another angle on every pass, and none would show until it stopped.
+#[test]
+fn an_angle_that_lands_many_asks_later_stands_in_for_the_active_pane() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    for v in 1..=20 {
+        f.viewer_asks(3, view(v));
+    }
+    insert_seq(&f, view(1), 1);
+    assert_eq!(f.viewer_stand_in(3, &view(20), Some(&view(0))).map(|frame| frame.key.view), Some(1));
+}
+
+/// Two side panes on the same view ask for the same frames, so one job renders each: the first
+/// pane's, or the viewer's once it claims it. The frame stands in for both panes, whoever's job
+/// it was.
+#[test]
+fn a_frame_two_side_panes_asked_for_stands_in_for_both() {
+    let view = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    for claimed in [false, true] {
+        let mut f = Frames::default();
+        f.set_remote(Some(Arc::new(Idle)));
+        for v in [8, 9, 10] {
+            for pos in [0, 1] {
+                f.request_pane(&idle_source(), view(v), ItemId(1), Tick::ZERO, RenderOpts::default(), pos);
+            }
+        }
+        if claimed {
+            f.request_urgent(&idle_source(), view(9), ItemId(1), Tick::ZERO, RenderOpts::default());
+            insert_seq(&f, view(9), 2);
+        } else {
+            insert_own(&f, view(9), 0, 2);
+        }
+        for pos in [0, 1] {
+            let shown = f.pane_stand_in(pos, &view(10), Some(&view(7))).map(|(k, _)| k.view);
+            assert_eq!(shown, Some(9), "pane {pos}, claimed by the viewer: {claimed}");
+        }
+    }
+}

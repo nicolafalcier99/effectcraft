@@ -13,7 +13,7 @@ use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
 use egui::{Color32, Pos2, Stroke};
 
-use super::viewer::{ViewerMap, fx2c};
+use super::viewer::{ViewerMap, drag_inverse, fx2c};
 use crate::EffectcraftApp;
 
 /// Deformed meshes of a layer's Puppet effect: (mesh uid, mesh, deformed vertices, pins).
@@ -226,7 +226,10 @@ pub fn takes_pin(app: &EffectcraftApp, ectx: &EvalCtx, layer: &Layer, cpt: [f64;
 /// places the pin and then moves it is one step. Returns the new pin's uid and, when the add made
 /// a mesh for it, that mesh's uid; `None` (with the error in the status bar) when no pin was placed.
 pub fn add_pin(app: &mut EffectcraftApp, ectx: &EvalCtx, layer: &Layer, kind: &str, cpt: [f64; 2], merge: Option<&str>) -> Option<(u64, Option<u64>)> {
-    let inv = fx2c(ectx, layer).inverse()?;
+    let Some(inv) = drag_inverse(&fx2c(ectx, layer)) else {
+        app.ui.status = crate::i18n::tr("No pin added: the layer is seen edge-on or scaled to nothing.").to_string();
+        return None;
+    };
     let lp = inv.apply(gv2(cpt[0], cpt[1]));
     let mut q = serde_json::json!({"layer": layer.id.0, "kind": kind, "position": [lp.x, lp.y]});
     if let Some(m) = merge {

@@ -2632,3 +2632,310 @@ fn a_frame_memo_does_not_keep_a_sample_cut_at_the_depth_limit() {
         assert!(color[1] > 0.99 && color[3] > 0.99, "{}: {color:?}", layer.name);
     }
 }
+
+/// A viewer frame that is called off reads no footage, so an expression sampling it then gets
+/// transparent with no file noted. Neither the frame memo nor the sampled buffer cache may keep
+/// that: the next good frame at the same time has the picture's colour.
+#[test]
+fn a_called_off_sample_is_not_kept_for_the_next_frame() {
+    use effectcraft_render::reads::ReadLog;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// A grey picture of any footage, able to say it read no file.
+    struct Clip;
+    impl effectcraft_render::FootageSource for Clip {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            let mut img = effectcraft_render::Image::new(f.width, f.height);
+            img.data.fill([0.5, 0.5, 0.5, 1.0]);
+            Some(Arc::new(img))
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let footage =
+        effectcraft_project::Footage { path: "/clip.png".into(), width: 8, height: 8, has_video: true, frame_rate: FrameRate::FPS_30, ..Default::default() };
+    let item = f.p.add_item("Clip", Label::Aqua, None, ItemKind::Footage(footage));
+    let clip = build::layer(&mut f.p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    f.set_expr(f.a, OPA, "thisComp.layer(\"Clip\").sampleImage([4, 4])[3] * 100");
+    let c = f.p.comp(f.cid).unwrap();
+    let layer = c.layer(f.a).unwrap();
+    let opacity = layer.props.prop(OPA).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let source = effectcraft_render::CancellableFootage { inner: &Clip, cancel: cancel.clone(), pictured: None };
+    let _memo = effectcraft_render::three_d::CameraMemo::scope(&f.p);
+    let log = ReadLog::new();
+    // (a time each: the sampled buffers are cached whoever reads)
+    for (seconds, reads) in [(0.0, None), (1.0, Some(&log))] {
+        let ctx = EvalCtx { expr: Some(&Expressions), footage: Some(&source), reads, ..EvalCtx::new(&f.p, f.cid, c, secs(seconds)) };
+        cancel.store(true, Relaxed);
+        assert!(ctx.value(layer, opacity).as_f64() < 1.0, "called off, the clip reads as transparent");
+        cancel.store(false, Relaxed);
+        assert!(ctx.value(layer, opacity).as_f64() > 99.0, "the next good read at {seconds} s has the clip");
+    }
+}
+
+/// A chain of expressions longer than the nesting limit is cut at the same place whoever was
+/// worked out first: a value remembered for a middle layer must not answer a reader that is too
+/// deep to have worked it out.
+#[test]
+fn a_frame_memo_cuts_a_long_chain_of_expressions_where_it_is_cut_without_one() {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let mut chain = Vec::new();
+    for i in 0..=24usize {
+        let mut layer = solid(&mut f.p, &comp, &format!("C{i}"), [1.0; 3], 4, 4);
+        layer.props.prop_mut(OPA).unwrap().value = Value::Scalar(0.0);
+        chain.push(layer.id);
+        f.p.comp_mut(f.cid).unwrap().layers.push(layer);
+    }
+    for (i, id) in chain.iter().enumerate().skip(1) {
+        f.set_expr(*id, OPA, &format!("thisComp.layer(\"C{}\").transform.opacity + 1", i - 1));
+    }
+    let c = f.p.comp(f.cid).unwrap();
+    let ctx = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let opacity = |i: usize| {
+        let l = c.layer(chain[i]).unwrap();
+        ctx.value(l, l.props.prop(OPA).unwrap()).as_f64()
+    };
+    let (long, short) = (opacity(24), opacity(12));
+    assert!(long < 24.0 && short == 12.0, "the fixture's long chain is cut and the short one is not: {long}, {short}");
+    for order in [[24, 12], [12, 24]] {
+        let _memo = effectcraft_render::three_d::CameraMemo::scope(&f.p);
+        let want = order.map(|i| if i == 24 { long } else { short });
+        assert_eq!(order.map(opacity), want, "asked for in the order {order:?}");
+        assert_eq!(order.map(opacity), want, "and again, remembered");
+    }
+}
+
+/// A project of [`fx`] with a hidden layer "Clip" showing a linked sequence, and A's opacity set
+/// from what `sampleImage` reads of it.
+fn sampled_link() -> Fx {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let footage = effectcraft_project::Footage {
+        path: "/nowhere/cut.craftlink".into(),
+        width: 8,
+        height: 8,
+        has_video: true,
+        frame_rate: FrameRate::FPS_30,
+        ..Default::default()
+    };
+    let item = f.p.add_item("Clip", Label::Aqua, None, ItemKind::Footage(footage));
+    let mut clip = build::layer(&mut f.p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
+    clip.switches.video = false;
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    f.set_expr(f.a, OPA, "thisComp.layer(\"Clip\").sampleImage([4, 4])[0] * 100");
+    f
+}
+
+/// A layer only `sampleImage` reads is read under the job's rule for linked footage: asked again
+/// after one failure, and the job's failure after two.
+#[test]
+fn a_linked_layer_only_sample_image_reads_follows_the_jobs_rule() {
+    use effectcraft_render::reads::ReadLog;
+    use effectcraft_render::{FootageSource, RuledFootage, note_link_failure};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    /// A white picture whose first `.0` reads are not answered.
+    struct Unanswered(AtomicUsize);
+    impl FootageSource for Unanswered {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            if self.0.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                note_link_failure("FilmCraft did not answer", std::time::Duration::from_millis(5));
+                return None;
+            }
+            Some(Arc::new(effectcraft_render::Image::filled(f.width, f.height, [1.0; 4])))
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    let f = sampled_link();
+    let c = f.p.comp(f.cid).unwrap();
+    let layer = c.layer(f.a).unwrap();
+    let opacity = layer.props.prop(OPA).unwrap();
+    // (a time each: sampled buffers are cached per time)
+    for (seconds, unanswered, fails) in [(0.0, 1, false), (1.0, usize::MAX, true)] {
+        let source = Unanswered(unanswered.into());
+        let ruled = RuledFootage { inner: &source, failure: Default::default(), stop: None };
+        let ctx = EvalCtx { expr: Some(&Expressions), footage: Some(&ruled), ..EvalCtx::new(&f.p, f.cid, c, secs(seconds)) };
+        let got = ctx.value(layer, opacity).as_f64();
+        assert_eq!(ruled.failure.get().is_some(), fails, "{:?}", ruled.failure.get());
+        assert!(fails || got > 99.0, "the second answer gives the colour: {got}");
+    }
+}
+
+/// A save that changes only pictures leaves the project as it was: a sample taken before the
+/// source forgot the file is not the answer any more.
+#[test]
+fn sample_image_reads_a_picture_again_after_the_source_forgot_its_file() {
+    use effectcraft_render::reads::ReadLog;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    /// A grey picture at `.0` percent.
+    struct Grey(AtomicU8);
+    impl effectcraft_render::FootageSource for Grey {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            let v = f32::from(self.0.load(SeqCst)) / 100.0;
+            Some(Arc::new(effectcraft_render::Image::filled(f.width, f.height, [v, v, v, 1.0])))
+        }
+        fn forget(&self, _: &str) {
+            effectcraft_render::note_footage_forgotten();
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    use effectcraft_render::FootageSource as _;
+    let f = sampled_link();
+    let c = f.p.comp(f.cid).unwrap();
+    let layer = c.layer(f.a).unwrap();
+    let opacity = layer.props.prop(OPA).unwrap();
+    let source = Grey(AtomicU8::new(100));
+    let ctx = EvalCtx { expr: Some(&Expressions), footage: Some(&source), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let before = ctx.value(layer, opacity).as_f64();
+    source.0.store(0, SeqCst);
+    source.forget("/nowhere/cut.craftlink");
+    let after = ctx.value(layer, opacity).as_f64();
+    assert!(before > 99.0 && after < 1.0, "the new picture is read: {before} then {after}");
+}
+
+/// Two instances of one template, side by side in the returned outer comp (32×16). Inside, the
+/// hidden layer "Source" is red or green by the slider on "Control", which each instance
+/// overrides with its value of `sliders`, and "Reader" shows what `sampleImage` reads of "Source".
+fn sampled_template(sliders: [f64; 2]) -> (Project, ItemId) {
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+
+    let mut p = Project::default();
+    let mut inner = Comp::new(16, 16, FrameRate::FPS_30, secs(1.0));
+
+    let mut control = solid(&mut p, &inner, "Control", [1.0; 3], 16, 16);
+    control.switches.video = false;
+    let spec = effectcraft_effects::find("ec.control.slider").unwrap();
+    let slider = group_push(&mut p, |ids| effectcraft_effects::instantiate(spec, ids, "Slider Control", [16.0, 16.0]));
+    let (control_layer, slider_prop) = (control.id, slider.prop("slider").unwrap().uid);
+    control.props.sub_mut("effects").unwrap().children.push(slider.into());
+
+    let fill = effectcraft_effects::find("ec.generate.fill").unwrap();
+    let filled = |p: &mut Project, comp: &Comp, name: &str, expression: &str| {
+        let mut layer = solid(p, comp, name, [0.0, 0.0, 1.0], 16, 16);
+        let mut effect = group_push(p, |ids| effectcraft_effects::instantiate(fill, ids, fill.name, [16.0, 16.0]));
+        effect.prop_mut("color").unwrap().expr = Some(Expression { text: expression.into(), enabled: true });
+        layer.props.sub_mut("effects").unwrap().children.push(effect.into());
+        layer
+    };
+    let mut source = filled(&mut p, &inner, "Source", "thisComp.layer(\"Control\").effect(\"Slider Control\")(\"Slider\") > 50 ? [0, 1, 0, 1] : [1, 0, 0, 1]");
+    source.switches.video = false;
+    let reader = filled(&mut p, &inner, "Reader", "thisComp.layer(\"Source\").sampleImage([8, 8])");
+    inner.layers = vec![reader, source, control].into();
+    inner.essential = Some(EssentialGraphics {
+        controls: vec![EgControl {
+            id: 1,
+            name: "Slider".into(),
+            kind: EgKind::Property { layer: control_layer, prop: slider_prop, links: vec![] },
+            as_type: None,
+        }],
+        ..Default::default()
+    });
+    let inner_id = p.add_item("Template", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+
+    let mut outer = Comp::new(32, 16, FrameRate::FPS_30, secs(1.0));
+    let instances: Vec<Layer> = sliders
+        .into_iter()
+        .zip([8.0, 24.0])
+        .map(|(value, x)| {
+            let mut instance = build::layer(&mut p, &outer, "Template", LayerSource::Comp { item: inner_id }, (16, 16), None);
+            instance.props.prop_mut(POS).unwrap().value = Value::Vec3([x, 8.0, 0.0]);
+            let group = group_push(&mut p, |ids| {
+                let control = ids.prop(&essential::match_id(1), "Slider", Value::Scalar(value));
+                let mut group = ids.group(essential::GROUP, "Essential Properties");
+                group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+                group.children.push(control.into());
+                group
+            });
+            instance.props.children.push(group.into());
+            instance
+        })
+        .collect();
+    outer.layers = instances.into();
+    let outer_id = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    (p, outer_id)
+}
+
+/// The colour in the middle of each instance of [`sampled_template`], rendered on the CPU.
+fn instance_colors(p: &Project, outer: ItemId) -> [[f32; 4]; 2] {
+    let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&Expressions);
+    let frame = r.comp_frame_cpu(outer, Tick::ZERO);
+    [frame.get(8, 8), frame.get(24, 8)]
+}
+
+fn is_red(c: [f32; 4]) -> bool {
+    c[0] > 0.9 && c[1] < 0.1 && c[3] > 0.9
+}
+
+fn is_green(c: [f32; 4]) -> bool {
+    c[0] < 0.1 && c[1] > 0.9 && c[3] > 0.9
+}
+
+/// The instances render temporary copies of the project, one after the other: a buffer sampled
+/// in the first copy must not answer the second, which differs outside the sampled layer.
+#[test]
+fn sample_image_keeps_template_instances_apart() {
+    let (p, outer) = sampled_template([20.0, 80.0]);
+    let [first, second] = instance_colors(&p, outer);
+    assert!(is_red(first) && is_green(second), "{first:?} {second:?}");
+}
+
+#[test]
+fn sample_image_follows_a_changed_override() {
+    let (mut p, outer) = sampled_template([20.0, 20.0]);
+    let [before, _] = instance_colors(&p, outer);
+    use effectcraft_project::essential;
+    let layer = p.comp_mut(outer).unwrap().layers.find_mut(|_| true).unwrap();
+    layer.props.sub_mut(essential::GROUP).unwrap().get_mut(&essential::match_id(1)).unwrap().value = Value::Scalar(80.0);
+    let [after, _] = instance_colors(&p, outer);
+    assert!(is_red(before) && is_green(after), "{before:?} then {after:?}");
+}
+
+/// The other side of the identity in the cache key: while the project stays the same value, the
+/// sampled layer is rendered once.
+#[test]
+fn sample_image_renders_an_unchanged_project_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    /// A grey picture of any footage, counting its reads.
+    struct Counted(AtomicUsize);
+    impl effectcraft_render::FootageSource for Counted {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<std::sync::Arc<effectcraft_render::Image>> {
+            self.0.fetch_add(1, SeqCst);
+            Some(std::sync::Arc::new(effectcraft_render::Image::filled(f.width, f.height, [0.5, 0.5, 0.5, 1.0])))
+        }
+        fn recording(&self, _: &effectcraft_render::reads::ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    let f = sampled_link();
+    // (another test forgetting a file meanwhile renders it again: then start over, with a copy)
+    let (first, second) = loop {
+        let p = f.p.clone();
+        let c = p.comp(f.cid).unwrap();
+        let clip = c.layers.iter().find(|l| l.name == "Clip").unwrap();
+        let source = Counted(AtomicUsize::new(0));
+        let ctx = EvalCtx { footage: Some(&source), ..EvalCtx::new(&p, f.cid, c, Tick::ZERO) };
+        let read = || {
+            crate::sample::sample_image(ctx, f.cid, clip, [4.0, 4.0], [0.5; 2], false, 0.0).unwrap();
+            source.0.load(SeqCst)
+        };
+        let generation = effectcraft_render::footage_generation();
+        let counts = (read(), read());
+        if effectcraft_render::footage_generation() == generation {
+            break counts;
+        }
+    };
+    assert!(first > 0, "the clip was read");
+    assert_eq!(second, first, "the second sample comes from the cache");
+}

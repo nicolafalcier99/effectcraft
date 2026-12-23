@@ -137,6 +137,35 @@ fn outlines_clip_at_the_near_plane() {
     assert!(project_clipped(&m, &box_corners([-50.0, -400.0, 50.0, -200.0])).is_empty(), "wholly behind");
 }
 
+/// A mask outline reaching behind the camera is not hit at the mirrored place its hidden part would
+/// project to; its part in front still is.
+#[test]
+fn a_mask_outline_behind_the_camera_is_not_hit() {
+    let path = ov::PathInfo {
+        layer: LayerId(1),
+        uid: 1,
+        m: tilted(),
+        sp: effectcraft_engine::keyframe::ShapePath {
+            vertices: vec![[50.0, 50.0], [50.0, -150.0]],
+            in_tangents: vec![[0.0; 2]; 2],
+            out_tangents: vec![[0.0; 2]; 2],
+            closed: false,
+            feather: Vec::new(),
+        },
+        is_mask: true,
+        locked: false,
+        feather: Vec::new(),
+    };
+    let paths = [path];
+    let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
+    let drawn = |y: f64| {
+        let q = tilted().apply(gv2(50.0, y));
+        map.to_screen([q.x, q.y])
+    };
+    assert!(ov::mask_edge_at(&paths, &map, drawn(0.0), 6.0).is_some(), "the part in front");
+    assert!(ov::mask_edge_at(&paths, &map, drawn(-150.0), 6.0).is_none(), "w = -50 there: behind the camera");
+}
+
 #[test]
 fn axis_drag_follows_the_arrow_and_ignores_drag_across_it() {
     let (ax, ay) = axis_drag([0.0, 0.0, 60.0], [24.0, -24.0]);

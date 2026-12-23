@@ -700,3 +700,114 @@ fn collapsed_shape_effect_motion_past_the_sample_limit_is_one_smear() {
         assert!((0..200).all(|x| image.get(x, 5)[3] < 1e-4), "{mode:?}: nothing off the path");
     }
 }
+
+/// A thin shape's pictures stop touching long before a wide one's do: 2 px wide and about 4.7 px
+/// from one sample to the next, it is one streak and not separate copies.
+#[test]
+fn a_thin_paired_move_past_the_sample_limit_is_one_smear() {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    // 60 px at 10/3 percent; the shape moves 40 px and the precomp 30 px the same way
+    let inner = project.comp_mut(inner_id).unwrap();
+    inner.layers[0].props.prop_mut("transform/scale").unwrap().value = Value::Vec3([10.0 / 3.0, 100.0, 100.0]);
+    project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys = keys(-15.0, 15.0, 0.0);
+    let image = render_frame(&project, comp_id, time, 1.0);
+    for x in 67..133 {
+        assert!(image.get(x, 50)[3] > 0.005, "separate copies, a hole at {x}");
+    }
+}
+
+/// A collapsed shape `width` percent of 60 px wide whose paired move is past the sample limit:
+/// its centre crosses from x = 28 to x = 180 in 16 samples, about 10 px apart. `edit` changes the
+/// shape's comp.
+fn capped_paired_scene(width: f64, edit: impl FnOnce(&mut Project, ItemId)) -> (Project, ItemId, Tick) {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner = project.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    let shape = &mut inner.layers[0];
+    shape.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([width, 100.0, 100.0]);
+    shape.props.prop_mut("transform/position").unwrap().keys = keys(24.0, 184.0, 50.0);
+    let outer = project.comp_mut(comp_id).unwrap();
+    outer.motion_blur_samples = 2;
+    outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(4.0, -4.0, 0.0);
+    edit(&mut project, inner_id);
+    (project, comp_id, time)
+}
+
+/// A shape 180 px wide, black, so every sample covers x = 90..118, over a one-pixel white line at
+/// x = 104. The finished pictures of these layers are not spread: that would blur the line. A
+/// Stencil Alpha layer shows the line where it covers it, as sharp as it is.
+#[test]
+fn a_sharp_backdrop_stays_hidden_under_a_paired_move_past_the_sample_limit() {
+    use effectcraft_color::BlendMode;
+    for (case, mode, style) in
+        [("Drop Shadow", BlendMode::Normal, true), ("Multiply", BlendMode::Multiply, false), ("Stencil Alpha", BlendMode::StencilAlpha, false)]
+    {
+        let (mut project, comp_id, time) = capped_paired_scene(300.0, |project, inner_id| {
+            let light = project.comp(inner_id).unwrap().global_light.clone();
+            let mut next = project.next_id;
+            let shape = &mut project.comp_mut(inner_id).unwrap().layers[0];
+            shape.blend_mode = mode;
+            let effectcraft_project::Node::Group(ramp) = &mut shape.props.sub_mut("effects").unwrap().children[0] else { panic!("ramp") };
+            ramp.prop_mut("endColor").unwrap().value = Value::Color([0.0, 0.0, 0.0, 1.0]);
+            if style {
+                effectcraft_project::styles::add_style(shape, &mut Ids(&mut next), "dropShadow", &light, true).unwrap();
+            }
+            project.next_id = next;
+        });
+        let comp = project.comp(comp_id).unwrap().clone();
+        let mut line = super::solid(&mut project, &comp, [1.0, 1.0, 1.0], 1, 100);
+        line.props.prop_mut("transform/position").unwrap().value = Value::Vec3([104.5, 50.0, 0.0]);
+        project.comp_mut(comp_id).unwrap().layers.push(line);
+        let image = render_frame(&project, comp_id, time, 1.0);
+        let covered = image.get(104, 50);
+        if mode == BlendMode::StencilAlpha {
+            assert!(covered[0] > 0.98 && covered[3] > 0.99, "{case}: the stencil keeps the line: {covered:?}");
+            assert!(image.get(106, 50)[3] < 1e-4, "{case}: the line stays sharp: {:?}", image.get(106, 50));
+            assert!(image.get(104, 5)[3] < 1e-4, "{case}: the line is left off the layer: {:?}", image.get(104, 5));
+        } else {
+            assert!(covered[0] < 0.02 && covered[3] > 0.99, "{case}: the line shows through: {covered:?}");
+        }
+    }
+}
+
+#[test]
+fn a_paired_smear_stays_inside_its_track_matte() {
+    // an 18 px matte at x = 95..113, moved at most 4 px by the precomp
+    let (project, comp_id, time) = capped_paired_scene(300.0, |project, inner_id| {
+        let comp = project.comp(inner_id).unwrap().clone();
+        let mut matte = super::solid(project, &comp, [1.0, 1.0, 1.0], 18, 100);
+        matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([104.0, 50.0, 0.0]);
+        matte.switches.video = false;
+        let inner = project.comp_mut(inner_id).unwrap();
+        inner.layers[0].track_matte = Some(effectcraft_project::TrackMatte { layer: matte.id, kind: effectcraft_project::MatteKind::Alpha });
+        inner.layers.push(matte);
+    });
+    let image = render_frame(&project, comp_id, time, 1.0);
+    assert!(image.get(104, 50)[3] > 0.99, "the matte keeps the shape: {:?}", image.get(104, 50));
+    for x in (0..=89).chain(118..200) {
+        assert!(image.get(x, 50)[3] < 1e-4, "light past the matte at {x}: {:?}", image.get(x, 50));
+    }
+}
+
+#[test]
+fn a_region_of_a_paired_smear_equals_the_crop_of_the_whole_frame() {
+    // a 3 px shape: the region starts on x = 112, past the sample around x = 109, whose smear
+    // reaches into it
+    let (project, comp_id, time) = capped_paired_scene(5.0, |_, _| {});
+    let full = render_frame(&project, comp_id, time, 1.0);
+    let region = Renderer::new(&project, &NoFootage, RenderOpts { roi: Some([112.0, 0.0, 50.0, 100.0]), ..Default::default() }).comp_frame(comp_id, time);
+    assert_eq!((region.width, region.height), (50, 100));
+    assert!(full.get(112, 50)[3] > 0.005, "the streak crosses the region's edge");
+    for y in 0..100 {
+        for x in 0..50 {
+            let (a, b) = (region.get(x, y), full.get(x + 112, y));
+            assert!((0..4).all(|c| (a[c] - b[c]).abs() < 1e-4), "pixel {x},{y}: {a:?} in the region, {b:?} in the frame");
+        }
+    }
+}

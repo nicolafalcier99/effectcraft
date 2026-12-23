@@ -11,11 +11,11 @@
 //! reload, so a project on a slow share never holds up the interface and an idle window never
 //! redraws for a link that did not change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use craft_link::linkfile::{self, LinkFile};
 use craft_link::{App, Stamp};
@@ -88,6 +88,8 @@ fn moved(seen: &LinkStamp, now: &LinkStamp) -> bool {
 #[derive(Debug, Default)]
 pub struct LinkWatch {
     seen: HashMap<String, LinkStamp>,
+    /// Link files that could not be stamped when first looked at.
+    absent: HashSet<String>,
 }
 
 impl LinkWatch {
@@ -97,9 +99,11 @@ impl LinkWatch {
 
     /// Stamp `link_files` (the paths of the project's link items) and return the ones to reload:
     /// those whose link file or project changed since the last look. A path seen for the first
-    /// time is only remembered; a path no longer given is forgotten.
+    /// time is only remembered, unless its link file was away at an earlier look: its return is a
+    /// change. A path no longer given is forgotten.
     pub fn poll<'a>(&mut self, link_files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut seen = HashMap::new();
+        let mut absent = HashSet::new();
         let mut reload = Vec::new();
         for path in link_files {
             // Two items of one link file: one look.
@@ -115,14 +119,86 @@ impl LinkWatch {
                     // unchanged is not a reload and coming back saved is one.
                     (now.0, now.1.or(old.1))
                 }
-                (None, Some(now)) => now,
+                (None, Some(now)) => {
+                    if self.absent.contains(path) {
+                        reload.push(path.to_string());
+                    }
+                    now
+                }
                 (Some(old), None) => old,
-                (None, None) => continue,
+                (None, None) => {
+                    absent.insert(path.to_string());
+                    continue;
+                }
             };
             seen.insert(path.to_string(), kept);
         }
         self.seen = seen;
+        self.absent = absent;
         reload
+    }
+}
+
+/// How long after a link item could not be read it is read again; doubled for each further
+/// failure, up to [`LONGEST_RETRY`].
+pub const FIRST_RETRY: Duration = Duration::from_secs(6);
+/// The longest wait between two tries.
+pub const LONGEST_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct Waiting {
+    /// When to try again (`None`: being tried, or done).
+    due: Option<Instant>,
+    delay: Duration,
+    failed: bool,
+}
+
+/// The link files to read again because reading them failed.
+#[derive(Debug, Default)]
+pub struct Retry {
+    waiting: HashMap<String, Waiting>,
+}
+
+impl Retry {
+    /// `path` could not be read: it is due again after a pause. One already waiting keeps its time.
+    pub fn failed(&mut self, path: &str, now: Instant) {
+        let w = self.waiting.entry(path.to_string()).or_insert(Waiting { due: None, delay: Duration::ZERO, failed: false });
+        w.failed = true;
+        if w.due.is_none() {
+            w.delay = (w.delay * 2).clamp(FIRST_RETRY, LONGEST_RETRY);
+            w.due = now.checked_add(w.delay);
+        }
+    }
+
+    /// `path` was read: whether it had failed before. The pause it reached is kept, so that a
+    /// link that opens but whose frames fail is not asked faster and faster again.
+    pub fn done(&mut self, path: &str) -> bool {
+        self.waiting.get_mut(path).is_some_and(|w| {
+            w.due = None;
+            std::mem::take(&mut w.failed)
+        })
+    }
+
+    /// Start over for `path` (its project was saved).
+    pub fn forget(&mut self, path: &str) {
+        self.waiting.remove(path);
+    }
+
+    /// The paths due at `now`, each once.
+    pub fn take_due(&mut self, now: Instant) -> Vec<String> {
+        self.waiting
+            .iter_mut()
+            .filter(|(_, w)| w.due.is_some_and(|due| due <= now))
+            .map(|(path, w)| {
+                w.due = None;
+                path.clone()
+            })
+            .collect()
+    }
+
+    /// How long until the next path is due (`None`: nothing waits).
+    pub fn next_in(&self, now: Instant) -> Option<Duration> {
+        self.waiting.values().filter_map(|w| w.due).min().map(|due| due.saturating_duration_since(now))
     }
 }
 
@@ -324,6 +400,39 @@ mod tests {
         assert!(watch.poll([path.as_str()]).is_empty());
         assert!(watch.poll([path.as_str()]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_file_that_was_away_is_reported_when_it_is_there() {
+        let dir = folder("returns");
+        let (project, link) = linked(&dir);
+        std::fs::remove_file(&link).unwrap();
+        let path = link.to_string_lossy().to_string();
+        let mut watch = LinkWatch::new();
+        assert!(watch.poll([path.as_str()]).is_empty());
+        LinkFile::new_for(App::Filmcraft, &project, &link, "1", "Sequence").write(&link).unwrap();
+        assert_eq!(watch.poll([path.as_str()]), vec![path.clone()]);
+        assert!(watch.poll([path.as_str()]).is_empty(), "reported once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reload_that_failed_once_is_tried_again_and_is_then_done() {
+        let mut retry = Retry::default();
+        let now = Instant::now();
+        assert!(!retry.done("a"), "nothing failed");
+        retry.failed("a", now);
+        assert!(retry.take_due(now).is_empty(), "not at once");
+        assert_eq!(retry.next_in(now), Some(FIRST_RETRY));
+        assert_eq!(retry.take_due(now + FIRST_RETRY), vec!["a".to_string()]);
+        assert!(retry.take_due(now + LONGEST_RETRY).is_empty(), "handed over once");
+        assert!(retry.done("a"), "it had failed");
+        assert_eq!(retry.next_in(now), None);
+        assert!(!retry.done("a"));
+        retry.failed("a", now);
+        assert_eq!(retry.next_in(now), Some(FIRST_RETRY * 2));
+        retry.forget("a");
+        assert_eq!(retry.next_in(now), None);
     }
 
     #[test]

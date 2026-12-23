@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
+use craft_link::proto::OPEN_TARGET_ENV;
 use craft_link::{App, LinkFile, Stamp, TargetInfo};
 use effectcraft_project::{ItemId, ItemKind, LayerSource};
 use serde_json::{Value, json};
@@ -181,6 +182,10 @@ fn write_link(s: &Session, link: &LinkFile, path: &Path, cmd: &str) -> Result<()
     // The same text `LinkFile::write` gives: pretty JSON and a line end.
     let mut json = serde_json::to_string_pretty(link).map_err(|e| EngineError::Other(format!("cannot write {shown}: {e}")))?;
     json.push('\n');
+    // The same link again (a sequence imported twice): a rewrite would read as a change on disk.
+    if s.services.read_file_bounded(shown, MAX_LINK_FILE).is_ok_and(|old| old == json.as_bytes()) {
+        return Ok(());
+    }
     s.services.store_file(shown, json.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {shown}: {e}")))
 }
 
@@ -379,16 +384,21 @@ pub(crate) fn selected_link(s: &Session) -> Option<(ItemId, PathBuf)> {
     of_layers.chain(s.state.project_selection.iter().copied()).find_map(|item| link_footage(s, item).map(|path| (item, path)))
 }
 
-/// Open `project` in the application `bundle`. Nothing of a link file reaches the program name:
-/// the bundle comes from [`craft_link::locate::app_bundle`], the project is one argument.
-fn open_in_app(bundle: &Path, project: &Path) -> std::result::Result<(), String> {
-    use std::process::{Command, Stdio};
-    let status = Command::new("/usr/bin/open")
-        .arg("-n")
-        .arg("-a")
-        .arg(bundle)
-        .arg("--args")
-        .arg(project)
+/// The command that opens `project` in the application `bundle` and names the sequence to show,
+/// `target`, in [`OPEN_TARGET_ENV`]. Always set, so that a value this application was itself
+/// started with is not passed on. Nothing of a link file reaches the program name: the bundle
+/// comes from [`craft_link::locate::app_bundle`]; the project and the target are one argument each.
+fn open_command(bundle: &Path, project: &Path, target: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.env(OPEN_TARGET_ENV, target);
+    command.arg("-n").arg("--env").arg(format!("{OPEN_TARGET_ENV}={target}")).arg("-a").arg(bundle).arg("--args").arg(project);
+    command
+}
+
+/// Run [`open_command`].
+fn open_in_app(bundle: &Path, project: &Path, target: &str) -> std::result::Result<(), String> {
+    use std::process::Stdio;
+    let status = open_command(bundle, project, target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -425,7 +435,7 @@ pub(crate) fn edit_original(s: &mut Session, p: &Value) -> Result<Value> {
         let name = app.display_name();
         EngineError::Other(format!("{name} was not found on this computer, so Edit Original cannot open it; open {shown} in {name} yourself"))
     })?;
-    open_in_app(&bundle, &project).map_err(EngineError::Other)?;
+    open_in_app(&bundle, &project, &link.target).map_err(EngineError::Other)?;
     s.toast(format!("Opening {} in {}", file_name(&project), app.display_name()));
     Ok(json!({
         "item": item.0,
@@ -673,7 +683,23 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
+
+    /// Built only, never run: nothing is started.
+    #[test]
+    fn edit_original_names_the_linked_sequence_to_the_other_application() {
+        let project = Path::new("/films/film.fcproj");
+        let command = open_command(Path::new("/Applications/Other.app"), project, "seq-7");
+        let set = command.get_envs().find(|(name, _)| *name == OsStr::new(OPEN_TARGET_ENV)).and_then(|(_, value)| value);
+        assert_eq!(set, Some(OsStr::new("seq-7")), "replaces whatever this application inherited");
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        // Everything after `--args` goes to the application, not to `open`.
+        let rest = args.iter().position(|a| a == "--args").expect("--args");
+        assert!(args[..rest].contains(&format!("{OPEN_TARGET_ENV}=seq-7")), "{args:?}");
+        assert_eq!(args[rest + 1..], [project.to_string_lossy().into_owned()]);
+    }
 
     fn target(id: &str, name: &str) -> TargetInfo {
         TargetInfo {
@@ -744,6 +770,27 @@ mod tests {
         let other = files(&copy_composition(&mut s, &json!({"comps": [ids[1]]})).unwrap());
         assert_ne!(other, first);
         assert_eq!(std::fs::read_dir(dir.path().join(FOLDER)).unwrap().count(), 2);
+    }
+
+    /// A rewrite would read as a changed file, and have the sequence asked for again.
+    #[test]
+    fn a_sequence_imported_twice_leaves_its_link_file_alone() {
+        struct Probe;
+        impl crate::Importer for Probe {
+            fn probe(&self, path: &str) -> std::result::Result<effectcraft_project::Footage, String> {
+                Ok(effectcraft_project::Footage { path: path.into(), ..Default::default() })
+            }
+        }
+        let (dir, mut s, _) = saved(&[]);
+        s.importer = Some(std::sync::Arc::new(Probe));
+        let project = dir.path().join("Edit.fcproj");
+        let link = |s: &mut Session| files(&link_sequences(s, &project, &[target("7", "Cut")], &json!({})).unwrap()).remove(0);
+        let written = link(&mut s);
+        let modified = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        let first = modified(&written);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(link(&mut s), written);
+        assert_eq!(modified(&written), first);
     }
 
     #[test]

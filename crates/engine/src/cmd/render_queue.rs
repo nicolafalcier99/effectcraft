@@ -652,8 +652,9 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("index".into(), json!(index + 1));
         o.insert("compName".into(), json!(name));
         o.insert("statusLabel".into(), json!(it.status.label()));
-        let output_path = s.resolve_output(it);
-        // Version Number: the number the next render writes, and whether it is the automatic one.
+        let output_path = s.current_output(it);
+        // Version Number: the number the next render writes (for an item in the running render, the
+        // one it writes), and whether it is the automatic one.
         let (number, automatic) = match version_of_template(&it.output.output) {
             Version::Automatic => {
                 let stem = output_path.as_deref().and_then(|path| std::path::Path::new(path).file_stem()).and_then(|stem| stem.to_str());
@@ -673,7 +674,7 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
             .map(|om| {
                 let mut c = it.clone();
                 c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c)})
+                json!({"summary": om.summary(), "outputPath": s.current_output(&c)})
             })
             .collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));

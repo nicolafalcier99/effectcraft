@@ -1,15 +1,16 @@
 //! The sound of a composition for the other application: `craft_link::Op::Audio`.
 //!
-//! The mix is the one the preview and the exporter play ([`mix_comp`]: Audio switch, solo, Audio
-//! Levels, audio effects, precompositions, time stretch), asked for by sample index at the rate
+//! The mix is the one the preview and the exporter play ([`try_mix_comp`]: Audio switch, solo,
+//! Audio Levels, audio effects, precompositions, time stretch), asked for by sample index at the rate
 //! the client names, always stereo. Outside the composition, `[0, duration)`, it is silence, and
-//! so is a composition with nothing audible: [`mix_comp`] alone would go on playing layers whose
-//! in and out points reach past the composition's ends.
+//! so is a composition with nothing audible: [`try_mix_comp`] alone would go on playing layers
+//! whose in and out points reach past the composition's ends. A linked sequence that does not
+//! answer is an error, as in an export, not silence.
 
 use craft_link::{AudioData, LinkError};
 use effectcraft_engine::project::{ItemId, Project};
-use effectcraft_engine::render::audio::{comp_has_audio, mix_comp};
-use effectcraft_engine::render::{ExprHost, FootageSource};
+use effectcraft_engine::render::audio::{comp_has_audio, try_mix_comp};
+use effectcraft_engine::render::{ExprHost, FootageSource, RuledFootage};
 use effectcraft_engine::time::{TICKS_PER_SECOND, Tick};
 
 use crate::project_cache::Loaded;
@@ -54,7 +55,8 @@ pub fn audio(loaded: &mut Loaded, target: &str, start: i64, frames: u32, sample_
 
 /// The mix of `comp` for sample indices `start .. start + frames` at `rate` Hz, interleaved
 /// stereo, `frames * 2` values long. Samples outside the composition's `[0, duration)` are
-/// silence. Fails only when `comp` is not a composition of `project`.
+/// silence. Fails when `comp` is not a composition of `project`, or when a linked sequence it
+/// plays did not answer twice.
 ///
 /// The range is mixed in blocks of a second, as the exporter mixes a sound file, so memory stays
 /// small whatever the length. A sample that is not a number (a broken effect) is sent as silence.
@@ -81,12 +83,14 @@ pub fn mix_range(
     if a >= b || !comp_has_audio(project, comp) {
         return Ok(out);
     }
+    // One rule for the whole request: after its first failure nothing is waited for.
+    let linked = RuledFootage { inner: footage, failure: Default::default(), stop: None };
     let block = i64::from(rate);
     let mut at = a;
     while at < b {
         let k = (b - at).min(block);
         let want = usize::try_from(k).unwrap_or(0);
-        let mixed = mix_comp(project, footage, expr, comp, sample_tick(at, rate), want, rate);
+        let mixed = try_mix_comp(project, &linked, expr, comp, (sample_tick(at, rate), want), rate, linked.rule()).map_err(LinkError::Remote)?;
         // `at - start` is within 0..frames here: `at` is at least `start` and below `b`.
         let offset = usize::try_from(at - start).unwrap_or(usize::MAX).saturating_mul(2);
         if let Some(dst) = out.get_mut(offset..offset.saturating_add(want.saturating_mul(2))) {
@@ -108,7 +112,7 @@ fn samples_ceil(t: Tick, rate: u32) -> i64 {
     i64::try_from(q).unwrap_or(if q < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// The time [`mix_comp`] starts sample `i` at: it floors its start to a sample, and
+/// The time [`try_mix_comp`] starts sample `i` at: it floors its start to a sample, and
 /// [`Tick::from_units`] rounds down, so at a rate that does not divide the tick clock the
 /// earliest tick of sample `i` is one further (the exporter does the same).
 fn sample_tick(i: i64, rate: u32) -> Tick {
@@ -200,6 +204,34 @@ mod tests {
         let m = mix_range(&p, &Dc, None, cid, 14_000, 4, 7001).expect("the composition is there");
         assert!((m[0] - 0.25).abs() < 1e-4 && (m[2] - 0.25).abs() < 1e-4, "{m:?}");
         assert!(m[4] == 0.0 && m[6] == 0.0, "{m:?}");
+    }
+
+    /// A linked sequence whose first `.0` sound reads are not answered.
+    struct Unanswered(std::sync::atomic::AtomicUsize);
+
+    impl FootageSource for Unanswered {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+        fn try_audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Result<Option<Vec<f32>>, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.0.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                effectcraft_engine::render::note_link_failure("FilmCraft did not answer", std::time::Duration::from_millis(5));
+                return Err("I/O error: FilmCraft did not answer".into());
+            }
+            Ok(Some(vec![0.25; frames * 2]))
+        }
+    }
+
+    #[test]
+    fn sound_without_its_linked_sequence_is_an_error_not_silence() {
+        let (p, cid) = project(true);
+        let once = Unanswered(1.into());
+        let m = mix_range(&p, &once, None, cid, 0, 100, 1000).expect("the second answer completes the sound");
+        assert!(m.iter().all(|s| (s - 0.25).abs() < 1e-4), "{m:?}");
+        let never = Unanswered(usize::MAX.into());
+        let why = mix_range(&p, &never, None, cid, 0, 100, 1000).expect_err("the sound is missing").to_string();
+        assert!(why.contains("x.wav") && why.contains("did not answer"), "{why}");
     }
 
     #[test]

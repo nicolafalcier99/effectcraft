@@ -13,7 +13,8 @@
 //! [`MediaSource::info`] are those read when the link was opened: [`LinkedFootage::is_stale`] says
 //! when the project was saved since, and opening the link again reads them anew.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,6 +54,44 @@ const RETRY_PAUSE: Duration = Duration::from_secs(5);
 /// The projects the helper last failed to answer about, with when and how.
 static UNANSWERED: Mutex<BTreeMap<PathBuf, (Instant, LinkError)>> = Mutex::new(BTreeMap::new());
 
+/// The projects a request was not answered about since [`take_unanswered`] last ran.
+static MISSED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+thread_local! {
+    /// An answer on this thread was rendered from another save than the one on disk.
+    static STALE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The projects the helper did not answer about (or could not be started for) since the last
+/// call: what was shown meanwhile lacks their pictures, so they are to be asked again. A refusal
+/// is an answer and is not among them.
+pub fn take_unanswered() -> BTreeSet<PathBuf> {
+    std::mem::take(&mut *lock(&MISSED))
+}
+
+/// How long requests about `project` still fail at once with the last failure (`None`: the next
+/// one asks the helper).
+pub fn pause_left(project: &Path) -> Option<Duration> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    lock(&UNANSWERED).get(project).and_then(|(when, _)| RETRY_PAUSE.checked_sub(when.elapsed()))
+}
+
+/// Note that an answer about `project` was rendered from the save of `stamp`: a helper that
+/// cannot read the file just then answers from the last one it read ([`take_stale`]).
+pub fn note_answer(project: &Path, stamp: Stamp) {
+    if craft_link::linkfile::stamp_of(project).is_some_and(|now| now != stamp) {
+        STALE.set(true);
+    }
+}
+
+/// Whether an answer on this thread since the last call was older than the project on disk. What
+/// is made of it must not be kept under the newer save's stamp.
+pub fn take_stale() -> bool {
+    STALE.replace(false)
+}
+
 /// A FilmCraft sequence shown through a link: see the module text.
 pub struct LinkedFootage {
     client: Arc<LinkClient>,
@@ -71,7 +110,12 @@ pub struct LinkedFootage {
 /// Open the linked sequence the `.craftlink` file at `link_file` names, through the process's
 /// shared FilmCraft helper (started here when it is not running yet).
 pub fn open(link_file: &Path) -> Result<LinkedFootage> {
-    let client = craft_link::client::shared(App::Filmcraft).map_err(media_error)?;
+    let client = craft_link::client::shared(App::Filmcraft).map_err(|e| {
+        if let Some(project) = crate::watch::project_of(link_file) {
+            lock(&MISSED).insert(project);
+        }
+        media_error(e)
+    })?;
     open_with(client, link_file)
 }
 
@@ -110,7 +154,22 @@ pub fn open_with(client: Arc<LinkClient>, link_file: &Path) -> Result<LinkedFoot
     if !project.is_file() {
         return Err(MediaError::Offline(format!("{shown}: the {} project {} is missing", App::Filmcraft.display_name(), project.display())));
     }
-    let (opened, targets) = asked(&project, || client.open(&project))?;
+    // A project the helper refuses is not asked about again for every frame either; a frame it
+    // cannot render pauses nothing.
+    let mut refused = None;
+    let answer = asked(&project, || {
+        client.open(&project).inspect_err(|e| {
+            if matches!(e, LinkError::Remote(_)) {
+                refused = Some(e.clone());
+            }
+        })
+    });
+    if let Some(e) = refused
+        && !cfg!(target_arch = "wasm32")
+    {
+        lock(&UNANSWERED).insert(project.clone(), (Instant::now(), e));
+    }
+    let (opened, targets) = answer?;
     let noun = App::Filmcraft.target_noun();
     // The id first: it survives a rename. Then the name, as the helper itself accepts.
     let target = targets
@@ -213,6 +272,7 @@ impl LinkedFootage {
             return Err(MediaError::Decode(format!("Craft Link: a frame of {w} x {h} came where at most {most} pixels a side were asked for")));
         }
         let stamp = data.stamp;
+        note_answer(&self.project, stamp);
         let picture = Arc::new(picture_of(data)?.with_pts(self.rate.tick_of(frame)));
         lock(&self.cache).insert(FrameKey { frame, max_side, stamp }, picture.clone());
         Ok(picture)
@@ -296,6 +356,7 @@ impl MediaSource for LinkedFootage {
             for plane in &mut planes {
                 plane.resize(done, 0.0);
             }
+            note_answer(&self.project, data.stamp);
             lock(&self.cache).saw(data.stamp);
         }
         Ok(AudioBuffer { sample_rate, channels: planes })
@@ -336,6 +397,9 @@ fn asked<T>(project: &Path, request: impl FnOnce() -> std::result::Result<T, Lin
         return Err(media_error(e.clone()));
     }
     let answer = request();
+    if answer.as_ref().is_err_and(|e| !matches!(e, LinkError::Remote(_))) {
+        lock(&MISSED).insert(project.to_path_buf());
+    }
     match &answer {
         Err(e @ (LinkError::Timeout | LinkError::NotFound(_))) => {
             lock(&UNANSWERED).insert(project.to_path_buf(), (Instant::now(), e.clone()));

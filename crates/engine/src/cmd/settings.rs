@@ -39,7 +39,12 @@ fn prefs_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.prefs = next;
     s.prefs_changed();
-    s.save_prefs();
+    // The 3D page, or its preset list, given by name is the user's new list.
+    if pairs.iter().any(|(k, _)| k == "threeD" || k.starts_with("threeD.viewPreset")) {
+        s.save_prefs_and_presets();
+    } else {
+        s.save_prefs();
+    }
     let out: serde_json::Map<String, Value> = pairs.iter().map(|(k, _)| (k.clone(), s.prefs.get(k).unwrap_or(Value::Null))).collect();
     Ok(Value::Object(out))
 }

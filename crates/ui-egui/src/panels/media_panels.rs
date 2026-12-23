@@ -242,9 +242,13 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 ui.close();
             }
-            if !e.is_dir && ui.button(tr("Import")).clicked() {
-                actions.push(("mediaBrowser.import", json!({"paths": [e.path]})));
-                ui.close();
+            if !e.is_dir {
+                let import = ui.button(tr("Import"));
+                app.auto.add(&format!("mediaBrowser.entry.{}.import", e.name), import.rect, "Import");
+                if import.clicked() {
+                    actions.push(("mediaBrowser.import", json!({"paths": [e.path]})));
+                    ui.close();
+                }
             }
             if !e.is_dir && ui.button(tr("Import and Add to Composition")).clicked() {
                 actions.push(("mediaBrowser.import", json!({"paths": [e.path], "addToComp": true})));
@@ -264,7 +268,17 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ctx.request_repaint();
     }
     for (id, p) in actions {
-        kit::exec(app, id, p);
+        run_action(app, &ctx, id, p);
+    }
+}
+
+/// Run a command an entry of the Media Browser asked for. An import goes the window's way
+/// ([`crate::menus::invoke`]), as a drop of the file does.
+fn run_action(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) {
+    if id != "mediaBrowser.import" {
+        kit::exec(app, id, params);
+    } else if let Err(e) = crate::menus::invoke(app, ctx, id, params) {
+        app.ui.status = e;
     }
 }
 

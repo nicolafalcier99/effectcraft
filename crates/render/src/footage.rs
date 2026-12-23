@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+
 use super::{Arc, AtomicBool, Footage, Image, ItemId, ItemKind, Layer, Ordering, Tick};
 use crate::reads::ReadLog;
 
@@ -176,6 +179,13 @@ pub trait FootageSource: Send + Sync {
     fn called_off(&self) -> bool {
         false
     }
+    /// The rule linked footage is read under by whoever renders from this source
+    /// ([`LinkedReads`]). `None`: a preview's source, which neither waits nor fails. A renderer
+    /// takes it when it is made, so the renders an expression makes (`sampleImage`) follow it too
+    /// (see [`RuledFootage`]).
+    fn linked_reads(&self) -> Option<LinkedReads<'_>> {
+        None
+    }
     /// Run `f`, which reads from this source on this thread, noting in `reads` every source file
     /// those reads use, with its identity as read (see [`crate::reads`]): the file a frame was
     /// decoded from, also when it comes from the source's own memory cache (without reading the
@@ -214,6 +224,94 @@ pub trait FootageSource: Send + Sync {
                 ItemKind::Footage(f) => missing_problem(f, "Use File ▸ Dependencies ▸ Relink Missing Footage or Replace Footage.").or_else(|| self.problem(f)),
                 _ => None,
             },
+        }
+    }
+}
+
+/// How many times a media source has forgotten a file ([`note_footage_forgotten`]).
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes when a source forgets a file ([`FootageSource::forget`]): pictures
+/// kept of footage outside the source belong to the number they were made under.
+pub fn footage_generation() -> u64 {
+    FORGOTTEN.load(Ordering::Relaxed)
+}
+
+/// A source that keeps what it decodes calls this when it forgets a file.
+pub fn note_footage_forgotten() {
+    FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// The last read on this thread that failed in a way that can pass ([`note_link_failure`]).
+    static LINK_FAILURE: std::cell::RefCell<Option<LinkFailure>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Why a read of linked footage failed, and how long until it is worth asking again.
+struct LinkFailure {
+    why: String,
+    wait: std::time::Duration,
+}
+
+/// A [`FootageSource`] notes that the read it is answering (on this thread) of linked footage (a
+/// `.craftlink` file) failed in a way that can pass: the other application did not answer. An
+/// export then waits `wait` and asks again ([`LinkedReads`]).
+pub fn note_link_failure(why: &str, wait: std::time::Duration) {
+    LINK_FAILURE.set(Some(LinkFailure { why: why.to_string(), wait }));
+}
+
+/// An export's rule for linked footage, whether or not it may render without missing files: a
+/// read that failed in a way that can pass is asked once more after the pause, and one that fails
+/// again fails the export. A preview has none: it neither waits nor fails.
+#[derive(Clone, Copy)]
+pub struct LinkedReads<'a> {
+    /// The export's first failure.
+    pub failure: &'a std::sync::OnceLock<String>,
+    /// Set when the export is to stop: a waiting read gives up at once.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+impl LinkedReads<'_> {
+    /// Whether the export was asked to stop.
+    pub fn stopped(&self) -> bool {
+        self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    /// `read`, a read of the footage at `path`, under this rule. `called_off`: the render's own
+    /// reads were called off.
+    pub fn read<R>(&self, path: &str, called_off: impl Fn() -> bool, read: impl Fn() -> Option<R>) -> Option<R> {
+        LINK_FAILURE.take();
+        let out = read();
+        if out.is_some() {
+            return out;
+        }
+        let Some(first) = LINK_FAILURE.take() else { return out };
+        // (the export fails already: no more waiting)
+        if self.failure.get().is_some() || !self.pause(first.wait, &called_off) {
+            return None;
+        }
+        let out = read();
+        if out.is_none()
+            && let Some(again) = LINK_FAILURE.take()
+        {
+            self.failure.get_or_init(|| format!("Could not read the linked footage {path}: {}", again.why));
+        }
+        out
+    }
+
+    /// Wait `wait`; `false` when the export stops meanwhile.
+    fn pause(&self, wait: std::time::Duration, called_off: &impl Fn() -> bool) -> bool {
+        // (a web page's thread cannot sleep, and it starts no helper)
+        if cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        loop {
+            if self.stopped() || called_off() {
+                return false;
+            }
+            let Some(left) = wait.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else { return true };
+            std::thread::sleep(left.min(std::time::Duration::from_millis(20)));
         }
     }
 }
@@ -340,6 +438,9 @@ impl FootageSource for CancellableFootage<'_> {
     fn called_off(&self) -> bool {
         self.cancel.load(Ordering::Relaxed) || self.inner.called_off()
     }
+    fn linked_reads(&self) -> Option<LinkedReads<'_>> {
+        self.inner.linked_reads()
+    }
     /// Runs `f` with the inner source, collecting the files it reads into `reads`.
     fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
         self.inner.recording(reads, f)
@@ -367,6 +468,127 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
         self.picture(|| self.inner.frame8(item, footage, t, size, float))
+    }
+}
+
+/// A job's view of a [`FootageSource`] with the rule for linked footage ([`LinkedReads`]): every
+/// renderer made over it reads linked footage under that rule, the renderers expressions make
+/// (`sampleImage`) included. One value serves the whole job: memos tell sources apart by their
+/// address.
+pub struct RuledFootage<'a> {
+    pub inner: &'a dyn FootageSource,
+    /// The job's first failure.
+    pub failure: Arc<OnceLock<String>>,
+    /// Set when the job is to stop.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+impl RuledFootage<'_> {
+    /// This job's rule.
+    pub fn rule(&self) -> LinkedReads<'_> {
+        LinkedReads { failure: &self.failure, stop: self.stop }
+    }
+}
+
+impl FootageSource for RuledFootage<'_> {
+    fn linked_reads(&self) -> Option<LinkedReads<'_>> {
+        Some(self.rule())
+    }
+    fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+        self.inner.frame(item, footage, t)
+    }
+    fn frame_at_size(&self, item: ItemId, footage: &Footage, t: Tick, width: u32, height: u32) -> Option<Arc<Image>> {
+        self.inner.frame_at_size(item, footage, t, width, height)
+    }
+    fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+        self.inner.frame_with(item, footage, t, size, float)
+    }
+    fn frame_rows(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, rows: (i64, i64)) -> Option<Arc<Image>> {
+        self.inner.frame_rows(item, footage, t, size, float, rows)
+    }
+    fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
+        self.inner.reads_rows(footage, t)
+    }
+    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+        self.inner.frame8(item, footage, t, size, float)
+    }
+    fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
+        self.inner.audio(item, footage, t, frames, rate)
+    }
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        self.inner.try_audio(item, footage, t, frames, rate)
+    }
+    fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {
+        self.inner.aux(item, footage, t)
+    }
+    fn aux_for(
+        &self,
+        item: ItemId,
+        footage: &Footage,
+        t: Tick,
+        need: &effectcraft_raster::channels3d::AuxNeed,
+    ) -> Option<Arc<effectcraft_raster::AuxChannels>> {
+        self.inner.aux_for(item, footage, t, need)
+    }
+    fn aux_names(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {
+        self.inner.aux_names(item, footage, t)
+    }
+    fn set_aux_footage(&self, paths: &[String]) {
+        self.inner.set_aux_footage(paths)
+    }
+    fn set_aux_needs(&self, needs: &[(String, effectcraft_raster::channels3d::AuxNeed)]) {
+        self.inner.set_aux_needs(needs)
+    }
+    fn set_disk_cache(&self, cache: Option<Arc<crate::disk_cache::DiskCache>>) {
+        self.inner.set_disk_cache(cache)
+    }
+    fn set_localizer(&self, config: Option<LocalizeConfig>) {
+        self.inner.set_localizer(config)
+    }
+    fn localize_status(&self) -> Option<LocalizeReport> {
+        self.inner.localize_status()
+    }
+    fn model(&self, item: ItemId, footage: &Footage) -> Option<Arc<effectcraft_model::Model>> {
+        self.inner.model(item, footage)
+    }
+    fn set_cache_budget(&self, bytes: usize) {
+        self.inner.set_cache_budget(bytes)
+    }
+    fn purge(&self) {
+        self.inner.purge()
+    }
+    fn forget(&self, path: &str) {
+        self.inner.forget(path)
+    }
+    fn set_conform_folder(&self, folder: Option<std::path::PathBuf>) {
+        self.inner.set_conform_folder(folder)
+    }
+    fn cache_budget(&self) -> Option<usize> {
+        self.inner.cache_budget()
+    }
+    fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
+        self.inner.vector_frame(item, footage, scale)
+    }
+    fn cancellable(&self, cancel: &Arc<AtomicBool>, f: &mut dyn FnMut()) {
+        self.inner.cancellable(cancel, f)
+    }
+    fn called_off(&self) -> bool {
+        self.inner.called_off()
+    }
+    fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
+        self.inner.recording(reads, f)
+    }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        self.inner.clock_problem(footage)
+    }
+    fn problem(&self, footage: &Footage) -> Option<String> {
+        self.inner.problem(footage)
+    }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.inner.render_problem(footage, usage)
+    }
+    fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
+        self.inner.item_problem(item)
     }
 }
 

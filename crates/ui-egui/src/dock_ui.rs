@@ -505,7 +505,8 @@ impl EffectcraftApp {
     /// Whether a group's overflow menu is open over a text edit: its button was pressed, and since then neither Escape
     /// nor a press elsewhere closed it. Its button takes the key focus, which focuses no panel then: the panel picked
     /// in the menu says whether the edit goes on ([`panels::viewer_text::panel_clicked`]). Escape, or the button
-    /// again, gives the keyboard back to the text.
+    /// again, gives the keyboard back to the text. A press elsewhere closes the menu too, and is read here like any
+    /// press.
     fn text_edit_menu(&mut self, ctx: &egui::Context, sources: &[DockSource<PanelKind>]) -> bool {
         if self.session.state.text_edit.is_none() {
             self.live_dock.text_edit_menu = false;

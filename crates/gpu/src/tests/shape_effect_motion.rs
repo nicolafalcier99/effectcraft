@@ -278,6 +278,34 @@ fn paired_shape_effect_motion_past_the_sample_limit_is_one_smear_on_both_backend
     same(&cpu, &device);
 }
 
+/// A 2 px shape about 4.7 px from one sample to the next is one streak, not separate copies.
+#[test]
+fn a_thin_paired_move_past_the_sample_limit_is_one_smear_on_both_backends() {
+    let Some(gpu) = gpu() else { return };
+    let (mut s, time) = scene(false, 0.0);
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner_id = s.cid;
+    let inner = s.p.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 16;
+    // 30 px at 20/3 percent; the shape moves 40 px and the precomp 30 px the same way
+    set(&mut inner.layers[0], "transform/scale", Value::Vec3([20.0 / 3.0, 100.0, 100.0]));
+    inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(28.5, 68.5, 30.5);
+    let mut outer = inner.clone();
+    let mut precomp = build::layer(&mut s.p, &outer, "Thin precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+    precomp.switches.collapse = true;
+    precomp.switches.motion_blur = true;
+    set(&mut precomp, "transform/anchor", Value::Vec3([0.0; 3]));
+    precomp.props.prop_mut("transform/position").unwrap().keys = keys(-15.0, 15.0, 0.0);
+    outer.layers = vec![precomp].into();
+    s.cid = s.p.add_item("Thin paired motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+    let image = both(gpu, &s, time);
+    for x in 16..82 {
+        assert!(image.get(x, 30)[3] > 0.005, "separate copies, a hole at {x}: {:?}", image.get(x, 30));
+    }
+}
+
 /// A collapsed shape 72 px wide whose paired move is past a limit of 8 samples: its centre goes
 /// from `from + 2` to `from + 54`, so from 22 every sample covers x = 38..58.
 fn capped(from: f64) -> (Scene, effectcraft_project::ItemId, Tick) {

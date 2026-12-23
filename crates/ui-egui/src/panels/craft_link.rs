@@ -99,7 +99,17 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
         return false;
     }
     let Some(path) = project_of(params) else { return false };
+    // Another project picked from the open dialog (Choose Project...): the composition it was
+    // opened for, and what it has imported for it already, stay.
+    let kept = (app.dialog == Some(Dialog::CraftLinkImport)).then(|| {
+        let d = &mut app.dialog_state.craft_link;
+        (d.place.take(), std::mem::take(&mut d.linked))
+    });
     open(app, path);
+    if let Some((place, linked)) = kept {
+        app.dialog_state.craft_link.place = place;
+        app.dialog_state.craft_link.linked = linked;
+    }
     true
 }
 
@@ -616,6 +626,22 @@ mod tests {
         let mut d = ImportState { path: "/p/film.fcproj".into(), job: Some("task:999".into()), ..ImportState::default() };
         assert!(!poll(&app, &mut d));
         assert!(d.job.is_none() && d.listed && !d.errors.is_empty(), "neither running nor in the log: an error, not a spinner for ever");
+    }
+
+    /// Choose Project... goes through the file dialog and back into `guard`.
+    #[test]
+    fn choosing_another_project_keeps_the_composition_and_what_came_in() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        let place = crate::panels::craft_link_in::Place { comp: 7, position: None };
+        crate::panels::craft_link_in::open_for(&mut app, "/p/film.fcproj", Some(place.clone()));
+        app.dialog_state.craft_link.linked = vec![3];
+        app.hooks.pick_files = Some(Box::new(|_| vec!["/p/other.fcproj".to_string()]));
+        let d = app.dialog_state.craft_link.clone();
+        finish(&mut app, &ctx, d, &Answer { choose: true, ..Answer::default() });
+        let st = &app.dialog_state.craft_link;
+        assert_eq!(st.path, "/p/other.fcproj", "{:?}", st.errors);
+        assert_eq!((&st.place, st.linked.as_slice()), (&Some(place), [3].as_slice()));
     }
 
     /// Escape in the shortcuts is the Cancel button: it stops the job and places what came in.

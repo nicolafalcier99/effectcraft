@@ -7,6 +7,7 @@ mod exr_scene_linear;
 mod h264_gpu_yuv;
 mod hevc_av1_roundtrip;
 mod hevc_encoder;
+mod linked_reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod mov_audio_sample_positions;
 mod mov_field_order;

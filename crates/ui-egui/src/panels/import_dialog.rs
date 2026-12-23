@@ -347,7 +347,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 let label = ui.label(tr("Frame rate (fps)"));
                 let rate = egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3);
                 // Import Folder also reads this rate, even with no files selected.
-                let fps = ui.add(rate).labelled_by(label.id);
+                let fps = ui.add(crate::widgets::drag_value_reading(rate, "fps")).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
             });
             foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));

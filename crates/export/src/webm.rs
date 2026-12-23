@@ -269,7 +269,7 @@ impl OpusTrack {
         if end > self.cursor {
             let n = (end - self.cursor) as usize;
             let start = Tick(((self.cursor as i128 * TICKS_PER_SECOND as i128) / OPUS_RATE as i128) as i64);
-            self.pcm.extend(mix(job, start, n, OPUS_RATE));
+            self.pcm.extend(mix(job, start, n, OPUS_RATE)?);
             self.cursor = end;
         }
         let fs = craft_audio::opus::Encoder::FRAME_SIZE * self.channels;
@@ -477,7 +477,7 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
+        let pcm = job.timed(Stage::Audio, || mix(job, t, k as usize, sr).map(|pcm| pcm_bytes(&pcm, fmt, aiff)))?;
         write(&pcm)?;
         done += k;
         let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;

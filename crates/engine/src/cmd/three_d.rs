@@ -463,7 +463,7 @@ fn edit_view(s: &mut Session, cid: ItemId, pos: usize, v: View3D, navigate: bool
             return Ok(v);
         }
         navigation_start(s, cid, pos, t)?
-    } else if orbit && (v.is_fixed() || views(s, cid).cam(v, w, h).ortho) {
+    } else if orbit && s.orbit_replaces_view(cid, v) {
         camera::persp_from(&views(s, cid).cam(v, w, h), w)
     } else {
         return Ok(v);
@@ -614,6 +614,9 @@ fn last_view(s: &mut Session, p: &Value) -> Result<Value> {
     let own = View3D::Scratch(vs.active() as u8);
     if matches!(last, View3D::Scratch(_)) && last != own {
         if vs.current != own {
+            if vs.is_locked(own) {
+                return Err(bad("view.3d.last", "this pane's Custom view is locked"));
+            }
             for cameras in [&mut vs.cams, &mut vs.bases] {
                 match cameras.get(&last).copied() {
                     Some(c) => cameras.insert(own, c),

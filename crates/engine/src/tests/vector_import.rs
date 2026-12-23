@@ -468,12 +468,30 @@ fn a_vector_thumbnail_one_pixel_over_is_not_halved() {
     assert_eq!(px.len(), 63 * 63 * 4);
 }
 
-/// Create Shapes from Text keeps the text's Background, as a bottom group that draws the box.
+/// Create Shapes from Text keeps the text's Background, as a bottom group that draws the box as it
+/// is on screen, expressions included.
 #[test]
 fn create_shapes_from_text_keeps_the_background() {
+    /// Every `paddingX` expression gives 60.
+    struct WidePadding;
+    impl effectcraft_render::ExprHost for WidePadding {
+        fn eval(
+            &self,
+            _: &effectcraft_render::EvalCtx,
+            _: &effectcraft_project::Layer,
+            prop: &effectcraft_project::Property,
+            value: &KV,
+        ) -> Result<KV, String> {
+            Ok(if prop.match_id == "paddingX" { KV::Scalar(60.0) } else { value.clone() })
+        }
+    }
     let (mut s, lid) = text_session();
     let cid = s.active_comp_id().unwrap();
     s.execute("layer.setTextBackground", json!({"layer": lid})).unwrap();
+    s.expr = Some(std::sync::Arc::new(WidePadding));
+    let project = std::sync::Arc::make_mut(&mut s.project);
+    let layer = project.comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(lid)).unwrap();
+    layer.props.prop_mut("text/background/paddingX").unwrap().expr = Some(effectcraft_project::Expression { text: "wide".into(), enabled: true });
     let text_img = s.render(cid, s.time(), RenderOpts::default());
     s.execute("layer.select", json!({"layers": [lid]})).unwrap();
     s.execute_checked("layer.create", json!({"op": "shapesFromText"})).unwrap();

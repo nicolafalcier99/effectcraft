@@ -197,7 +197,10 @@ Commands (CLI, MCP, control channel):
   Photoshop file edited in PhotoCraft or Photoshop shows its new pixels without File ▸ Reload
   Footage. It is not an undo step and doesn't modify the project; a layer item stays on its layer
   (found again by name), and a file that can't be read yet (still being written) is tried again once it changes again.
-  `footage.reloadChanged` runs the same check once (CLI, agents)
+  An image sequence keeps the frames its item names (a picked range stays that range); File ▸ Reload
+  Footage picks up frames added to its folder. Craft Link's `.craftlink` files are not compared: the
+  app reads one again, away from the interface, when the project it shows is saved.
+  `footage.reloadChanged` runs the same check once, link files included (CLI, agents)
 - `import.unlabeledAlpha`: alpha of TGA / TIFF / movie footage (Ask opens Interpret Footage;
   Guess takes premultiplied for movies, straight for stills)
 - `import.dragImportAs`: layered files dropped on the window import as footage or a comp
@@ -290,6 +293,11 @@ Commands (CLI, MCP, control channel):
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
 - `threeD.viewPresetNextId`: the id the next saved view preset gets; it only goes up, so a
   deleted preset's id is never given again (`prefs.set` cannot lower it)
+- View presets are shared by all running copies of the app. Deleting one with
+  `view.deletePreset` puts its panes on Default. When a preset is found to be gone otherwise
+  (another copy deleted it, also before a project is opened), a pane that had moved its view keeps
+  that angle as its Custom view, unless that Custom view is locked; any other pane on it shows
+  Default
 - `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
 - `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
 - `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),

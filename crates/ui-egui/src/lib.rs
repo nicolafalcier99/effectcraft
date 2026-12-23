@@ -380,6 +380,25 @@ struct InputWaiter {
     reply: Sender<serde_json::Value>,
 }
 
+/// Craft Link in the window: the watcher of the linked projects and the reading of link items
+/// away from the interface thread (opening one starts FilmCraft's helper and reads its project).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct LinkWork {
+    /// Stamps the projects `.craftlink` footage items point to, started with the first link item.
+    watcher: Option<effectcraft_link::watch::Watcher>,
+    /// The project the reads below belong to.
+    epoch: Option<u64>,
+    /// Wakes the window when a read ends.
+    wake: Option<egui::Context>,
+    /// Link files still to read.
+    queue: std::collections::BTreeSet<String>,
+    /// The answers of the worker reading now.
+    answers: Option<std::sync::mpsc::Receiver<effectcraft_engine::footage_reload::LinkAnswer>>,
+    /// Link files that could not be read, or whose pictures were not answered: read again later.
+    retry: effectcraft_link::watch::Retry,
+}
+
 pub struct EffectcraftApp {
     pub session: Session,
     pub ui: UiState,
@@ -529,10 +548,9 @@ pub struct EffectcraftApp {
     footage_watcher: Option<effectcraft_engine::footage_reload::Watcher>,
     /// The project revision and preference the watched set was last computed for.
     footage_watch_key: Option<(u64, String, bool)>,
-    /// Craft Link: the worker that stamps the projects `.craftlink` footage items point to
-    /// ([`Self::tick_craft_links`]), started with the first link item.
+    /// Craft Link: what [`Self::tick_craft_links`] keeps between ticks.
     #[cfg(not(target_arch = "wasm32"))]
-    link_watcher: Option<effectcraft_link::watch::Watcher>,
+    link_watcher: Option<LinkWork>,
     /// The project revision the watched link files were last collected for.
     #[cfg(not(target_arch = "wasm32"))]
     link_watch_revision: Option<u64>,

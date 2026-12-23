@@ -399,6 +399,33 @@ fn an_alt_right_drag_over_the_track_points_dollies_the_3d_view() {
     }
 }
 
+/// With the After Effects + Blender keys Alt + right-drag on a locked 3D view over the track
+/// points does nothing but say the view is locked: it is no marquee, so the selection stays.
+#[test]
+fn an_alt_right_drag_over_the_track_points_of_a_locked_view_keeps_the_selection() {
+    let mut h = ae_blender_keys("view.3d.custom1");
+    h.state_mut().session.execute("view.lock", json!({"value": true})).unwrap();
+    h.state_mut().session.execute("camera.selectPoints", json!({"points": [0]})).unwrap();
+    h.run_steps(2);
+    let (selected, eye) = (h.state().session.state.camera_points.clone(), custom1_eye(&h));
+    let at = rect(&h, "viewer.cameraTracker.point.7").center();
+    let (button, modifiers) = (egui::PointerButton::Secondary, egui::Modifiers::ALT);
+    h.input_mut().events.push(egui::Event::ModifiersChanged(modifiers));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.input_mut().events.push(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers });
+    h.step();
+    for i in 1..=8 {
+        h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(20.0, 12.0) * i as f32));
+        h.step();
+    }
+    h.input_mut().events.push(egui::Event::PointerButton { pos: at + egui::vec2(160.0, 96.0), button, pressed: false, modifiers });
+    h.run_steps(3);
+    assert_eq!(h.state().session.state.camera_points, selected, "the selection stays");
+    assert_eq!(custom1_eye(&h), eye, "the view stays");
+    assert!(h.state().ui.status.contains("locked"), "{}", h.state().ui.status);
+}
+
 /// A view locked (`view.lock`, from a script) while a middle-drag or an Alt + right-drag over the
 /// track points is under way stops there: the view stays where the lock found it, the status line
 /// says why, and the middle-drag does not go on as a pan of the flat picture. Breaks if the

@@ -388,7 +388,10 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     }
     s.state.selected_keys.len().hash(&mut h);
     s.state.selected_props.len().hash(&mut h);
-    s.state.project_selection.len().hash(&mut h);
+    // Which items, not how many: Edit ▸ Copy follows whether a composition is among them, and the
+    // Project panel's focus.
+    s.state.project_selection.iter().for_each(|i| i.0.hash(&mut h));
+    app.ui.focused.hash(&mut h);
     s.state.selected_vertices.len().hash(&mut h);
     s.state.clipboard.len().hash(&mut h);
     s.state.key_clipboard.len().hash(&mut h);
@@ -841,6 +844,22 @@ mod tests {
         let spec = build(&app);
         let entry = spec.items().into_iter().find(|i| i.command == "file.runScript" && i.params == script).unwrap();
         assert_eq!(entry.shortcut.as_deref(), Some("Cmd+Alt+Shift+F8"));
+    }
+
+    /// Edit ▸ Copy depends on which item is selected and on the focused panel, not on how many are.
+    #[test]
+    fn another_selection_or_focus_of_the_same_size_changes_the_state_key() {
+        use crate::dock::PanelKind;
+        let mut app = app();
+        let ids: Vec<_> = app.session.project.items.keys().copied().take(2).collect();
+        app.ui.focused = PanelKind::Project;
+        app.session.state.project_selection = ids[..1].to_vec();
+        let first = state_key(&app);
+        app.session.state.project_selection = ids[1..].to_vec();
+        let second = state_key(&app);
+        assert_ne!(first, second);
+        app.ui.focused = PanelKind::Timeline;
+        assert_ne!(state_key(&app), second);
     }
 
     /// #1630: a checked Window menu entry closes its panel; an unchecked one opens it.

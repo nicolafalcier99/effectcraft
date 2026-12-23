@@ -5,7 +5,9 @@
 //! [`targets::frame_time`], the same count the listing of `open` promised. Its time is the exact
 //! tick the frame starts at, never seconds as a float. The picture comes from the same call the
 //! automation backend uses for a session with no window ([`Session::render_rgba8_alpha`]): final
-//! quality, 8 bits a channel, rows from the top.
+//! quality, 8 bits a channel, rows from the top. A linked sequence inside the composition is read
+//! as an export reads it ([`RuledFootage`]): a frame that would lack it is an error, not a
+//! picture the other application would keep.
 
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ use craft_link::framing::MAX_PAYLOAD;
 use craft_link::{Alpha, FrameData, LinkError};
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
+use effectcraft_engine::render::RuledFootage;
 
 use crate::project_cache::Loaded;
 use crate::targets;
@@ -86,7 +89,15 @@ fn render_timed(session: &Session, comp: ItemId, frame: i64, max_side: u32, tran
     let time = targets::frame_time(c, frame);
     let started = Instant::now();
     let opts = effectcraft_engine::render::RenderOpts { scale, backend: effectcraft_engine::render::Backend::Auto, ..Default::default() };
-    let img = session.render(comp, time, opts);
+    // (no stop: the client ends a helper that takes too long; the waits are a few seconds)
+    let linked = RuledFootage { inner: session.footage.as_ref(), failure: Default::default(), stop: None };
+    let mut renderer = session.renderer(opts);
+    renderer.footage = &linked;
+    renderer.linked = Some(linked.rule());
+    let img = renderer.comp_frame(comp, time);
+    if let Some(why) = linked.failure.get() {
+        return Err(LinkError::Remote(why.clone()));
+    }
     let rendered = Instant::now();
     let rgba = if transparent { img.to_rgba8() } else { img.to_rgba8_over(c.background) };
     let stages = Stages { render: rendered - started, convert: rendered.elapsed(), gpu: session.accel.is_some() };
@@ -219,6 +230,61 @@ mod tests {
             assert!(w >= 1 && h >= 1);
             assert_eq!(rgba.len(), (w * h * 4) as usize);
         }
+    }
+
+    /// A linked sequence whose first `.0` picture reads are not answered.
+    struct Unanswered(std::sync::atomic::AtomicUsize);
+
+    impl effectcraft_engine::render::FootageSource for Unanswered {
+        fn frame(
+            &self,
+            _: ItemId,
+            _: &effectcraft_engine::project::Footage,
+            _: effectcraft_engine::time::Tick,
+        ) -> Option<std::sync::Arc<effectcraft_engine::render::Image>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.0.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                effectcraft_engine::render::note_link_failure("FilmCraft did not answer", Duration::from_millis(5));
+                return None;
+            }
+            Some(std::sync::Arc::new(effectcraft_engine::render::Image::filled(16, 16, [0.0, 1.0, 0.0, 1.0])))
+        }
+    }
+
+    /// A composition showing one linked sequence, its first `unanswered` reads not answered.
+    fn linked(unanswered: usize) -> (Session, ItemId) {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::{Footage, FootageKind, ItemKind, LayerSource, build};
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Link", "width": 16, "height": 16, "duration": 1.0, "frameRate": 10})).unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let project = std::sync::Arc::make_mut(&mut s.project);
+        let held = project.comp(comp).unwrap().clone();
+        let footage = Footage {
+            path: "/nowhere/cut.craftlink".into(),
+            kind: FootageKind::Video,
+            has_video: true,
+            width: 16,
+            height: 16,
+            frame_rate: held.frame_rate,
+            duration: held.duration,
+            ..Default::default()
+        };
+        let item = project.add_item("cut", Label::Red, None, ItemKind::Footage(footage));
+        let layer = build::layer(project, &held, "cut", LayerSource::Footage { item }, (16, 16), None);
+        project.comp_mut(comp).unwrap().layers.push(layer);
+        s.footage = std::sync::Arc::new(Unanswered(unanswered.into()));
+        (s, comp)
+    }
+
+    #[test]
+    fn a_frame_without_its_linked_picture_is_an_error_not_an_answer() {
+        let (s, comp) = linked(1);
+        let (w, _, rgba) = render(&s, comp, 0, 0, true).expect("the second answer completes the frame");
+        assert!(pixel(&rgba, w, 8, 8)[1] > 224, "the linked picture is in the frame");
+        let (s, comp) = linked(usize::MAX);
+        let why = render(&s, comp, 0, 0, true).expect_err("the linked picture is missing").to_string();
+        assert!(why.contains("cut.craftlink") && why.contains("did not answer"), "{why}");
     }
 
     #[test]

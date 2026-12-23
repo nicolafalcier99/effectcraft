@@ -845,10 +845,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             }
             // Path editing keeps vertices and tangents visible without the layer's transform
             // box competing with them (#1220). The path's own free-transform box is separate.
-            let editing_path = paths.iter().any(|p| {
-                p.layer == l.id && (app.ui.tool.is_pen() || (app.ui.tool == Tool::Selection && sel_vertices.iter().any(|v| v.layer == l.id && v.mask == p.uid)))
-            });
-            if editing_path {
+            if ov::editing_path(app, ectx, l) {
                 continue;
             }
             let Some((m, q, _)) = layer_quad(ectx, l) else {
@@ -1550,7 +1547,7 @@ fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, s
 
 /// Drag a path point (and the other selected ones), selecting it first (Shift: adding it).
 fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
-    let inv = h.l2c.inverse()?;
+    let inv = drag_inverse(&h.l2c)?;
     let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
     let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
     if !selected {
@@ -1562,7 +1559,7 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
 
 /// Pull new symmetric tangents out of a path point.
 fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
-    let inv = h.l2c.inverse()?;
+    let inv = drag_inverse(&h.l2c)?;
     Some(Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press })
 }
 
@@ -1580,7 +1577,7 @@ fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, pre
 }
 
 fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
-    let inv = h.l2c.inverse()?;
+    let inv = drag_inverse(&h.l2c)?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
 }
 
@@ -1615,21 +1612,23 @@ fn arrow_drag(
 ) -> Option<Gesture> {
     let comp = ectx.comp;
     let l = comp.layer(lid)?;
-    let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
+    l.transform()?;
+    let p0 = stored_position(ectx, l);
     // The arrow of one selected layer moves every selected 3D layer along that
     // axis (After Effects): the others go the way the grabbed arrow points, as far
     // on screen as it does. A 2D layer has no 3D axis and stays, and so does a
-    // layer whose parent is flattened.
+    // layer whose parent is flattened. So does a layer at or behind the camera (the camera the
+    // view looks through), and one the drag has nothing to give: writing its unchanged Position
+    // would still key it.
     let object = app.session.prefs.three_d.axis_space == "object";
     let lead = tools::axis_lead(ectx, l, axis, map.zoom, object);
     let mut layers: Vec<MoveLayer> = tools::axis_weights(ectx, l, axis, lead.as_ref(), object).map(|(wx, wy)| (lid, p0, wx, wy)).into_iter().collect();
-    for o in selected_others(app, comp, lid).into_iter().filter(|o| o.is_3d()) {
-        if let Some(tr) = o.transform()
-            && let Some((wx, wy)) = tools::axis_weights(ectx, o, axis, lead.as_ref(), object)
-        {
-            layers.push((o.id, ectx.v3(o, tr, "position", [0.0; 3]), wx, wy));
+    for o in selected_others(app, comp, lid).into_iter().filter(|o| o.is_3d() && anchor_in_comp(ectx, o).is_some()) {
+        if let Some((wx, wy)) = tools::axis_weights(ectx, o, axis, lead.as_ref(), object) {
+            layers.push((o.id, stored_position(ectx, o), wx, wy));
         }
     }
+    layers.retain(|(_, _, wx, wy)| *wx != [0.0; 3] || *wy != [0.0; 3]);
     // A layer whose parent is moved too rides along: moving it as well would add the drag twice.
     let led = led_by_a_moved_ancestor(comp, &layers);
     // Alt duplicates the layers and moves the copies along the axis.
@@ -1650,7 +1649,8 @@ fn layers_drag(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, l: Layer
         .filter_map(|id| comp.layer(*id))
         .filter(|l| !l.switches.locked)
         .filter_map(|l| {
-            let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
+            l.transform()?;
+            let p0 = stored_position(ectx, l);
             let (ax, ay) = drag_axes(ectx, l);
             Some((l.id, p0, ax, ay))
         })
@@ -1705,7 +1705,7 @@ fn off_pin_drag(
     app.session.history.merge_key = None;
     let merge = drag_merge_key(ui);
     let (pin, made_mesh) = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
-    let inv = fx2c(ectx, l).inverse()?;
+    let inv = drag_inverse(&fx2c(ectx, l))?;
     (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap"), made_mesh })
 }
 
@@ -1730,11 +1730,11 @@ fn rotate_tool_drag(
         let sign = layer.as_ref().map_or(1.0, |l| rotation_sign(ectx, l));
         let others = selected_others(app, comp, l)
             .into_iter()
-            .filter_map(|o| Some((o.id, ectx.f(o, o.transform()?, "rotation", 0.0), rotation_sign(ectx, o) * sign)))
+            .map(|o| (o.id, stored_value(ectx, o, "rotation").map_or(0.0, |v| v.as_f64()), rotation_sign(ectx, o) * sign))
             .collect();
         let anchor = layer.as_ref().and_then(|l| anchor_in_comp(ectx, l));
         let pivot = anchor.unwrap_or(cpt);
-        let rot = layer.as_ref().and_then(|l| l.transform().map(|tr| ectx.f(l, tr, "rotation", 0.0))).unwrap_or(0.0);
+        let rot = layer.as_ref().and_then(|l| stored_value(ectx, l, "rotation")).map_or(0.0, |v| v.as_f64());
         // The turn counts from where the button went down, as in After Effects: by the
         // time the drag registers the pointer has already swept some way round the anchor.
         // A press on the anchor (or with no anchor to turn about) has no direction, so
@@ -1822,16 +1822,23 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             Tool::PanBehind => pick(app, ectx, cpt, false).and_then(|l| {
                 let layer = comp.layer(l)?;
                 let tr = layer.transform()?;
+                let shown = ectx.v3(layer, tr, "anchor", [0.0; 3]);
                 let (l2c, _) = l2c(ectx, layer);
                 let l2p = ectx.local_matrix(layer);
                 let l2p = Mat3([[l2p.0[0][0], l2p.0[0][1], 0.0], [l2p.0[1][0], l2p.0[1][1], 0.0], [0.0, 0.0, 1.0]]);
                 Some(Gesture::Anchor {
                     layer: l,
-                    start_anchor: ectx.v3(layer, tr, "anchor", [0.0; 3]),
-                    start_pos: ectx.v3(layer, tr, "position", [0.0; 3]),
+                    start_anchor: stored_value(ectx, layer, "anchor").map_or([0.0; 3], |v| v.as_vec3()),
+                    start_pos: stored_position(ectx, layer),
+                    shown_anchor: [shown[0], shown[1]],
                     // From where the button went down (the drag starts a few points later).
                     start: map.to_comp(press),
-                    inv: l2c.inverse().unwrap_or(Mat3::IDENTITY),
+                    // A layer scaled to nothing has no inverse and keeps the anchor drag in comp
+                    // pixels; one seen edge-on starts none.
+                    inv: match l2c.inverse() {
+                        Some(_) => drag_inverse(&l2c)?,
+                        None => Mat3::IDENTITY,
+                    },
                     l2p,
                     own: effectcraft_engine::viewer::layer_targets(ectx, layer, false, app.session.state.snap_features),
                     anchor_only: mods.alt,
@@ -1863,7 +1870,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     PinPart::Center => {}
                 }
                 let l = comp.layer(h.layer)?;
-                let inv = fx2c(ectx, l).inverse()?;
+                let inv = drag_inverse(&fx2c(ectx, l))?;
                 if mods.command {
                     let lp = inv.apply(gv2(cpt[0], cpt[1]));
                     let began = ui.input(|i| i.time);
@@ -1894,13 +1901,14 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             // A press on a mask's outline selects that mask's points and a drag moves them all, for every
             // mask of the layer, not only through its points. The arrows and box handles drawn over it go first.
             Tool::Selection if outline_at(press).is_some() => outline_at(press).and_then(|(p, edge)| {
-                // As the point branch: a layer with no inverse (scaled to nothing) is not dragged.
-                let inv = p.m.inverse()?;
                 let all: Vec<serde_json::Value> = (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect();
                 let held = app.session.state.selected_vertices.iter().filter(|v| v.layer == p.layer && v.mask == p.uid).count();
                 if held != all.len() {
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": all, "add": mods.shift}));
                 }
+                // As the point branch: a layer with no inverse (scaled to nothing, or seen edge-on)
+                // is not dragged.
+                let inv = drag_inverse(&p.m)?;
                 // What snaps is the outline where it was taken, not the pointer a few points beside it.
                 Some(Gesture::Vertices { start: map.to_comp(press), src: edge, applied: [0.0; 2], inv, layer: p.layer })
             }),
@@ -1920,13 +1928,14 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     layer.and_then(|layer| {
                         let tr = layer.transform()?;
                         let (l2c, _) = l2c(ectx, &layer);
-                        let inv = l2c.inverse()?;
+                        // A layer seen edge-on starts no box scale (the gizmo's handles still work).
+                        let inv = drag_inverse(&l2c)?;
                         let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
                         let lp = inv.apply(gv2(cpt[0], cpt[1]));
                         let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
                         Some(Gesture::Scale {
                             layer: lid,
-                            start_scale: ectx.v3(&layer, tr, "scale", [100.0; 3]),
+                            start_scale: stored_value(ectx, &layer, "scale").map_or([100.0; 3], |v| v.as_vec3()),
                             start_local: [lp.x - a[0], lp.y - a[1]],
                             handle: [hp[0] - a[0], hp[1] - a[1]],
                             anchor: [a[0], a[1]],
@@ -1935,7 +1944,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                             inv,
                             others: selected_others(app, comp, lid)
                                 .into_iter()
-                                .filter_map(|o| Some((o.id, ectx.v3(o, o.transform()?, "scale", [100.0; 3]))))
+                                .map(|o| (o.id, stored_value(ectx, o, "scale").map_or([100.0; 3], |v| v.as_vec3())))
                                 .collect(),
                         })
                     })
@@ -2295,12 +2304,12 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
             ring @ Gesture::RotateAxis { .. } => gizmo3d::turn(app, ui, gid, ring, pos, mods.shift, &merge),
             handle @ Gesture::ScaleAxis { .. } => gizmo3d::scale(app, handle, pos, mods.shift, &merge),
-            Gesture::Anchor { layer, start_anchor, start_pos, start, inv, l2p, own, anchor_only } => {
+            Gesture::Anchor { layer, start_anchor, start_pos, shown_anchor, start, inv, l2p, own, anchor_only } => {
                 // Pan Behind snaps the anchor point (to its own layer's box, other layers' features,
                 // guides and the grid); Shift keeps the move to one axis.
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
                 let d = one_axis(raw, mods.shift);
-                let anchor_c = inv.inverse().map(|m| m.apply(gv2(start_anchor[0], start_anchor[1]))).unwrap_or(gv2(start[0], start[1]));
+                let anchor_c = inv.inverse().map(|m| m.apply(gv2(shown_anchor[0], shown_anchor[1]))).unwrap_or(gv2(start[0], start[1]));
                 let want = [anchor_c.x + d[0], anchor_c.y + d[1]];
                 let q = vt::SnapQuery { exclude: &[layer], sources: &[want], mods, extra: &own, along_x: drag_axis(raw, mods.shift) };
                 let sc = vt::snap_with(app, &ctx, ectx, &map, &q);
@@ -2504,7 +2513,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
-                    create_shape(app, tool, start, end, mods);
+                    create_shape(app, ectx, tool, start, end, mods);
                 }
                 Gesture::Overlay(ov::Drag::Roi { start, keep }) => {
                     let c = map.to_comp(pos);
@@ -2747,7 +2756,10 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         && !text_owns
         && tool == Tool::Selection
         && let Some(pos) = resp.interact_pointer_pos()
-        && let Some((l, m)) = vertex_at(pos, false).map(|h| (h.layer, h.mask)).or_else(|| ov::segment_at(&paths, &map, pos, 6.0).map(|s| (s.0, s.1)))
+        && let Some((l, m)) = vertex_at(pos, false).map(|h| (h.layer, h.mask)).or_else(|| {
+            // (a gizmo handle over the outline takes the press, so the outline has no click there)
+            ov::segment_at(&paths, &map, pos, 6.0).filter(|_| !on_gizmo_handle(tool, &v.axis_hits, &v.gizmo_hits, pos)).map(|s| (s.0, s.1))
+        })
     {
         // Double-click a path: all its points selected in a free-transform box (Layer ▸ Mask and
         // Shape Path ▸ Free Transform Points), so dragging any of them, or inside the box, moves
@@ -2898,7 +2910,8 @@ use geometry::{
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};
-pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
+pub(crate) use geometry::{drag_inverse, from_effect_space, fx2c, in_front, l2c, layer_outline, layer_quad, path_vertex_delta};
+use geometry::{stored_position, stored_value};
 use gesture::{Gesture, HANDLE, ROTO_HINT, VERTEX_GRAB, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use multiview::{close_menu as close_view_menu, toggle_menu as toggle_view_menu, view_menu};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};

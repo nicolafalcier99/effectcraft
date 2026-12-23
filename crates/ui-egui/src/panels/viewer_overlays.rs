@@ -8,14 +8,14 @@
 use effectcraft_engine::commands::expr_tools::eval_ctx;
 use effectcraft_engine::geom::{Mat3, Vec2, vec2 as gv2};
 use effectcraft_engine::keyframe::ShapePath;
-use effectcraft_engine::project::{AutoOrient, Comp, GroupKind, Layer, LayerId, Property};
+use effectcraft_engine::project::{AutoOrient, Comp, GroupKind, Layer, LayerId, PropGroup, Property};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
 use effectcraft_engine::{KeyRef, VertexRef};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
 
-use super::viewer::ViewerMap;
+use super::viewer::{ViewerMap, drag_inverse};
 use crate::EffectcraftApp;
 use crate::state::Tool;
 
@@ -142,7 +142,8 @@ pub(crate) fn segment_at<'a>(paths: impl IntoIterator<Item = &'a PathInfo>, map:
 /// The screen distance from `pos` to the cubic `c` (path space, `m` takes it to the comp) and the
 /// Bezier parameter of the nearest point. An affine `m` keeps it a cubic on screen, so the nearest
 /// point is exact however big or magnified the curve is. A projective one (a 3D layer) is measured to
-/// straight pieces, split until none lies more than about half a point off its chord.
+/// straight pieces, split until none lies more than about half a point off its chord; what reaches
+/// behind the camera is left out.
 fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) -> Option<(f32, f64)> {
     let screen = |q: [f64; 2]| {
         let cq = m.apply(gv2(q[0], q[1]));
@@ -177,7 +178,21 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
     work.reverse();
     while let Some((t0, p0, t1, p1, depth)) = work.pop() {
         let tm = (t0 + t1) / 2.0;
+        // Which of the piece's five samples are in front of the camera.
+        let seen = [0.0, 0.25, 0.5, 0.75, 1.0].map(|part| {
+            let q = cubic(c[0], c[1], c[2], c[3], t0 + (t1 - t0) * part);
+            super::viewer::in_front(m, q)
+        });
+        if !seen.contains(&true) {
+            continue;
+        }
         let pm = at(tm);
+        // A piece that crosses the near plane is split down to it.
+        if seen.contains(&false) && depth < MAX_DEPTH {
+            work.push((tm, pm, t1, p1, depth + 1));
+            work.push((t0, p0, tm, pm, depth + 1));
+            continue;
+        }
         let off = |part: f32| at(t0 + (t1 - t0) * f64::from(part)).distance(p0.lerp(p1, part));
         let dev = pm.distance(p0.lerp(p1, 0.5)).max(off(0.25)).max(off(0.75));
         if !(dev <= 0.25 || depth >= MAX_DEPTH) {
@@ -192,7 +207,10 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
             work.push((t0, p0, tm, pm, depth + 1));
             continue;
         }
-        for (from, to, ta, tb) in [(p0, pm, t0, tm), (pm, p1, tm, t1)] {
+        for (from, to, ta, tb, drawn) in [(p0, pm, t0, tm, seen[0] && seen[2]), (pm, p1, tm, t1, seen[2] && seen[4])] {
+            if !drawn {
+                continue;
+            }
             let piece = to - from;
             let len2 = piece.length_sq();
             let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
@@ -313,6 +331,37 @@ pub(crate) fn draw_form_preview(app: &mut EffectcraftApp, painter: &egui::Painte
     }
 }
 
+/// The masks of `l` whose paths the viewer shows, evaluated: all but a mask the open dialog
+/// previews and, with Hide Locked Masks, the locked ones.
+fn shown_masks<'a>(app: &EffectcraftApp, ectx: &EvalCtx, l: &'a Layer) -> Vec<(&'a PropGroup, ShapePath, [u8; 3], bool)> {
+    let previewed = previewed_mask(app, ectx.comp_id).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
+    let Some(masks) = l.masks() else { return Vec::new() };
+    masks
+        .groups()
+        .filter(|g| Some(g.uid) != previewed)
+        .filter_map(|g| {
+            let GroupKind::Mask { color, locked, .. } = g.kind else { return None };
+            if locked && app.session.state.hide_locked_masks {
+                return None;
+            }
+            let sp = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned())?;
+            Some((g, sp, color, locked))
+        })
+        .collect()
+}
+
+/// Whether a path of the selected layer `l` is being edited: a Pen tool with a shown path on the
+/// layer, or the Selection tool with a selected point of a shown path. The layer's transform
+/// controls (box, anchor point, 3D gizmo) then stay away, in every pane.
+pub(crate) fn editing_path(app: &EffectcraftApp, ectx: &EvalCtx, l: &Layer) -> bool {
+    let pen = app.ui.tool.is_pen();
+    if !app.ui.viewer.show_masks || !(pen || app.ui.tool == Tool::Selection) {
+        return false;
+    }
+    let edited = |uid: u64| pen || app.session.state.selected_vertices.iter().any(|v| v.layer == l.id && v.mask == uid);
+    shown_masks(app, ectx, l).iter().any(|(g, ..)| edited(g.uid)) || effectcraft_engine::viewer::shape_paths(ectx, l).iter().any(|(uid, _)| edited(*uid))
+}
+
 /// Draw the masks and (on shape layers) shape paths of a selected layer with their vertices;
 /// selected vertices show their tangent handles. Collects vertex hits and paths.
 #[allow(clippy::too_many_arguments)]
@@ -332,16 +381,8 @@ pub(crate) fn draw_paths(
 ) {
     let (m, _) = super::viewer::l2c(ectx, l);
     let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool, bool)> = vec![];
-    let previewed = previewed_mask(app, ectx.comp_id).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
-    if let Some(masks) = l.masks() {
-        for g in masks.groups().filter(|g| Some(g.uid) != previewed) {
-            let GroupKind::Mask { color, locked, .. } = g.kind else { continue };
-            if locked && app.session.state.hide_locked_masks {
-                continue;
-            }
-            let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { continue };
-            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true, locked));
-        }
+    for (g, sp, color, locked) in shown_masks(app, ectx, l) {
+        list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true, locked));
     }
     for (uid, sp) in effectcraft_engine::viewer::shape_paths(ectx, l) {
         let im = effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY);
@@ -1037,7 +1078,7 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
 /// Start a free-transform drag on the box: a handle scales about the opposite one (corners both
 /// axes, edges one), inside moves, just outside a corner rotates about the centre.
 pub(crate) fn begin_ft_drag(f: &FtBox, press: Pos2, map: &ViewerMap) -> Option<Drag> {
-    let inv = f.m.inverse()?;
+    let inv = drag_inverse(&f.m)?;
     let c = map.to_comp(press);
     let lp = inv.apply(gv2(c[0], c[1]));
     let lp = [lp.x, lp.y];
@@ -1065,12 +1106,12 @@ pub(crate) fn begin_feather(app: &mut EffectcraftApp, ectx: &EvalCtx, paths: &[P
     let _ = ectx;
     for p in paths.iter().filter(|p| p.is_mask) {
         if let Some((i, _)) = p.feather.iter().find(|(_, h)| h.distance(press) < 7.0) {
-            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: p.m.inverse()? });
+            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: drag_inverse(&p.m)? });
         }
     }
     let masks: Vec<PathInfo> = paths.iter().filter(|p| p.is_mask).cloned().collect();
     let (layer, uid, seg, t) = segment_at(&masks, map, press, 10.0)?;
-    let inv = masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m.inverse()?;
+    let inv = drag_inverse(&masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m)?;
     let r = app.session.execute("mask.featherPoint.add", json!({"layer": layer.0, "mask": uid, "segment": seg, "t": t, "radius": 0}));
     match r {
         Ok(v) => Some(Drag::Feather { layer, mask: uid, index: v["index"].as_u64()? as usize, inv }),
