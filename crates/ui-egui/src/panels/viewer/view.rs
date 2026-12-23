@@ -33,13 +33,12 @@ pub(super) fn aux_views(
     app.frames.retain_panes(&side);
     let ctx = ui.ctx().clone();
     // A switch of the active pane's view: nothing it asked for through the last one may show.
-    let active_look = egui::Id::unique("viewer-active-look");
     let look = look_at(app, cid, active);
-    let was: Option<(u64, usize, PaneLook)> = ctx.data(|d| d.get_temp(active_look));
+    let was: Option<ActiveLook> = ctx.data(|d| d.get_temp(active_look_id()));
     if was.is_some_and(|(c, pos, was)| c == cid.0 && pos == active && !look.follows(was)) {
         app.frames.viewer_switched();
     }
-    ctx.data_mut(|d| d.insert_temp(active_look, (cid.0, active, look)));
+    ctx.data_mut(|d| d.insert_temp(active_look_id(), (cid.0, active, look)));
     // (a comp with no 3D layer has the one view)
     let label_of = |app: &EffectcraftApp, views: &three_d::Views3D, pos: usize| {
         if comp.has_3d() { super::pane_view_label(app, views, comp, pos) } else { crate::i18n::tr("Active Camera").to_string() }
@@ -254,23 +253,38 @@ fn scroll_inactive(
 /// standing in meanwhile (`multiview::stand_in`). A half-float frame (the display pass draws it)
 /// is not handed over, nor a frame of a region (the region of interest, the Extended Viewer's
 /// area), also one turned off while its frame is still on screen: a side pane draws the whole
-/// comp. Only a frame the viewer showed as the whole comp's is handed over.
+/// comp. Only a frame the viewer showed as the whole comp's is handed over. Without a hand-over
+/// the pane keeps its last side picture only while that is still its view's ([`note_left`]).
 pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: ItemId) {
-    let Some((comp, old)) = app.ui.viewer.shown_for else { return };
+    let active = multiview::active_pos(app, cid);
+    // The pane that was active in the last pass and is not in this one. It may have shown no
+    // frame of its own, so it need not be the one whose frame is on screen.
+    let last: Option<ActiveLook> = ctx.data(|d| d.get_temp(active_look_id()));
+    let left = last.filter(|(c, pos, _)| *c == cid.0 && *pos != active).map(|(_, pos, _)| pos);
+    let handed = hand_frame_over(app, ctx, cid);
+    if let Some(pos) = left.filter(|pos| handed != Some(*pos)) {
+        note_left(app, ctx, cid, pos);
+    }
+}
+
+/// Make the frame on screen the picture of the pane that showed it, a side pane now. The position
+/// of that pane, or `None` when its frame cannot be handed over (see [`hand_over`]).
+fn hand_frame_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: ItemId) -> Option<usize> {
+    let (comp, old) = app.ui.viewer.shown_for?;
     let shown = multiview::shown_positions(app, cid, app.session.state.view_layout.max(1));
     if comp != cid.0 || old == multiview::active_pos(app, cid) || !shown.contains(&old) {
-        return;
+        return None;
     }
-    let Some((on_screen, key)) = app.viewer_shown else { return };
+    let (on_screen, key) = app.viewer_shown?;
     if app.ui.viewer.shown_region != Some((key, None)) {
-        return;
+        return None;
     }
     let tex = match (&app.viewer_native, &app.viewer_tex) {
         (Some((id, k, _)), _) if on_screen == Some(*id) && *k == key => app.viewer_native.take().map(|(id, _, f)| PaneTex::Gpu { id, _frame: f }),
         (_, Some(t)) if on_screen == Some(t.handle.id()) && t.key == key => app.viewer_tex.take().map(|t| PaneTex::Cpu(t.handle)),
         _ => None,
     };
-    let Some(tex) = tex else { return };
+    let tex = tex?;
     app.viewer_shown = None;
     app.viewer_shown_render_time = None;
     app.viewer_image = None;
@@ -283,6 +297,22 @@ pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: Item
     let look = look_at(app, cid, old);
     // (the pane was switched, and the frame on screen was still its last view's)
     pic.other_view = !ctx.data(|d| d.get_temp::<ShownLook>(shown_look_id())).is_some_and(|s| s.pos == old && s.key == key && look.follows(s.look));
+    pic.look = Some(look);
+    ctx.data_mut(|d| d.insert_temp(id, pic));
+    Some(old)
+}
+
+/// The side pane at layout position `pos` of comp `cid` was active until now and gets no frame
+/// handed over. Its record dates from before: bring it to the view the pane has now, or a
+/// navigation made while it was active would pass for one of the side pane, and a picture of the
+/// view it left would stand in for this one.
+fn note_left(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, pos: usize) {
+    let id = egui::Id::unique(("viewer-aux", pos));
+    let Some(mut pic) = ctx.data(|d| d.get_temp::<PanePicture>(id)) else { return };
+    let look = look_at(app, cid, pos);
+    // (the view of the frames the side pane asks for)
+    let view = crate::app::viewer_frames::view_key(look.cam.map(|c| c.state()), look.camera);
+    pic.other_view = pic.drawn.as_ref().is_none_or(|(k, _)| k.view != view);
     pic.look = Some(look);
     ctx.data_mut(|d| d.insert_temp(id, pic));
 }
@@ -356,6 +386,13 @@ fn look_at(app: &EffectcraftApp, cid: ItemId, pos: usize) -> PaneLook {
         Some(comp) => PaneLook::of(&views, comp, pos),
         None => PaneLook { view: views.view_at(pos), camera: None, has_3d: false, custom: [None; 2], cam: None },
     }
+}
+
+/// The comp, the layout position and the view of the active pane, as last laid out.
+type ActiveLook = (u64, usize, PaneLook);
+
+fn active_look_id() -> egui::Id {
+    egui::Id::unique("viewer-active-look")
 }
 
 /// The view the frame on screen in the active pane was made through.

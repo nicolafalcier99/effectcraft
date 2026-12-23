@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::{View3D, Views3D};
 use effectcraft_engine::render::{NoFootage, Renderer};
+use effectcraft_engine::viewer::FrameEncoding;
 use effectcraft_ui_egui::EffectcraftApp;
-use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, to_color_image};
+use effectcraft_ui_egui::frames::{F16Frame, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, to_color_image};
 use effectcraft_ui_egui::panels::viewer::shown_frame_key;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
@@ -80,9 +81,15 @@ impl Held {
         jobs.into_iter().for_each(|(job, done)| Self::finish(job, done));
     }
     fn finish(job: RemoteJob, done: RemoteDone) {
+        // (32 bpc asks for half floats, as the real workers give)
+        let half = job.opts.skip_hdr_step;
         let image = Renderer::new(&job.project, &NoFootage, job.opts).comp_frame(job.comp, job.t);
-        let rgba = to_color_image(&image).pixels.iter().flat_map(|c| c.to_array()).collect();
-        done(Ok(RemoteFrame { width: image.width, height: image.height, pixels: RemotePixels::Rgba8(rgba), ms: 1.0 }));
+        let pixels = if half {
+            RemotePixels::F16(F16Frame::from_image(&image, FrameEncoding::of(&job.project.settings, true)).bits().to_vec())
+        } else {
+            RemotePixels::Rgba8(to_color_image(&image).pixels.iter().flat_map(|c| c.to_array()).collect())
+        };
+        done(Ok(RemoteFrame { width: image.width, height: image.height, pixels, ms: 1.0 }));
     }
 }
 
@@ -626,6 +633,47 @@ fn a_region_of_interest_frame_is_not_handed_to_a_side_pane() {
     assert!(!side.contains(&region), "the bottom-right pane does not draw the region's frame as its picture: {side:?}");
     h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
     settle(&mut h);
+}
+
+/// Pane 0 (Top) becomes the active one, is set to Left and orbited, then pane 3 is pressed while
+/// no frame can land, with `setup` applied first: a frame of the active pane that cannot be handed
+/// over. Pane 0 must not go back to Top's picture, under the outlines of its orbited view.
+fn assert_a_left_pane_drops_its_old_picture(setup: impl FnOnce(&mut Session)) {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, "aeBlender", Some(frames.clone()));
+    setup(&mut h.state_mut().session);
+    settle(&mut h);
+    let top = rect_of(&h, "viewer.pane.0");
+    let picture = *images_in(&h, top).first().unwrap_or_else(|| panic!("the Top pane draws its picture"));
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    settle(&mut h);
+    h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "left"})).unwrap();
+    settle(&mut h);
+    let from = empty_point(&h, 0);
+    drag_with(&mut h, from, from + egui::vec2(64.0, 24.0), PointerButton::Primary, Modifiers::ALT, &[], &[]);
+    settle(&mut h);
+    assert_eq!(views(&h).view_at(0), View3D::Scratch(0), "the drag orbited the pane into its Custom view");
+    frames.hold();
+    h.state_mut().session.execute("view.activatePane", json!({"position": 3})).unwrap();
+    h.run_steps(4);
+    assert_eq!(views(&h).active(), 3);
+    let now = images_in(&h, top);
+    assert!(!now.contains(&picture), "the pane draws Top's picture again: {now:?}");
+    frames.release();
+}
+
+#[test]
+fn a_pane_navigated_while_active_at_32_bpc_drops_its_old_picture() {
+    assert_a_left_pane_drops_its_old_picture(|s| {
+        s.execute("file.projectSettings", json!({"bitDepth": 32})).unwrap();
+    });
+}
+
+#[test]
+fn a_pane_navigated_while_active_with_a_region_drops_its_old_picture() {
+    assert_a_left_pane_drops_its_old_picture(|s| {
+        s.execute("view.setRegionOfInterest", json!({"rect": [100, 50, 200, 100]})).unwrap();
+    });
 }
 
 /// Wait, with no UI pass, until the frame workers have nothing queued or rendering.
