@@ -784,7 +784,7 @@ fn a_double_click_on_a_ring_over_a_precomp_opens_nothing() {
 }
 
 /// A ring or scale handle drag turns or scales every selected 3D layer from its own value, as one
-/// undo step; a locked layer and a 2D layer stay.
+/// undo step; a locked layer stays, and so does a 2D layer, except under the Z ring.
 #[test]
 fn a_ring_or_scale_drag_takes_every_selected_3d_layer() {
     let (mut h, solid) = harness(1, "effectcraft");
@@ -808,7 +808,8 @@ fn a_ring_or_scale_drag_takes_every_selected_3d_layer() {
     let turned = rot(&mut h, solid, "rotation");
     assert!(turned.abs() > 20.0, "turned {turned}");
     assert!((rot(&mut h, other, "rotation") - turned - 20.0).abs() < 1e-6, "the difference stays");
-    assert_eq!((rot(&mut h, locked, "rotation"), rot(&mut h, flat, "rotation")), (0.0, 0.0));
+    assert_eq!(rot(&mut h, locked, "rotation"), 0.0);
+    assert!((rot(&mut h, flat, "rotation") - turned).abs() < 1e-6, "the Z ring takes the 2D layer too");
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!((rot(&mut h, solid, "rotation"), rot(&mut h, other, "rotation")), (0.0, 20.0), "one undo step");
     settle(&mut h);
@@ -816,7 +817,79 @@ fn a_ring_or_scale_drag_takes_every_selected_3d_layer() {
     let a = centre(&h, &format!("viewer.anchor.{solid}"));
     drag_with(&mut h, x, x + (x - a).normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
     assert!(pos3(&mut h, other, "scale")[0] > 130.0, "the other selected layer scaled");
+    assert_eq!(pos3(&mut h, flat, "scale")[0], 100.0, "the 2D layer is not scaled");
     assert_eq!(pos3(&mut h, locked, "scale")[0], 100.0);
+}
+
+/// A front view with three solids selected: the ring harness's 3D one, another 3D one (Rotation
+/// 10°) and a 2D one (Rotation 20°).
+fn three_selected() -> (Harness<'static, EffectcraftApp>, [u64; 3]) {
+    let (mut h, a) = harness(1, "effectcraft");
+    let s = &mut h.state_mut().session;
+    let mut add = |x: f64, r: f64, three_d: bool| {
+        let id = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 60, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": three_d})).unwrap();
+        let position = if three_d { json!([x, 90.0, 0.0]) } else { json!([x, 90.0]) };
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": position})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/rotation", "value": r})).unwrap();
+        id
+    };
+    let (b, flat) = (add(100.0, 10.0, true), add(540.0, 20.0, false));
+    s.execute("layer.select", json!({"layers": [a, b, flat]})).unwrap();
+    settle(&mut h);
+    (h, [a, b, flat])
+}
+
+/// A quarter turn of the pointer clockwise round the Z ring of `layer`.
+fn turn_z_ring(h: &mut Harness<'_, EffectcraftApp>, layer: u64) {
+    let ring = centre(h, &format!("viewer.gizmo.{layer}.ring.z"));
+    let a = centre(h, &format!("viewer.anchor.{layer}"));
+    drag_with(h, ring, a + clockwise(ring - a), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+}
+
+/// Under a parent mirrored left to right a layer's Rotation runs the other way on screen: the ring of
+/// another selected layer turns it the same way on screen, so its value goes the other way.
+#[test]
+fn a_ring_turns_a_selected_layer_under_a_mirrored_parent_the_same_way_on_screen() {
+    let (mut h, [a, b, _]) = three_selected();
+    let s = &mut h.state_mut().session;
+    let mirror = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setParent", json!({"layers": [b], "parent": mirror})).unwrap();
+    s.execute("prop.set", json!({"layer": mirror, "path": "transform/scale", "value": [-100.0, 100.0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    settle(&mut h);
+    let b0 = rot(&mut h, b, "rotation");
+    turn_z_ring(&mut h, a);
+    let r = rot(&mut h, a, "rotation");
+    assert!(r.abs() > 20.0, "the grabbed layer turned: {r}");
+    assert!((rot(&mut h, b, "rotation") - b0 + r).abs() < 1e-6, "the mirrored layer's value goes the other way");
+}
+
+/// The Z ring turns every selected layer the way the pointer goes, also where one of them shows its back
+/// (turned half round by its Y Rotation or its Orientation), so that its Rotation runs the other way on
+/// screen. Breaks if only a mirrored parent counts.
+#[test]
+fn a_z_ring_turns_layers_seen_from_the_front_and_the_back_the_same_way_on_screen() {
+    for (a_back, b_back) in [(false, true), (true, false), (true, true)] {
+        let (mut h, [a, b, flat]) = three_selected();
+        let s = &mut h.state_mut().session;
+        if a_back {
+            s.execute("prop.set", json!({"layer": a, "path": "transform/rotationY", "value": 180.0})).unwrap();
+        }
+        if b_back {
+            s.execute("prop.set", json!({"layer": b, "path": "transform/orientation", "value": [0.0, 180.0, 0.0]})).unwrap();
+        }
+        settle(&mut h);
+        turn_z_ring(&mut h, a);
+        // What each layer's Rotation says, as a turn clockwise on screen.
+        let seen = |back: bool, value: f64| if back { -value } else { value };
+        let went = seen(a_back, rot(&mut h, a, "rotation"));
+        assert!(went > 20.0, "backs {a_back} {b_back}: the grabbed layer turned with the pointer: {went}");
+        let other = seen(b_back, rot(&mut h, b, "rotation") - 10.0);
+        let two_d = rot(&mut h, flat, "rotation") - 20.0;
+        assert!((other - went).abs() < 1e-6, "backs {a_back} {b_back}: the other 3D layer turned {other}, the grabbed one {went}");
+        assert!((two_d - went).abs() < 1e-6, "backs {a_back} {b_back}: the 2D layer turned {two_d}, the grabbed one {went}");
+    }
 }
 
 /// A ring over a mask's outline takes the press, as the pointer there says: the layer turns and

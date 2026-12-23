@@ -6,6 +6,7 @@
 //! takes an arrow first, then a scale handle, then a ring, then the box handles and the layer
 //! itself; the middle of the gizmo stays the anchor point's free drag.
 
+use std::collections::HashMap;
 use std::f64::consts::TAU;
 
 use effectcraft_engine::geom::{Mat4, Vec3, vec3};
@@ -16,7 +17,7 @@ use serde_json::json;
 
 use super::{
     EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, anchor_in_comp, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor,
-    rotate_value, selected_others, stored_value, three_d, turn_delta,
+    rotate_value, rotation_sign, selected_others, stored_value, three_d, turn_delta,
 };
 
 /// The axes' colours: X red, Y green, Z blue.
@@ -395,16 +396,26 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> 
     out
 }
 
+/// The columns of the homogeneous map from `a·u + b·v + centre`, as (a, b, 1), to comp pixels.
+fn plane_columns(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> [[f64; 3]; 3] {
+    let [r0, r1, _, r3] = pc.0;
+    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
+    [column(u, 0.0), column(v, 0.0), column(centre, 1.0)]
+}
+
+fn determinant([[a, d, g], [b, e, h], [c, f, i]]: [[f64; 3]; 3]) -> f64 {
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
 /// The plane through `centre` spanned by the ring radii `u` and `v` (world), traced back from the
 /// projection `pc` (to comp pixels): `pc` takes the plane's point `centre + a·u + b·v` to
 /// `(x·w, y·w, w)`, comp pixel `(x, y)` with `w` positive in front of the camera, which is a 3 x 3
 /// matrix times `(a, b, 1)`. Its inverse, returned, takes `(x, y, 1)` back to `(a, b, 1) / w`.
 /// None when it has no inverse (the plane seen edge-on).
 fn plane_from_comp(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> Option<[[f64; 3]; 3]> {
-    let [r0, r1, _, r3] = pc.0;
-    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
-    let ([a, d, g], [b, e, h], [c, f, i]) = (column(u, 0.0), column(v, 0.0), column(centre, 1.0));
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    let columns = plane_columns(pc, centre, u, v);
+    let [[a, d, g], [b, e, h], [c, f, i]] = columns;
+    let det = determinant(columns);
     let inv = [[e * i - f * h, c * h - b * i, b * f - c * e], [f * g - d * i, a * i - c * g, c * d - a * f], [d * h - e * g, b * g - a * h, a * e - b * d]]
         .map(|row| row.map(|x| x / det));
     (det != 0.0 && inv.iter().flatten().all(|x| x.is_finite())).then_some(inv)
@@ -545,9 +556,27 @@ pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], a
     }
 }
 
+/// −1 when a growing (Z) Rotation turns `l` counter-clockwise in the current view, otherwise 1,
+/// also for a 3D layer seen edge-on: a 3D layer by the side of it the view sees, through its own
+/// turn and its parents', a 2D one by its parent ([`rotation_sign`]).
+fn z_turn_sign(ectx: &EvalCtx, l: &Layer) -> f64 {
+    if !l.is_3d() {
+        return rotation_sign(ectx, l);
+    }
+    let Some((tr, [_, _, frame])) = l.transform().zip(rotation_frames(ectx, l)) else { return 1.0 };
+    let turned = ectx.parents_matrix(l) * frame * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
+    let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
+    let centre = ectx.world_matrix(l).apply(Vec3::from(ectx.v3(l, tr, "anchor", [0.0; 3])));
+    let columns = plane_columns(&pc, centre, turned.apply_vec(vec3(1.0, 0.0, 0.0)), turned.apply_vec(vec3(0.0, 1.0, 0.0)));
+    // (edge-on the determinant is 0 but for rounding)
+    let size: f64 = columns.iter().map(|c| c.iter().map(|x| x * x).sum::<f64>().sqrt()).product();
+    if determinant(columns) < -1e-9 * size { -1.0 } else { 1.0 }
+}
+
 /// The drag a press at `press` on `part` starts: a ring turns its Rotation about the anchor point,
 /// a scale handle scales, and every other selected, unlocked 3D layer that has the property turns
-/// or scales with it, each from its own value. With `alt` (Option) the layers are copied first and
+/// or scales with it, each from its own value. The Z ring turns selected 2D layers too, and each
+/// layer the same way on screen ([`z_turn_sign`]). With `alt` (Option) the layers are copied first and
 /// the copies turn or scale, as an Option-drag on the layer or an arrow moves copies (DESIGN §6);
 /// the copy and the drag are one undo step, and the layers themselves turn if the copy fails.
 pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, part: &Part, press: Pos2, alt: bool) -> Option<Gesture> {
@@ -558,11 +587,17 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
         PartKind::Ring { .. } => *rotation,
         PartKind::Scale { .. } => "scale",
     };
+    let z_ring = property == "rotation";
+    let lead_sign = if z_ring { z_turn_sign(ectx, l) } else { 1.0 };
+    // Which way each other layer's value goes for the lead's: read before an Alt copy is made.
+    let signs: HashMap<LayerId, f64> =
+        if z_ring { selected_others(app, ectx.comp, l.id).into_iter().map(|o| (o.id, z_turn_sign(ectx, o) * lead_sign)).collect() } else { HashMap::new() };
     // (A layer at or behind the camera stays: turning the camera the view looks through would swing
     // the whole view.)
     let others: Vec<&Layer> = selected_others(app, ectx.comp, l.id)
         .into_iter()
-        .filter(|o| o.is_3d() && anchor_in_comp(ectx, o).is_some() && o.transform().is_some_and(|tr| tr.get(property).is_some()))
+        .filter(|o| if o.is_3d() { anchor_in_comp(ectx, o).is_some() } else { z_ring })
+        .filter(|o| o.transform().is_some_and(|tr| tr.get(property).is_some()))
         .collect();
     // (read off the layers as the press found them: their copies start out the same)
     let mut ids: Vec<u64> = std::iter::once(l.id).chain(others.iter().map(|o| o.id)).map(|id| id.0).collect();
@@ -584,7 +619,7 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
             last_angle: plane_angle_at(plane, press),
             turned: 0.0,
             start: turned_from(l),
-            others: rest.map(|(id, o)| (id, turned_from(o))).collect(),
+            others: rest.map(|(id, o)| (id, turned_from(o), signs.get(&o.id).copied().unwrap_or(1.0))).collect(),
             plane: *plane,
             free: *free,
         },
@@ -624,8 +659,8 @@ pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Ge
     let Some(rotation) = ROTATIONS.get(axis) else { return };
     let value = rotate_value(start, turned, shift);
     let path = format!("transform/{rotation}");
-    for (lid, from) in std::iter::once((layer, start)).chain(others) {
-        let v = from + (value - start);
+    for (lid, from, sign) in std::iter::once((layer, start, 1.0)).chain(others) {
+        let v = from + (value - start) * sign;
         let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": path, "value": v, "merge": merge, "editAllSelected": true}));
     }
 }

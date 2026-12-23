@@ -100,8 +100,9 @@ pub(super) enum Gesture {
         turned: f64,
         /// The Rotation as the drag began.
         start: f64,
-        /// The other layers the drag turns, with their Rotation as it began.
-        others: Vec<(LayerId, f64)>,
+        /// The other layers the drag turns: (layer, its Rotation as the drag began, ±1: which way
+        /// its value goes for the grabbed layer's).
+        others: Vec<(LayerId, f64, f64)>,
         /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a screen point to
         /// the point of the plane it shows, whose angle round the anchor point is the Rotation's.
         plane: [[f64; 3]; 3],
