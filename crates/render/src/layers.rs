@@ -214,7 +214,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Scaled comp pixel → output pixel: the region of interest's offset.
-    fn out_matrix(&self) -> Mat3 {
+    pub(crate) fn out_matrix(&self) -> Mat3 {
         match self.roi_offset() {
             Some((x, y, _, _)) => Mat3::translate(vec2(-x, -y)),
             None => Mat3::IDENTITY,
@@ -260,6 +260,12 @@ impl<'a> Renderer<'a> {
             samples: c.motion_blur_samples,
             limit: c.motion_blur_adaptive_limit,
         }
+    }
+
+    /// When the layer's shutter opens and closes, in seconds from the frame time.
+    pub(crate) fn shutter_span(&self, ctx: &EvalCtx) -> (f64, f64) {
+        let sh = self.shutter(ctx);
+        (sh.offset(0, 2), sh.offset(1, 2))
     }
 
     /// Whether a layer moves within the shutter: its own motion blur, or that of a collapsed
@@ -363,11 +369,14 @@ impl<'a> Renderer<'a> {
     fn effect_source_window(&self, ctx: &EvalCtx, layer: &Layer, times: Option<&[Tick]>) -> Option<SourceWindow> {
         let at = |ctx: &EvalCtx| {
             let contents = layer.props.sub("contents")?;
-            let scale = self.raster_scale(ctx, layer);
+            let (scale, clip) = self.raster(ctx, layer);
             let window = super::shapes::raster_bounds(ctx, layer, contents)
-                .map(|bounds| bounds.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0)))
-                .and_then(|bounds| super::text::raster_window(bounds, scale, self.raster_clip(ctx, layer)));
-            let (width, height, offset) = window.unwrap_or((1, 1, [0.0; 2]));
+                .map(|bounds| {
+                    let reach = super::text::CONTENT_REACH;
+                    bounds.intersect(kurbo::Rect::new(-reach, -reach, reach, reach))
+                })
+                .and_then(|bounds| super::text::fitted_window(bounds, scale, clip, super::text::CONTENT_SIDE));
+            let (width, height, offset, scale) = window.unwrap_or((1, 1, [0.0; 2], scale));
             Some(SourceWindow { size: [width, height], offset, scale })
         };
         let Some(times) = times else { return at(ctx) };

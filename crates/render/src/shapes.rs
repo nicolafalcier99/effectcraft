@@ -767,8 +767,11 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, cli
         .collect();
     let Some(b) = resolved.iter().map(|r| r.2).reduce(|a, b| a.union(b)) else { return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s } };
     // Keep buffers sane for runaway geometry.
-    let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
-    let Some((w, h, offset)) = crate::text::raster_window(b, s, clip) else { return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s } };
+    let reach = crate::text::CONTENT_REACH;
+    let b = b.intersect(kurbo::Rect::new(-reach, -reach, reach, reach));
+    let Some((w, h, offset, s)) = crate::text::fitted_window(b, s, clip, crate::text::CONTENT_SIDE) else {
+        return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s };
+    };
     let m = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
     let px_rect = |r: kurbo::Rect| -> Option<PxRect> {
         let x0 = (r.x0 * s + offset[0]).floor().max(0.0);
@@ -857,6 +860,33 @@ pub(crate) fn raster_bounds(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) 
             draw_bounds(draw, &paths)
         })
         .reduce(|a, b| a.union(b))
+}
+
+/// [`content_bounds`] and [`raster_bounds`] of a shape layer, from one pass over its contents.
+pub(crate) fn extent(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> crate::text::Extent {
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    let union = |a: Option<kurbo::Rect>, b: Option<kurbo::Rect>| a.into_iter().chain(b).reduce(|a, b| a.union(b));
+    let mut e = crate::text::Extent::default();
+    for draw in &draws {
+        let paths: Vec<BezPath> = draw.slots.iter().filter_map(|&i| arena.get(i).cloned()).filter(|path| !path.elements().is_empty()).collect();
+        e.painted = union(e.painted, visual_bounds(draw, &paths));
+        if draw.opacity > 0.0 {
+            e.padded = union(e.padded, draw_bounds(draw, &paths));
+        }
+    }
+    e
+}
+
+/// `[top, left, width, height]` of a shape layer in layer pixels, as `sourceRectAtTime` reports it
+/// to expressions and scripts: what [`render`] paints, stroke and anti-aliasing padding included.
+/// Measured from the geometry, because the buffer of large content is drawn at a lower scale.
+pub fn source_rect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> [f64; 4] {
+    let reach = crate::text::CONTENT_REACH;
+    raster_bounds(ctx, layer, contents)
+        .map(|b| b.intersect(kurbo::Rect::new(-reach, -reach, reach, reach)))
+        .filter(|b| b.width() > 0.0)
+        .map_or([0.0; 4], |b| [b.y0, b.x0, b.width().ceil(), b.height().ceil()])
 }
 
 /// Layer-space visual bounds of a shape layer's painted contents (half the stroke width

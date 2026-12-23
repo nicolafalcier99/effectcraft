@@ -359,6 +359,8 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     if !layer.switches.effects
         || layer.effects().is_none_or(|f| f.children.is_empty())
         || styles::active(ctx, layer)
+        // A long line whose effects change no pixel: cut to the frame, not a whole layer.
+        || r.cut_with_idle_effects(ctx, layer)
         // Unchanged since the last frame: the cached result uploads once (the usual path).
         || r.layer_is_static(ctx, layer)
     {

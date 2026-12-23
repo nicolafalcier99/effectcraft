@@ -1468,6 +1468,32 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
 /// Buffer pixels kept around a clip (see [`raster_window`]).
 const CLIP_PAD: f64 = 24.0;
 
+/// The longest side of a text or shape layer's buffer: longer content is drawn at a lower scale.
+/// It leaves effects room to grow the buffer before their own limit of 16 384 pixels a side.
+pub(crate) const CONTENT_SIDE: f64 = 15_360.0;
+
+/// The most pixels of a text or shape layer's buffer (1 GiB of f32 RGBA).
+const CONTENT_PIXELS: f64 = (1u64 << 26) as f64;
+
+/// How far from the layer's origin content is still drawn (layer pixels), so runaway geometry
+/// can't take the rest of the layer's sharpness with it.
+pub(crate) const CONTENT_REACH: f64 = 100_000.0;
+
+/// [`raster_window`] at scale `s`, or, when that buffer would have a side over `side` pixels or
+/// more than [`CONTENT_PIXELS`], at a lower scale at which it fits, so the content is never cut
+/// at the buffer's edge. Also returns the scale: the one the buffer is to be drawn at.
+pub(crate) fn fitted_window(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>, side: f64) -> Option<(u32, u32, [f64; 2], f64)> {
+    let seen = clip.map_or(b, |c| b.intersect(c));
+    let (w, h) = (seen.width().max(0.0), seen.height().max(0.0));
+    // The pixels `raster_window` adds around the content, rounding included.
+    let pad = if clip.is_some() { 2.0 * CLIP_PAD + 6.0 } else { 6.0 };
+    let fit = ((side - pad) / w).min((side - pad) / h).min((CONTENT_PIXELS / (w * h)).sqrt());
+    // Steps of a sixteenth of an octave: content whose size changes a little (typing, motion
+    // blur samples) keeps one scale.
+    let s = if fit < s { 2f64.powf((fit.log2() * 16.0).floor() / 16.0) } else { s };
+    raster_window(b, s, clip).map(|(w, h, offset)| (w, h, offset, s))
+}
+
 /// The buffer for content bounds `b` (layer space) at scale `s`: (width, height, layer → buffer
 /// offset), two pixels of padding around it. With `clip`, only the pixels of that grid inside
 /// `clip`, padded by [`CLIP_PAD`]: a whole-pixel window of the whole buffer's grid. Its pixels are
@@ -1497,6 +1523,63 @@ pub(crate) fn raster_window(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>) -
     Some((w, h, [full[0] - x0, full[1] - y0]))
 }
 
+/// What a text or shape layer draws (layer space), measured from one layout.
+#[derive(Default)]
+pub(crate) struct Extent {
+    /// The painted bounds ([`crate::frames::paint_bounds`]).
+    pub(crate) painted: Option<kurbo::Rect>,
+    /// The same with stroke, blur and anti-aliasing padding.
+    pub(crate) padded: Option<kurbo::Rect>,
+    /// A drawn text Background's boxes.
+    pub(crate) boxes: Vec<kurbo::Rect>,
+}
+
+impl Extent {
+    /// The part the renderer paints into its buffer at scale `s`; `None` when nothing is drawn.
+    pub(crate) fn drawn(&self, s: f64) -> Option<kurbo::Rect> {
+        // No glyph and no Background: nothing to draw (text that shows no character has no
+        // Background). A Background without glyphs is still drawn: the box is measured from the
+        // text before a Character Value or Offset animator puts in spaces, as when an Opacity
+        // animator hides every letter.
+        let mut b = self.padded.or_else(|| self.boxes.iter().copied().reduce(|a, r| a.union(r)))?;
+        for r in &self.boxes {
+            b = grown_by_pixels(b, *r, s);
+        }
+        Some(b)
+    }
+}
+
+/// The Background to fill.
+fn drawn_background(geom: &TextGeom) -> Option<&TextBackground> {
+    match &geom.background {
+        BackgroundState::Drawn(bg) if bg.color[3] > 0.0 => Some(bg),
+        _ => None,
+    }
+}
+
+fn geom_extent(geom: &TextGeom) -> Extent {
+    let union = |a: Option<kurbo::Rect>, b: kurbo::Rect| Some(a.map_or(b, |a| a.union(b)));
+    let mut e = Extent::default();
+    for g in &geom.glyphs {
+        if let Some(b) = effectcraft_path::bounds(&[g.path()]) {
+            let [bx, by] = axis_reach(&g.m2(), 2.0 * g.bold);
+            let pad = g.stroke_width + 2.0 + g.xf.blur[0].max(g.xf.blur[1]) * 1.5;
+            e.painted = union(e.painted, b);
+            e.padded = union(e.padded, b.inflate(pad + bx, pad + by));
+        }
+    }
+    e.boxes = drawn_background(geom).map(|bg| bg.rects.clone()).unwrap_or_default();
+    for r in &e.boxes {
+        e.painted = union(e.painted, *r);
+    }
+    e
+}
+
+/// The [`Extent`] of a text layer, without painting it.
+pub(crate) fn extent(ctx: &EvalCtx, layer: &Layer) -> Extent {
+    text_geom(ctx, layer).map(|geom| geom_extent(&geom)).unwrap_or_default()
+}
+
 /// Render a text layer into a layer-space buffer at scale `s`.
 pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
     render_in(ctx, layer, s, None)
@@ -1507,32 +1590,10 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, s: f64) -> Buf {
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>) -> Buf {
     let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: s };
     let Some(geom) = text_geom(ctx, layer) else { return empty() };
-    let mut bounds: Option<kurbo::Rect> = None;
-    for g in &geom.glyphs {
-        if let Some(b) = effectcraft_path::bounds(&[g.path()]) {
-            let [bx, by] = axis_reach(&g.m2(), 2.0 * g.bold);
-            let pad = g.stroke_width + 2.0 + g.xf.blur[0].max(g.xf.blur[1]) * 1.5;
-            let b = b.inflate(pad + bx, pad + by);
-            bounds = Some(bounds.map_or(b, |a| a.union(b)));
-        }
-    }
-    let background = match &geom.background {
-        BackgroundState::Drawn(bg) if bg.color[3] > 0.0 => Some(bg),
-        _ => None,
-    };
-    // No glyph and no Background: nothing to draw (text that shows no character has no
-    // Background). A Background without glyphs is still drawn: the box is measured from the
-    // text before a Character Value or Offset animator puts in spaces, as when an Opacity
-    // animator hides every letter.
-    let bounds = bounds.or_else(|| background.and_then(|bg| bg.rects.iter().copied().reduce(|a, r| a.union(r))));
-    let Some(mut b) = bounds else { return empty() };
-    if let Some(bg) = background {
-        for r in &bg.rects {
-            b = grown_by_pixels(b, *r, s);
-        }
-    }
-    let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
-    let Some((w, h, offset)) = raster_window(b, s, clip) else { return empty() };
+    let Some(b) = geom_extent(&geom).drawn(s) else { return empty() };
+    let background = drawn_background(&geom);
+    let b = b.intersect(kurbo::Rect::new(-CONTENT_REACH, -CONTENT_REACH, CONTENT_REACH, CONTENT_REACH));
+    let Some((w, h, offset, s)) = fitted_window(b, s, clip, CONTENT_SIDE) else { return empty() };
     let mut img = Image::new(w, h);
     let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
     draw_glyphs(&geom, &mut img, &base, s, None);
@@ -1554,9 +1615,8 @@ pub fn per_char_planes(ctx: &EvalCtx, layer: &Layer, s: f64) -> Vec<(Buf, Mat4)>
         let Some(b) = effectcraft_path::bounds(std::slice::from_ref(&g.local)) else { continue };
         let pad = g.stroke_width + 2.0 * g.bold + 2.0 + g.xf.blur[0].max(g.xf.blur[1]) * 1.5;
         let b = b.inflate(pad, pad);
-        let w = ((b.width() * s).ceil() as u32 + 4).clamp(1, 4096);
-        let h = ((b.height() * s).ceil() as u32 + 4).clamp(1, 4096);
-        let offset = [-b.x0 * s + 2.0, -b.y0 * s + 2.0];
+        // (a huge character gets a coarser plane, not a cut one)
+        let Some((w, h, offset, s)) = fitted_window(b, s, None, 4096.0) else { continue };
         let mut img = Image::new(w, h);
         let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
         draw_glyphs(&geom, &mut img, &base, s, Some(gi));

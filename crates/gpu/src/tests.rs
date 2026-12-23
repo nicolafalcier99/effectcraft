@@ -612,6 +612,34 @@ fn masks_mattes_and_preserve_transparency() {
     }
 }
 
+/// A line too long for one buffer, cut to the frame on the CPU, composites the same on both.
+#[test]
+fn a_long_crawling_line_matches_the_cpu() {
+    // (with an expression control, which changes no pixel, the line is still cut)
+    for (blur, control) in [(false, false), (true, false), (false, true)] {
+        let mut s = Scene::new(BitDepth::Bpc8);
+        s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+        s.comp.enable_motion_blur = true;
+        let bg = s.solid([0.05, 0.05, 0.1], 97, 61);
+        s.push(bg);
+        let mut l = build::layer(&mut s.p, &s.comp, "Text", LayerSource::Text, (97, 61), None);
+        let doc = effectcraft_keyframe::TextDoc { text: "HEFL".repeat(200), size: 40.0, ..Default::default() };
+        set(&mut l, "text/sourceText", Value::Text(Box::new(doc)));
+        l.switches.motion_blur = blur;
+        l.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, v3(20.0, 45.0)), Keyframe::new(Tick::from_seconds_f64(1.0), v3(-9000.0, 45.0))];
+        if control {
+            let spec = effectcraft_effects::find("ec.control.slider").unwrap();
+            let mut next = s.p.next_id;
+            let g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [97.0, 61.0]);
+            s.p.next_id = next;
+            l.props.sub_mut("effects").unwrap().children.push(g.into());
+        }
+        s.push(l);
+        check(&format!("long line, motion blur {blur}, control {control}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.5)), 0.0);
+    }
+}
+
 #[test]
 fn motion_blur_accumulates_like_the_cpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
