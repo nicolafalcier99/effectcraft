@@ -132,6 +132,12 @@ fn a_wide_shape_keeps_its_end() {
     let (mut p, cid, comp) = setup();
     let l = shape(&mut p, &comp, 30_000.0);
     assert_end_shows("shape", p, cid, l, 0);
+    // (a switched-off effect leaves it cut to the frame, in its own space)
+    let (mut p, cid, comp) = setup();
+    let mut l = shape(&mut p, &comp, 30_000.0);
+    idle_effects(&mut p, &mut l);
+    l.props.sub_mut("effects").unwrap().children.retain(|c| matches!(c, effectcraft_project::Node::Group(g) if !g.enabled));
+    assert_end_shows("shape with a switched-off effect", p, cid, l, 0);
 }
 
 /// A character of per-character 3D text is drawn into a plane of its own.
@@ -174,8 +180,22 @@ enum Look {
     Parented,
     Matted,
     InPrecomp,
+    /// With effects that change no pixel: see [`idle_effects`].
+    IdleEffects,
     /// Crawls left, motion blurred.
     Blurred,
+}
+
+/// Effects that change no pixel: a Slider Control, as drives a crawl, and a switched-off blur.
+fn idle_effects(p: &mut Project, l: &mut Layer) {
+    for (id, enabled) in [("ec.control.slider", true), ("ec.blur.gaussian", false)] {
+        let spec = effectcraft_effects::find(id).unwrap();
+        let mut next = p.next_id;
+        let mut g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [f64::from(W), f64::from(H)]);
+        p.next_id = next;
+        g.enabled = enabled;
+        l.props.sub_mut("effects").unwrap().children.push(g.into());
+    }
 }
 
 /// A comp showing `text` with its layer point `anchor` x at comp (60, 180).
@@ -186,6 +206,7 @@ fn crawl(text: &str, anchor: f64, look: Look) -> (Project, ItemId) {
     set(&mut l, "transform/position", Value::Vec3([60.0, 180.0, 0.0]));
     match look {
         Look::Plain | Look::InPrecomp => {}
+        Look::IdleEffects => idle_effects(&mut p, &mut l),
         Look::Rotated => set(&mut l, "transform/rotation", Value::Scalar(12.0)),
         Look::Doubled => set(&mut l, "transform/scale", Value::Vec3([200.0, 200.0, 100.0])),
         Look::Parented => {
@@ -262,7 +283,7 @@ fn a_long_line_stays_as_sharp_as_a_short_one() {
         (from..from + 60).filter(|&k| k + 8 <= x.len()).min_by(|&a, &b| off(a).total_cmp(&off(b))).unwrap()
     };
     let spots = [("start", 0), ("middle", near(150)), ("end", x.len() - 8)];
-    for look in [Look::Plain, Look::Rotated, Look::Doubled, Look::Parented, Look::Matted, Look::InPrecomp, Look::Blurred] {
+    for look in [Look::Plain, Look::Rotated, Look::Doubled, Look::Parented, Look::Matted, Look::InPrecomp, Look::IdleEffects, Look::Blurred] {
         for (spot, k) in spots {
             let short: String = long.chars().skip(k).take(8).collect();
             let (p, cid) = crawl(&long, x[k], look);
@@ -274,6 +295,13 @@ fn a_long_line_stays_as_sharp_as_a_short_one() {
             // (a precomp's own frame is always cut: compare with the line outside it)
             let (w, wid) = crawl(&long, x[k], if look == Look::InPrecomp { Look::Plain } else { look });
             let soft = differs(&frame(&w, wid, false), &reference, columns);
+            if look == Look::IdleEffects {
+                // Not grown back over the layer's whole rectangle for the Slider Control.
+                let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+                let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+                let buf = r.layer_buf(&ctx, &ctx.comp.layers[0]).unwrap();
+                assert!(buf.img.width < 4 * W, "{spot}: a buffer {} px wide", buf.img.width);
+            }
             eprintln!("{look:?} {spot}: cut {sharp}, whole at a lower scale {soft}");
             assert!(sharp * 3.0 < soft, "{look:?} {spot}: cut {sharp}, whole at a lower scale {soft}");
         }

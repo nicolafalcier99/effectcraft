@@ -615,7 +615,8 @@ fn masks_mattes_and_preserve_transparency() {
 /// A line too long for one buffer, cut to the frame on the CPU, composites the same on both.
 #[test]
 fn a_long_crawling_line_matches_the_cpu() {
-    for blur in [false, true] {
+    // (with an expression control, which changes no pixel, the line is still cut)
+    for (blur, control) in [(false, false), (true, false), (false, true)] {
         let mut s = Scene::new(BitDepth::Bpc8);
         s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
         s.comp.enable_motion_blur = true;
@@ -627,8 +628,15 @@ fn a_long_crawling_line_matches_the_cpu() {
         l.switches.motion_blur = blur;
         l.props.prop_mut("transform/position").unwrap().keys =
             vec![Keyframe::new(Tick::ZERO, v3(20.0, 45.0)), Keyframe::new(Tick::from_seconds_f64(1.0), v3(-9000.0, 45.0))];
+        if control {
+            let spec = effectcraft_effects::find("ec.control.slider").unwrap();
+            let mut next = s.p.next_id;
+            let g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [97.0, 61.0]);
+            s.p.next_id = next;
+            l.props.sub_mut("effects").unwrap().children.push(g.into());
+        }
         s.push(l);
-        check(&format!("long line, motion blur {blur}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.5)), 0.0);
+        check(&format!("long line, motion blur {blur}, control {control}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.5)), 0.0);
     }
 }
 

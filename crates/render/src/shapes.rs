@@ -862,6 +862,22 @@ pub(crate) fn raster_bounds(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) 
         .reduce(|a, b| a.union(b))
 }
 
+/// [`content_bounds`] and [`raster_bounds`] of a shape layer, from one pass over its contents.
+pub(crate) fn extent(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> crate::text::Extent {
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    let union = |a: Option<kurbo::Rect>, b: Option<kurbo::Rect>| a.into_iter().chain(b).reduce(|a, b| a.union(b));
+    let mut e = crate::text::Extent::default();
+    for draw in &draws {
+        let paths: Vec<BezPath> = draw.slots.iter().filter_map(|&i| arena.get(i).cloned()).filter(|path| !path.elements().is_empty()).collect();
+        e.painted = union(e.painted, visual_bounds(draw, &paths));
+        if draw.opacity > 0.0 {
+            e.padded = union(e.padded, draw_bounds(draw, &paths));
+        }
+    }
+    e
+}
+
 /// `[top, left, width, height]` of a shape layer in layer pixels, as `sourceRectAtTime` reports it
 /// to expressions and scripts: what [`render`] paints, stroke and anti-aliasing padding included.
 /// Measured from the geometry, because the buffer of large content is drawn at a lower scale.

@@ -601,11 +601,13 @@ impl<'a> Renderer<'a> {
         if self.cache.is_none() {
             return false;
         }
-        let (scale, draft, blur) = (self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
+        let ((scale, clip), draft, blur) = (self.raster(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
         let prev = ctx.time - ctx.comp.frame_rate.frame_duration();
         let before = ctx.at(prev);
-        let now = self.clipped_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur));
-        now.is_some() && now == self.clipped_key(&before, layer, cache::layer_key(&before, layer, scale, draft, blur))
+        // (the frame before is measured only for a layer that is cut, or may be in 3D)
+        let clip_before = if clip.is_some() || layer.is_3d() { self.raster_clip(&before, layer) } else { None };
+        let now = clipped_key(cache::layer_key(ctx, layer, scale, draft, blur), clip);
+        now.is_some() && now == clipped_key(cache::layer_key(&before, layer, scale, draft, blur), clip_before)
     }
 
     /// Rasterisation scale of a layer's source: the output scale, or — for text and shape layers,
@@ -613,16 +615,32 @@ impl<'a> Renderer<'a> {
     /// footage — the output scale times the layer's on-screen scale (quarter-octave steps, rounded
     /// up, so vector content is drawn at its final size and stays sharp when scaled up).
     pub fn raster_scale(&self, ctx: &EvalCtx, layer: &Layer) -> f64 {
+        self.raster(ctx, layer).0
+    }
+
+    /// Whether `layer` has effects but none that changes a pixel, and is cut to the frame: its
+    /// effect stack then has nothing to do (an accelerator leaves it to the usual path).
+    pub fn cut_with_idle_effects(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !draws_effects(layer) && self.raster_clip(ctx, layer).is_some()
+    }
+
+    /// [`Self::raster_scale`] and [`Self::raster_clip`] together, so the layer is measured (for
+    /// text, laid out) once for both.
+    pub(crate) fn raster(&self, ctx: &EvalCtx, layer: &Layer) -> (f64, Option<kurbo::Rect>) {
         let s = self.opts.scale;
-        let Some(k) = self.screen_scale(ctx, layer) else { return s };
+        let k = self.screen_scale(ctx, layer);
+        let cuttable = matches!(layer.source, LayerSource::Text | LayerSource::Shape) && self.outer.is_none();
+        if k.is_none() && !cuttable {
+            return (s, None);
+        }
+        let extent = layer_extent(ctx, layer);
+        let clip = if cuttable { self.clip_for(ctx, layer, &extent) } else { None };
+        let Some(k) = k else { return (s, clip) };
         // Keep the buffer within about 16 million pixels (of the part the output shows, when
         // only that is rasterised: see `raster_clip`).
-        match paint_bounds(ctx, layer) {
-            Some(b) => {
-                let b = kurbo::Rect::new(b[0], b[1], b[2], b[3]);
-                s * within_pixel_budget(k, self.raster_clip_in(ctx, layer, Some(b)).map_or(b, |c| b.intersect(c)), s)
-            }
-            None => s * k,
+        match extent.painted {
+            Some(b) => (s * within_pixel_budget(k, clip.map_or(b, |c| b.intersect(c)), s), clip),
+            None => (s * k, clip),
         }
     }
 
@@ -703,20 +721,20 @@ impl<'a> Renderer<'a> {
     /// and transmission), Advanced 3D and per-character 3D; or when the visible part can't be
     /// bounded (see [`three_d::compose::visible_clip`]).
     pub(crate) fn raster_clip(&self, ctx: &EvalCtx, layer: &Layer) -> Option<kurbo::Rect> {
-        self.raster_clip_in(ctx, layer, None)
-    }
-
-    /// [`Self::raster_clip`], for a caller that has the layer's painted bounds at hand.
-    fn raster_clip_in(&self, ctx: &EvalCtx, layer: &Layer, painted: Option<kurbo::Rect>) -> Option<kurbo::Rect> {
-        if !matches!(layer.source, LayerSource::Text | LayerSource::Shape) || self.outer.is_some() {
+        // (nothing to measure for a layer that is never cut)
+        if !matches!(layer.source, LayerSource::Text | LayerSource::Shape) || (!layer.is_3d() && !self.flat_clip) {
             return None;
         }
-        let painted = || painted.or_else(|| paint_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3])));
+        self.raster(ctx, layer).1
+    }
+
+    /// [`Self::raster_clip`] of a text or shape layer measured as `extent`.
+    fn clip_for(&self, ctx: &EvalCtx, layer: &Layer, extent: &text::Extent) -> Option<kurbo::Rect> {
         if !layer.is_3d() {
             if !self.flat_clip || self.collapse3d.is_some() {
                 return None;
             }
-            return self.flat_raster_clip(ctx, layer, painted()?);
+            return self.flat_raster_clip(ctx, layer, extent);
         }
         if self.whole_raster
             || self.needs_whole_layer(ctx, layer)
@@ -731,7 +749,7 @@ impl<'a> Renderer<'a> {
             // Behind the camera.
             return Some(v);
         }
-        let b = painted()?;
+        let b = extent.painted?;
         if v.x0 <= b.x0 && v.y0 <= b.y0 && v.x1 >= b.x1 && v.y1 >= b.y1 {
             return None;
         }
@@ -743,36 +761,29 @@ impl<'a> Renderer<'a> {
     /// Whether effects, masks, layer styles or an animator's blur read the layer's pixels
     /// outside the frame.
     fn needs_whole_layer(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
-            || layer.masks().is_some_and(|m| !m.children.is_empty())
+        (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty())) || self.masked_or_styled(ctx, layer)
+    }
+
+    fn masked_or_styled(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        layer.masks().is_some_and(|m| !m.children.is_empty())
             || styles::active(ctx, layer)
             || (matches!(layer.source, LayerSource::Text) && text::animator_blur(ctx, layer))
     }
 
-    /// [`Self::raster_clip`] of a 2D layer with painted bounds `b`: the frame, taken back into
-    /// layer space, for a layer whose whole buffer would be drawn below its on-screen scale.
-    fn flat_raster_clip(&self, ctx: &EvalCtx, layer: &Layer, b: kurbo::Rect) -> Option<kurbo::Rect> {
+    /// [`Self::raster_clip`] of a 2D layer: the frame, taken back into layer space, for a layer
+    /// whose whole buffer would be drawn below its on-screen scale.
+    fn flat_raster_clip(&self, ctx: &EvalCtx, layer: &Layer, extent: &text::Extent) -> Option<kurbo::Rect> {
         let s = self.opts.scale;
+        let b = extent.painted?;
         let wanted = s * within_pixel_budget(self.screen_scale(ctx, layer)?, b, s);
-        // Most layers are far from the buffer's limits: done, without measuring them exactly.
-        if b.width().max(b.height()) * wanted <= text::CONTENT_SIDE * 0.5 {
-            return None;
-        }
-        // The painted bounds leave out the padding the renderer draws: where they fit, measure
-        // what the renderer measures.
         let reach = text::CONTENT_REACH;
         let fits = |r: kurbo::Rect| {
             let r = r.intersect(kurbo::Rect::new(-reach, -reach, reach, reach));
             text::fitted_window(r, wanted, None, text::CONTENT_SIDE).is_none_or(|w| w.3 >= wanted)
         };
-        if fits(b) {
-            let exact = match layer.source {
-                LayerSource::Text => text::raster_bounds(ctx, layer, wanted),
-                _ => layer.props.sub("contents").and_then(|c| shapes::raster_bounds(ctx, layer, c)),
-            };
-            if exact.is_none_or(fits) {
-                return None;
-            }
+        // Most layers fit: done. (The painted bounds leave out the padding the renderer draws.)
+        if fits(b) && extent.drawn(wanted).is_none_or(fits) {
+            return None;
         }
         // (an environment light reads its source layer whole)
         let environment = layer.environment
@@ -782,7 +793,9 @@ impl<'a> Renderer<'a> {
                 .iter()
                 .filter(|l| l.is_light())
                 .any(|l| l.props.sub("lightOptions").and_then(|g| g.get("source")).and_then(|p| ctx.value(l, p).as_layer()) == Some(layer.id.0));
-        if environment || self.needs_whole_layer(ctx, layer) {
+        // A 2D layer's switched-off effects, audio effects and expression controls change no
+        // pixel. (An effected shape layer's effects run in composition space: whole.)
+        if environment || draws_effects(layer) || ctx.effects_in_comp(layer) || self.masked_or_styled(ctx, layer) {
             return None;
         }
         // With motion blur, everything the frame shows while the shutter is open, and half a
@@ -820,15 +833,6 @@ impl<'a> Renderer<'a> {
             }
         }
         seen.map(clip_cells).filter(kurbo::Rect::is_finite)
-    }
-
-    /// A layer content cache key that also names the part rasterised ([`Self::raster_clip`]).
-    pub(crate) fn clipped_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
-        let k = key?;
-        Some(match self.raster_clip(ctx, layer) {
-            Some(c) => raster_clip_key(k, c),
-            None => k,
-        })
     }
 
     /// Draw a Wireframe-quality layer: its bounds as a one-pixel outline.
@@ -1129,6 +1133,11 @@ impl<'a> Renderer<'a> {
                 _ => None,
             })
         };
+        // Expression controls pass pixels through: a layer cut to the frame is not grown back
+        // over its whole rectangle for them.
+        if !adjustment && video().next().is_some() && self.cut_with_idle_effects(ctx, layer) {
+            return;
+        }
         if !adjustment && video().next().is_some() {
             if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
@@ -1369,12 +1378,13 @@ impl<'a> Renderer<'a> {
                 {
                     log.mark_unkeyed();
                 }
-                Some(self.authored(text::render_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))))
+                let (scale, clip) = self.raster(ctx, layer);
+                Some(self.authored(text::render_in(&self.with_reads(ctx), layer, scale, clip)))
             }
-            LayerSource::Shape => layer
-                .props
-                .sub("contents")
-                .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
+            LayerSource::Shape => layer.props.sub("contents").map(|c| {
+                let (scale, clip) = self.raster(ctx, layer);
+                self.authored(shapes::render_in(ctx, layer, c, scale, clip))
+            }),
             _ => None,
         }
     }
@@ -2048,8 +2058,11 @@ impl<'a> Renderer<'a> {
         layer: &Layer,
         mut timing: Option<&mut LayerTiming>,
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
-        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
-        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
+        let key = self.cache.and_then(|_| {
+            let (scale, clip) = self.raster(ctx, layer);
+            clipped_key(cache::layer_key(ctx, layer, scale, self.opts.draft, self.mb_on(ctx, layer)), clip)
+        });
+        let key = self.content_key(ctx, layer, key);
         if let Some((b, files)) = self.cached(key) {
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;
@@ -2098,10 +2111,13 @@ impl<'a> Renderer<'a> {
     /// key were added here only — today neither changes the answer, since `whole_raster` turns
     /// the footage filter off and the content key keeps every key `input_key` gives).
     fn whole_layer_input_key(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<u64> {
-        let key = self.cache.and_then(|_| cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), effects));
+        let key = self.cache.and_then(|_| {
+            let (scale, clip) = self.raster(ctx, layer);
+            clipped_key(cache::input_key(ctx, layer, scale, self.opts.draft, self.mb_on(ctx, layer), effects), clip)
+        });
         // (a footage layer read in part is never kept under a whole layer's key, #3271)
         let key = key.filter(|_| !self.reads_footage_rows(ctx, layer));
-        self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+        self.content_key(ctx, layer, key)
     }
 
     fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
@@ -2148,6 +2164,41 @@ fn comp_reads_pixels(ctx: &EvalCtx) -> bool {
         })
     }
     ctx.comp.layers.iter().any(|l| group(&l.props, false))
+}
+
+/// Whether an effect of `layer` changes its pixels: one that is switched on and is neither an
+/// audio effect nor an expression control.
+fn draws_effects(layer: &Layer) -> bool {
+    layer.switches.effects
+        && layer.effects().is_some_and(|fx| {
+            fx.groups().filter(|g| g.enabled).any(|g| match &g.kind {
+                GroupKind::Effect { effect } => effectcraft_effects::find(effect)
+                    .is_none_or(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id) && s.category != "Expression Controls"),
+                _ => true,
+            })
+        })
+}
+
+/// What `layer` draws, measured once.
+fn layer_extent(ctx: &EvalCtx, layer: &Layer) -> text::Extent {
+    let painted = || paint_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3]));
+    match layer.source {
+        LayerSource::Text => {
+            let mut e = text::extent(ctx, layer);
+            // (the Advanced 3D renderer leaves the Background of extruded text out)
+            if layer.is_3d() && !e.boxes.is_empty() {
+                e.painted = painted();
+            }
+            e
+        }
+        LayerSource::Shape => layer.props.sub("contents").map(|c| shapes::extent(ctx, layer, c)).unwrap_or_default(),
+        _ => text::Extent { painted: painted(), ..Default::default() },
+    }
+}
+
+/// A layer content cache key that also names the part rasterised ([`Renderer::raster_clip`]).
+pub(crate) fn clipped_key(key: Option<u64>, clip: Option<kurbo::Rect>) -> Option<u64> {
+    key.map(|k| clip.map_or(k, |c| raster_clip_key(k, c)))
 }
 
 /// `v` grown to whole cells of a layer-space grid whose cell is about a quarter of `v`, rounded

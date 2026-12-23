@@ -369,13 +369,13 @@ impl<'a> Renderer<'a> {
     fn effect_source_window(&self, ctx: &EvalCtx, layer: &Layer, times: Option<&[Tick]>) -> Option<SourceWindow> {
         let at = |ctx: &EvalCtx| {
             let contents = layer.props.sub("contents")?;
-            let scale = self.raster_scale(ctx, layer);
+            let (scale, clip) = self.raster(ctx, layer);
             let window = super::shapes::raster_bounds(ctx, layer, contents)
                 .map(|bounds| {
                     let reach = super::text::CONTENT_REACH;
                     bounds.intersect(kurbo::Rect::new(-reach, -reach, reach, reach))
                 })
-                .and_then(|bounds| super::text::fitted_window(bounds, scale, self.raster_clip(ctx, layer), super::text::CONTENT_SIDE));
+                .and_then(|bounds| super::text::fitted_window(bounds, scale, clip, super::text::CONTENT_SIDE));
             let (width, height, offset, scale) = window.unwrap_or((1, 1, [0.0; 2], scale));
             Some(SourceWindow { size: [width, height], offset, scale })
         };
