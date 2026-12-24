@@ -19,6 +19,7 @@ impl Session {
                 self.keymaps = Keymaps::from_json(&t);
             }
         }
+        self.state.snapping = self.prefs.snapping;
         crate::commands::scripts::load_script_settings(self);
         self.prefs_changed();
         self.shortcuts_changed();

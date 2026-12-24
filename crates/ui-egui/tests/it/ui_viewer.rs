@@ -723,6 +723,24 @@ fn layer_drag_snaps_to_comp_centre() {
     assert!((p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01, "{p:?}");
 }
 
+/// A fresh app snaps a layer drag without any key, and Command (Ctrl) turns it off for that drag.
+#[test]
+fn a_fresh_app_snaps_layer_drags_and_command_turns_it_off() {
+    for (mods, snaps) in [(egui::Modifiers::NONE, true), (egui::Modifiers::COMMAND, false)] {
+        let mut h = harness();
+        let box_id = h.state().session.active_comp().unwrap().layers[0].id;
+        h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
+        h.run_steps(2);
+        let from = screen(&h, [100.0, 100.0]);
+        let to = screen(&h, [323.0, 182.0]);
+        drag_while_pressed(&mut h, from, to, mods);
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        let p = l.props.prop("transform/position").unwrap().value.as_vec3();
+        let at_centre = (p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01;
+        assert_eq!(at_centre, snaps, "{mods:?}: {p:?}");
+    }
+}
+
 #[test]
 fn dragging_the_layer_can_translate_the_entire_animated_position() {
     let mut h = harness();
@@ -794,6 +812,7 @@ fn the_viewer_projects_a_selected_3d_layers_motion_path() {
 #[test]
 fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
         .as_u64()
@@ -818,7 +837,7 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
     };
     let snapped = |p: [f64; 3]| (p[0] - 410.0).abs() < 0.01;
     let p = drop(&mut h, Default::default());
-    assert!(!snapped(p), "fresh viewer: {p:?}");
+    assert!(!snapped(p), "snapping checkbox off: {p:?}");
     let p = drop(&mut h, ctrl);
     assert!(snapped(p), "Ctrl temporarily turns it on: {p:?}");
     h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();

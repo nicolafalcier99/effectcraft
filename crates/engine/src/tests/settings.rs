@@ -297,6 +297,26 @@ fn effects_favorites_persist_across_sessions() {
     assert_eq!(reopen(&store).prefs.effects_favorites, ["ADBE Glo2", "ADBE Gaussian Blur 2"]);
 }
 
+/// Snapping is on when the app starts for the first time, the menu's tick says so, and the
+/// choice the user last made comes back in the next session.
+#[test]
+fn snapping_is_on_at_first_start_and_the_choice_is_remembered() {
+    let store = Arc::new(MemoryConfig::default());
+    let reopen = || {
+        let mut s = Session { config: Some(store.clone()), ..Default::default() };
+        s.load_settings();
+        s
+    };
+    let shown = |s: &Session| (s.state.snapping, crate::menus::checked(s, "view.snapping", &json!({})));
+    let mut s = reopen();
+    assert_eq!(shown(&s), (true, Some(true)), "first start");
+    s.execute("view.snapping", json!({})).unwrap();
+    let mut s = reopen();
+    assert_eq!(shown(&s), (false, Some(false)), "turned off stays off");
+    s.execute("view.snapping", json!({"value": true})).unwrap();
+    assert_eq!(shown(&reopen()), (true, Some(true)), "turned on again stays on");
+}
+
 /// Composition Settings presets the user saves live in the settings: they persist, a save with
 /// an existing name replaces it, they survive Reset All, and invalid ones (from a hand-edited
 /// settings file) are dropped on load.
