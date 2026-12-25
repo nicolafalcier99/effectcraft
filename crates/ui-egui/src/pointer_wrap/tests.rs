@@ -754,17 +754,20 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
     }
 }
 
-/// The Rotation tool and a rotation ring dragged to the right below the anchor point, off the
-/// screen's edge and in again on the left, lap after lap: every lap turns the layer the same way
-/// and as far as the lap before, and the cursor's jump adds nothing. Breaks if the angle is taken
-/// from the drag's continuous line, which each lap takes one screen width further from the anchor
-/// point, so the layer turns slower and slower.
+/// The Rotation tool and a rotation ring pulled off one edge of the screen and in again on the
+/// other, lap after lap, with a hand that drifts sideways, so the pointer comes past the anchor
+/// point now on one side and now on the other: every lap goes on turning the layer the way it was
+/// going, as far as the lap before; the cursor's jump adds nothing, a pull back turns it back and
+/// the button's last step counts as any other. Breaks if a wrapped drag takes the pointer's angle
+/// round the anchor point: on the continuous line it turned slower and slower, and where the pointer
+/// is on the screen it turned back as soon as the pointer passed on the other side.
 #[test]
-fn a_rotation_keeps_its_pace_however_often_the_drag_crosses_the_screen() {
+fn a_rotation_keeps_its_pace_and_way_however_often_the_drag_crosses_the_screen() {
     use crate::state::Tool;
     use serde_json::json;
-    for ring in [false, true] {
-        let name = if ring { "ring" } else { "Rotation tool" };
+    let pulls = [vec2(10.0, 0.0), vec2(10.0, -0.3), vec2(10.0, 0.4), vec2(-10.0, 0.3), vec2(0.4, 10.0), vec2(-0.4, -10.0)];
+    for (ring, pull) in [false, true].into_iter().flat_map(|ring| pulls.map(|pull| (ring, pull))) {
+        let name = format!("{} pulled by {pull:?}", if ring { "ring" } else { "Rotation tool" });
         let (mut session, solid) = viewer_session();
         if ring {
             session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
@@ -776,20 +779,22 @@ fn a_rotation_keeps_its_pace_however_often_the_drag_crosses_the_screen() {
             rig.step(vec![]);
         }
         let anchor = rig.at([320.0, 180.0]);
-        let press = if ring {
+        let radius = if ring {
             let r = rig.app.auto.find(&format!("viewer.gizmo.{solid}.ring.z")).expect("the ring is drawn").rect;
-            // The ring's lowest point: the anchor point is the middle of the ring that faces the view.
-            let edge = pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-            anchor + vec2(0.0, edge.distance(anchor))
+            pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0).distance(anchor)
         } else {
-            anchor + vec2(0.0, 60.0)
+            60.0
         };
+        // Beside the anchor point, square to the pull.
+        let press = anchor + if pull.x.abs() > pull.y.abs() { vec2(0.0, radius) } else { vec2(radius, 0.0) };
         let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+        let undo = rig.undo_steps();
         rig.step(vec![Event::PointerMoved(press)]);
         rig.button(press, PointerButton::Primary, true);
+        let inside = Rect::from_min_max(pos2(1.0, 1.0), pos2(1599.0, 999.0));
         let (mut real, mut laps, mut lap_start) = (press, vec![], None);
         for _ in 0..4000 {
-            real.x = (real.x + 10.0).min(1599.0);
+            real = inside.clamp(real + pull);
             let Some(to) = rig.step(vec![Event::PointerMoved(real)]) else { continue };
             let edge = turn(&rig);
             rig.step(vec![Event::PointerMoved(to)]);
@@ -798,14 +803,26 @@ fn a_rotation_keeps_its_pace_however_often_the_drag_crosses_the_screen() {
                 laps.push(edge - from);
             }
             real = to;
-            if laps.len() == 5 {
+            if laps.len() == 4 {
                 break;
             }
         }
-        rig.button(real, PointerButton::Primary, false);
-        assert_eq!(laps.len(), 5, "{name}: the drag crosses the screen again and again");
-        assert!(laps[0].abs() > 90.0, "{name}: a lap below the anchor point turns the layer well round: {laps:?}");
-        assert!(laps.iter().all(|l| (l - laps[0]).abs() < 1.0), "{name}: every lap turns it as far as the first: {laps:?}");
+        assert_eq!(laps.len(), 4, "{name}: the drag crosses the screen again and again");
+        let first = laps[0];
+        assert!(first.abs() > 90.0, "{name}: a lap turns the layer well round: {laps:?}");
+        assert!(laps.iter().all(|l| (l - first).abs() < 0.05 * first.abs()), "{name}: every lap turns it as far as the first: {laps:?}");
+        assert!(lap_start.is_some_and(|end| (end - laps.iter().sum::<f64>()) * first >= 0.0), "{name}: the way it turned before the first wrap");
+        // On, back again, and let go one step further on.
+        let at = turn(&rig);
+        rig.step(vec![Event::PointerMoved(real + pull)]);
+        let step = turn(&rig) - at;
+        assert!(step * first > 0.0, "{name}: on, it turns on: {step}");
+        rig.step(vec![Event::PointerMoved(real)]);
+        assert!((turn(&rig) - at).abs() < 1e-3, "{name}: back, it turns back");
+        rig.button(real + pull, PointerButton::Primary, false);
+        rig.step(vec![]);
+        assert!((turn(&rig) - at - step).abs() < 1e-3, "{name}: the step of the release counts as any other");
+        assert_eq!(rig.undo_steps(), undo + 1, "{name}: one undo step");
     }
 }
 

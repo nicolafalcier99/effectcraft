@@ -2,7 +2,54 @@ use std::sync::Weak;
 
 use effectcraft_engine::project::Project;
 
+use egui::Vec2;
+
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
+
+/// How far (degrees) a turn goes on for each point of the pointer's travel once its drag has wrapped
+/// round the screen: as far as going round the centre 200 points out.
+const WRAPPED_PACE: f64 = 180.0 / (200.0 * std::f64::consts::PI);
+
+/// The turn of a drag that rotates something about a point: summed step by step, so it counts on
+/// past a full revolution. On the screen the drag was begun on, a step is the angle the pointer went
+/// round the point. Once the drag has wrapped round the screen's edge (`pointer_wrap`) there is no
+/// such angle to follow: on the drag's continuous line the pointer gets a screen further from the
+/// point with every wrap, so the turn all but stopped, and where the pointer is drawn it passes the
+/// point on either side, so the turn went back and forth. From there on the turn goes the way it
+/// went, evenly with the pointer's travel the way it left the screen, and back when that goes back.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Turn {
+    /// The pointer on the last frame (screen points, on the drag's continuous line).
+    last: Pos2,
+    /// The turn so far (degrees).
+    pub(super) turned: f64,
+    /// The way the turn went when the drag wrapped, 1 or −1; none while it is on its first screen.
+    way: Option<f64>,
+}
+
+impl Turn {
+    /// The turn of a drag whose first step starts at `from`.
+    pub(super) fn from(from: Pos2) -> Self {
+        Self { last: from, turned: 0.0, way: None }
+    }
+
+    /// The pointer's step to `to`; `wrapped` is how far the drag has wrapped
+    /// (`pointer_wrap::wrapped_by`) and `angle` the angle (degrees) the pointer goes round the
+    /// centre between two screen points. Nothing is added for an angle that is not a number.
+    pub(super) fn step(&mut self, to: Pos2, wrapped: Vec2, angle: impl FnOnce(Pos2, Pos2) -> f64) {
+        let by = if wrapped == Vec2::ZERO {
+            self.way = None;
+            angle(self.last, to)
+        } else {
+            let way = *self.way.get_or_insert(if self.turned < 0.0 { -1.0 } else { 1.0 });
+            way * WRAPPED_PACE * f64::from((to - self.last).dot(wrapped.normalized()))
+        };
+        if by.is_finite() {
+            self.turned += by;
+        }
+        self.last = to;
+    }
+}
 
 /// What a drag in the viewer is doing.
 #[derive(Clone, Debug)]
@@ -74,11 +121,9 @@ pub(super) enum Gesture {
         pivot: [f64; 2],
         /// −1 when the layer's value runs opposite to the pointer (see `rotation_sign`).
         sign: f64,
-        /// The pointer on the last frame (screen points).
-        last: Pos2,
-        /// The turn so far, summed frame by frame so it keeps counting past a full revolution in
-        /// either direction (After Effects: 1x +0.0°, −1x −90.0°…) instead of wrapping at ±180°.
-        turned: f64,
+        /// The turn so far: it keeps counting past a full revolution in either direction (After
+        /// Effects: 1x +0.0°, −1x −90.0°…) instead of wrapping at ±180°.
+        turn: Turn,
         start_rot: f64,
         /// The other selected layers, their rotations and turn direction relative to this layer
         /// (−1 when one parent is flipped): they turn by the same angle on screen.
@@ -89,10 +134,8 @@ pub(super) enum Gesture {
     RotateAxis {
         layer: LayerId,
         axis: usize,
-        /// The pointer on the last frame (screen points).
-        last: Pos2,
-        /// The turn so far, summed frame by frame like `Rotate`'s, so it counts past a full turn.
-        turned: f64,
+        /// The turn so far, as `Rotate`'s.
+        turn: Turn,
         /// The Rotation as the drag began.
         start: f64,
         /// The other layers the drag turns: (layer, its Rotation as the drag began, ±1: which way
@@ -173,13 +216,13 @@ pub(super) enum Gesture {
         place: bool,
         made_mesh: Option<u64>,
     },
-    /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer on the
-    /// last frame (screen points) and the rotation so far (°, accumulated so it can pass a full turn).
+    /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the turn so far and the
+    /// rotation (°) at the press.
     PuppetRotate {
         layer: LayerId,
         pin: u64,
         center: Pos2,
-        last: Pos2,
+        turn: Turn,
         rotation: f64,
     },
     /// Scaling an Advanced / Bend pin by its square: the pin's screen centre, the press distance

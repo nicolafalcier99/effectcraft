@@ -1080,3 +1080,40 @@ fn in_scale_mode_a_handle_keeps_its_place_and_follows_the_pull() {
     assert!(pos3(&mut h, solid, "scale")[0] < 100.0, "the pull scaled the layer");
     assert!((reach(&h, solid, "scale.x") - rest[0]).abs() < 1.0, "let go, the handle rests again");
 }
+
+/// Pulled with Shift, all three handles go along, as all three axes scale.
+#[test]
+fn in_scale_mode_a_shift_pull_takes_all_three_handles_along() {
+    let (mut h, solid) = scale_mode();
+    let rest = ["scale.x", "scale.y", "scale.z"].map(|p| reach(&h, solid, p));
+    let (a, x) = (centre(&h, &format!("viewer.anchor.{solid}")), centre(&h, &format!("viewer.gizmo.{solid}.scale.x")));
+    let to = x + (x - a).normalized() * 40.0;
+    h.event(egui::Event::PointerMoved(x));
+    h.step();
+    h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(egui::Event::PointerButton { pos: x, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT });
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.run_steps(3);
+    let went = ["scale.x", "scale.y", "scale.z"].map(|p| reach(&h, solid, p));
+    assert!(went.iter().zip(&rest).all(|(w, r)| (w - r - 40.0).abs() < 1.5), "pulled 40 points, from {rest:?} to {went:?}");
+}
+
+/// Where one axis' line runs under another's square, the square takes the press: turned by 45°,
+/// the layer's X line lies on the Z square, which points at the camera in the front view.
+#[test]
+fn in_scale_mode_a_square_wins_over_a_line_under_it() {
+    let (mut h, solid) = scale_mode();
+    h.state_mut().session.execute("view.3d.default", json!({})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotation", "value": -45.0})).unwrap();
+    settle(&mut h);
+    let (a, x) = (centre(&h, &format!("viewer.anchor.{solid}")), centre(&h, &format!("viewer.gizmo.{solid}.scale.x")));
+    let z = centre(&h, &format!("viewer.gizmo.{solid}.scale.z"));
+    let out = (x - a).normalized();
+    assert!((z - a).dot(out) > 0.98 * (z - a).length() && (z - a).length() < (x - a).length(), "the Z square lies on the X line: {z:?}");
+    // Beside the square's middle, as near to the line.
+    let press = z + out * 2.0;
+    drag_with(&mut h, press, press + out * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    let s = pos3(&mut h, solid, "scale");
+    assert!(s[2] > 105.0 && s[0] == 100.0, "Z scales, not X: {s:?}");
+}

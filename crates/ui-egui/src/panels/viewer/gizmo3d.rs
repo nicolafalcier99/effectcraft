@@ -16,7 +16,7 @@ use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde_json::json;
 
 use super::{
-    EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, anchor_in_comp, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor,
+    EffectcraftApp, Gesture, Tool, Turn, ViewerMap, alt_copies, anchor_in_comp, axis_drag, cam_state, parent_world_inverse, project_segment, resize_cursor,
     rotate_value, rotation_sign, selected_others, stored_value, three_d, turn_delta,
 };
 
@@ -176,7 +176,7 @@ impl Mode {
 /// A selected 3D layer's gizmo in one pane.
 pub(super) struct Gizmo {
     /// The arrows drawn: only a locked layer keeps them in Rotate, which shows rings, and in Scale,
-    /// where each handle has its own line. A camera or light, which has no Scale, keeps them there too.
+    /// where each handle has its own line.
     pub(super) arrows: Vec<Arrow>,
     /// Whether a press on an arrow takes it (Move and All).
     pub(super) grab_arrows: bool,
@@ -205,20 +205,19 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
         parts.extend(rings(ectx, l, a, map, size));
     }
     parts.retain(|p| match p.kind {
-        PartKind::Scale { .. } => matches!(mode, Mode::Scale | Mode::All) && !l.is_camera() && !l.is_light(),
+        PartKind::Scale { .. } => matches!(mode, Mode::Scale | Mode::All),
         PartKind::Ring { .. } => matches!(mode, Mode::Rotate | Mode::All),
     });
     // Rotate shows rings in place of the arrows, and Scale its handles' lines; a locked layer has
     // neither and keeps its arrows there too, taking no press as in every mode.
-    let replaced = mode == Mode::Rotate || (mode == Mode::Scale && !parts.is_empty());
-    let arrows = if replaced && !l.switches.locked { vec![] } else { arrows };
+    let arrows = if matches!(mode, Mode::Rotate | Mode::Scale) && !l.switches.locked { vec![] } else { arrows };
     Gizmo { arrows, grab_arrows: matches!(mode, Mode::Move | Mode::All), parts }
 }
 
 /// The gizmo's size factor for 3D layer `l` with anchor point `a`: 1 where the view's camera is
 /// near enough that world arrows of `ARROW / zoom` show at least half their 60 points, larger
 /// where the layer is so far away that they would show less, so the gizmo stays that readable.
-/// Measured on the world axes, so a layer's own Scale still sizes its gizmo as before.
+/// Measured on the world axes, so a layer's own Scale still sizes its arrows as before.
 /// `zoom` is the picture magnification and `comp` the comp's size, as the view's map has them.
 /// A layer far from a view's camera showed only a blue arrow at 45 degrees: its three arrows had
 /// all shrunk under 12 points and each became the same diagonal stub.
@@ -492,10 +491,13 @@ pub(super) fn segment_distance(p: Pos2, [a, b]: [Pos2; 2]) -> f32 {
 }
 
 fn handle_reach(part: &Part, p: Pos2) -> Option<f32> {
-    let PartKind::Scale { at, tail, .. } = &part.kind else { return None };
-    let handle = Some(at.distance(p)).filter(|d| *d < SCALE_GRAB);
-    let line = tail.map(|tail| segment_distance(p, [tail + (*at - tail) * ARROW_FREE, *at])).filter(|d| *d < ARROW_GRAB);
-    handle.or(line)
+    let PartKind::Scale { at, .. } = &part.kind else { return None };
+    Some(at.distance(p)).filter(|d| *d < SCALE_GRAB)
+}
+
+fn line_reach(part: &Part, p: Pos2) -> Option<f32> {
+    let PartKind::Scale { at, tail: Some(tail), .. } = &part.kind else { return None };
+    Some(segment_distance(p, [*tail + (*at - *tail) * ARROW_FREE, *at])).filter(|d| *d < ARROW_GRAB)
 }
 
 fn ring_reach(part: &Part, p: Pos2) -> Option<f32> {
@@ -509,12 +511,12 @@ fn ring_reach(part: &Part, p: Pos2) -> Option<f32> {
 }
 
 /// The scale handle or ring of `parts` a press at `p` takes (the arrows were asked first): the
-/// nearest scale handle within reach, else the nearest ring.
+/// nearest scale handle within reach, else the nearest line to one, else the nearest ring.
 pub(super) fn part_at(parts: &[Part], p: Pos2) -> Option<&Part> {
     let nearest = |reach: fn(&Part, Pos2) -> Option<f32>| {
         parts.iter().filter_map(|part| Some((part, reach(part, p)?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(part, _)| part)
     };
-    nearest(handle_reach).or_else(|| nearest(ring_reach))
+    nearest(handle_reach).or_else(|| nearest(line_reach)).or_else(|| nearest(ring_reach))
 }
 
 /// The pointer over `part`: the turning pointer over a ring, a resize pointer along a scale
@@ -652,8 +654,7 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
         PartKind::Ring { plane, .. } => Gesture::RotateAxis {
             layer,
             axis: part.axis,
-            last: press,
-            turned: 0.0,
+            turn: Turn::from(press),
             start: turned_from(l),
             others: rest.map(|(id, o)| (id, turned_from(o), signs.get(&o.id).copied().unwrap_or(1.0))).collect(),
             plane: *plane,
@@ -671,27 +672,27 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
 
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `pos` (screen): the
 /// turn round the anchor point in the ring's plane since the last frame is added, as the Rotation
-/// tool counts it (on past a full turn), the gesture is stored back under `gid`, and the Rotation
+/// tool counts it ([`Turn`]: on past a full turn, and evenly once the drag has wrapped), the gesture is stored back under `gid`, and the Rotation
 /// is set (Shift snaps it to 45° steps, as with the Rotation tool); the drag's other layers turn by
 /// the same amount. In the ring's middle the pointer's angle round the anchor point means nothing
 /// (it swings half a turn as the pointer passes the anchor point): a step that goes into or through
 /// the middle adds nothing, even when a fast drag crosses it between two frames; the turn waits,
-/// following the angle, and goes on from where the pointer comes out. (The step is taken where it is on
-/// the screen, `pointer_wrap::on_screen`, so a wrap is no step across and every crossing of the
-/// screen turns the layer as far as the first.) A step from or
+/// following the angle, and goes on from where the pointer comes out. A step from or
 /// to where no point of the ring's plane in front of the camera shows adds nothing either
 /// ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, last, turned, start, others, plane } = g else { return };
-    let [from, to] = crate::pointer_wrap::on_screen(ui.ctx(), [last, pos]);
-    let middle = crosses_middle(&plane, from, to);
-    let turned = if middle { turned } else { turned + turn_delta(plane_angle_at(&plane, from), plane_angle_at(&plane, to)) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: pos, turned, start, others: others.clone(), plane }));
+    let Gesture::RotateAxis { layer, axis, mut turn, start, others, plane } = g else { return };
+    let mut middle = false;
+    turn.step(pos, crate::pointer_wrap::wrapped_by(ui.ctx()), |from, to| {
+        middle = crosses_middle(&plane, from, to);
+        if middle { 0.0 } else { turn_delta(plane_angle_at(&plane, from), plane_angle_at(&plane, to)) }
+    });
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, turn, start, others: others.clone(), plane }));
     if middle {
         return;
     }
     let Some(rotation) = ROTATIONS.get(axis) else { return };
-    let value = rotate_value(start, turned, shift);
+    let value = rotate_value(start, turn.turned, shift);
     let path = format!("transform/{rotation}");
     for (lid, from, sign) in std::iter::once((layer, start, 1.0)).chain(others) {
         let v = from + (value - start) * sign;

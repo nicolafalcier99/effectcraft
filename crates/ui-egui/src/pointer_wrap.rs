@@ -11,7 +11,7 @@ struct State {
     numeric: Option<(Id, u64)>,
     offset: Vec2,
     pending: Option<(Pos2, Pos2)>,
-    /// The offset the drag ended with, for the frame of its last step ([`on_screen`]).
+    /// The offset the drag ended with, for the frame of its last step ([`wrapped_by`]).
     ended: Vec2,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
     closes_undo: bool,
@@ -119,14 +119,11 @@ pub(crate) fn track_viewer(response: &Response, button: PointerButton) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
 
-/// `line`, points of a tracked drag's continuous line, as they are on the screen now: where the real
-/// pointer is, and where its last step would have started on this side of a wrap. A drag that turns
-/// something by the pointer's angle round a point takes its angles here: on the continuous line each
-/// wrap takes the pointer one screen width further from that point, so the turn got ever slower.
-/// Good for the frame that ends the drag too.
-pub(crate) fn on_screen<const N: usize>(ctx: &Context, line: [Pos2; N]) -> [Pos2; N] {
+/// How far the tracked drag's continuous line is from the real pointer: zero until the drag wraps,
+/// then the screens it has crossed, pointing the way it left. Holds in the frame that ends the drag too.
+pub(crate) fn wrapped_by(ctx: &Context) -> Vec2 {
     let state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
-    line.map(|p| p - state.offset - state.ended)
+    state.offset + state.ended
 }
 
 /// Keep egui's drag coordinates continuous while the visible native pointer wraps.
