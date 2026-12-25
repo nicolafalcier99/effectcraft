@@ -132,8 +132,10 @@ pub(super) struct Part {
 
 #[derive(Clone, Debug)]
 pub(super) enum PartKind {
-    /// A scale handle at `at`; `dir` is its unit direction on screen from the anchor point.
-    Scale { at: Pos2, dir: Vec2 },
+    /// A scale handle at `at`; `dir` is its unit direction on screen from the anchor point. In
+    /// [`Mode::Scale`] `tail` is the anchor point: a line runs from there to the handle and takes a
+    /// press as the handle does, but for its inner part, as with the arrows ([`arrow_grab`]).
+    Scale { at: Pos2, dir: Vec2, tail: Option<Pos2> },
     /// A rotation ring round the anchor point `pivot`, as the stretches of it in front of the
     /// camera (screen points), within `bounds` and between `span[0]` and `span[1]` points of
     /// `pivot`. Within `free` points of `pivot` it takes no press: there the anchor point drags
@@ -173,8 +175,8 @@ impl Mode {
 
 /// A selected 3D layer's gizmo in one pane.
 pub(super) struct Gizmo {
-    /// The arrows drawn: all but in Rotate, where only a locked layer keeps them (in Scale they are
-    /// the handles' axes).
+    /// The arrows drawn: only a locked layer keeps them in Rotate, which shows rings, and in Scale,
+    /// where each handle has its own line. A camera or light, which has no Scale, keeps them there too.
     pub(super) arrows: Vec<Arrow>,
     /// Whether a press on an arrow takes it (Move and All).
     pub(super) grab_arrows: bool,
@@ -193,21 +195,23 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, obj
     if !l.switches.locked {
         // Scale handles always sit on the layer's own axes, whatever the Axes switch says; with
         // world arrows a handle that lands in an arrow's grab zone moves out along its axis.
+        let lines = mode == Mode::Scale;
         let own = if object { None } else { Some(axis_arrows(ectx, l, a, map, true, size)) };
         let handles = own.as_ref().unwrap_or(&arrows);
         let dirs = axis_dirs(ectx, l, a, map, size);
         // (only arrows a press can take are in a handle's way)
         let grabbed: &[Arrow] = if matches!(mode, Mode::Move | Mode::All) { &arrows } else { &[] };
-        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g, dirs.get(g.axis).copied().flatten())).map(|p| clear_of_arrows(p, grabbed)));
+        parts.extend(handles.iter().filter_map(|g| scale_handle(l.id, g, dirs.get(g.axis).copied().flatten(), lines)).map(|p| clear_of_arrows(p, grabbed)));
         parts.extend(rings(ectx, l, a, map, size));
     }
     parts.retain(|p| match p.kind {
-        PartKind::Scale { .. } => matches!(mode, Mode::Scale | Mode::All),
+        PartKind::Scale { .. } => matches!(mode, Mode::Scale | Mode::All) && !l.is_camera() && !l.is_light(),
         PartKind::Ring { .. } => matches!(mode, Mode::Rotate | Mode::All),
     });
-    // Rotate shows rings in place of the arrows; a locked layer has no rings and keeps its arrows
-    // there too, taking no press as in every mode.
-    let arrows = if mode == Mode::Rotate && !l.switches.locked { vec![] } else { arrows };
+    // Rotate shows rings in place of the arrows, and Scale its handles' lines; a locked layer has
+    // neither and keeps its arrows there too, taking no press as in every mode.
+    let replaced = mode == Mode::Rotate || (mode == Mode::Scale && !parts.is_empty());
+    let arrows = if replaced && !l.switches.locked { vec![] } else { arrows };
     Gizmo { arrows, grab_arrows: matches!(mode, Mode::Move | Mode::All), parts }
 }
 
@@ -238,15 +242,32 @@ pub(super) fn size_for_distance(ectx: &EvalCtx, l: &Layer, a: [f64; 3], zoom: f6
 /// however long a Scale makes the arrow, so it stays in the pane. `axis` is the layer's own axis on
 /// screen ([`axis_dirs`]): an arrow made short by a small Scale, or none at all at 0, shows as a
 /// stub, and the handle stays on the axis all the same. Without it the arrow's direction is taken.
-fn scale_handle(layer: LayerId, g: &Arrow, axis: Option<Vec2>) -> Option<Part> {
+/// With `line` (no arrow drawn) the handle sits at the end of its own line, as far out as at Scale
+/// 100% whatever the Scale is, so a layer just made small or large is as easy to grab again.
+fn scale_handle(layer: LayerId, g: &Arrow, axis: Option<Vec2>, line: bool) -> Option<Part> {
     let along = g.tip - g.tail;
     let len = along.length();
     if !len.is_finite() || len < 1e-3 {
         return None;
     }
-    let dir = axis.unwrap_or(along / len);
+    let dir = axis.map_or(along / len, Vec2::normalized);
+    let len = axis.filter(|_| line).map_or(len, Vec2::length);
     let gap = (len * (SCALE_AT / ARROW - 1.0) as f32).max(ARROW_GRAB + SCALE_GRAB);
-    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at: g.tail + dir * (len + gap).min(SCALE_AT as f32), dir } })
+    let at = g.tail + dir * (len + gap).min(SCALE_AT as f32);
+    Some(Part { layer, axis: g.axis, kind: PartKind::Scale { at, dir, tail: line.then_some(g.tail) } })
+}
+
+/// While the scale handle drag `g` runs, its handle in `parts` (Shift, `all`: that layer's three)
+/// goes along with the pointer at `at`, never back past the anchor point, and its line with it. At
+/// rest a handle is where [`scale_handle`] puts it, so it returns there when the button is let go.
+pub(super) fn follow_pull(parts: &mut [Part], g: &Gesture, at: Pos2, all: bool) {
+    let Gesture::ScaleAxis { layer, axis, dir, press, .. } = g else { return };
+    let travel = (at - *press).dot(Vec2::from(*dir));
+    for part in parts.iter_mut().filter(|p| travel.is_finite() && p.layer == *layer && (all || p.axis == *axis)) {
+        if let PartKind::Scale { at, dir, tail: Some(tail) } = &mut part.kind {
+            *at += *dir * travel.max(-tail.distance(*at));
+        }
+    }
 }
 
 /// Layer `l`'s own X, Y and Z axes in world space, each `len` long whatever its Scale and its
@@ -274,8 +295,8 @@ pub(super) fn own_axes(ectx: &EvalCtx, l: &Layer, len: f64) -> [Vec3; 3] {
     })
 }
 
-/// The unit direction on screen of each of 3D layer `l`'s own axes, out from its anchor point `a`,
-/// whatever its Scale (see [`own_axes`]). None for an axis that points at the camera or nearly
+/// Each of 3D layer `l`'s own axes on screen, out from its anchor point `a`: as long as an arrow
+/// along it is at Scale 100%, whatever the layer's Scale (see [`own_axes`]). None for an axis that points at the camera or nearly
 /// (under 12 of the arrows' 60 points), and for cameras and lights, which have no Scale.
 fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> [Option<Vec2>; 3] {
     let mut out = [None; 3];
@@ -289,7 +310,7 @@ fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64)
         let Some([o, e]) = project_segment(&pc, centre, centre + axis) else { continue };
         let along = map.to_screen(e) - map.to_screen(o);
         if along.length() >= 12.0 {
-            *dir = Some(along.normalized());
+            *dir = Some(along);
         }
     }
     out
@@ -300,7 +321,7 @@ fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64)
 /// anchor point and the handle only moves away from it, so it is clear at the longest arrow's
 /// reach at the latest, however long a Scale makes that arrow.
 fn clear_of_arrows(mut p: Part, arrows: &[Arrow]) -> Part {
-    if let PartKind::Scale { at, dir } = &mut p.kind {
+    if let PartKind::Scale { at, dir, .. } = &mut p.kind {
         let reach = arrows.iter().map(|g| (g.tip - g.tail).length()).fold(0.0f32, f32::max) + ARROW_GRAB + SCALE_GRAB;
         // (bounded: a non-finite or absurd length must not hang the viewer)
         let steps = if reach.is_finite() { (reach / 2.0).ceil().clamp(1.0, 4096.0) as usize + 1 } else { 1 };
@@ -471,8 +492,10 @@ pub(super) fn segment_distance(p: Pos2, [a, b]: [Pos2; 2]) -> f32 {
 }
 
 fn handle_reach(part: &Part, p: Pos2) -> Option<f32> {
-    let PartKind::Scale { at, .. } = &part.kind else { return None };
-    Some(at.distance(p)).filter(|d| *d < SCALE_GRAB)
+    let PartKind::Scale { at, tail, .. } = &part.kind else { return None };
+    let handle = Some(at.distance(p)).filter(|d| *d < SCALE_GRAB);
+    let line = tail.map(|tail| segment_distance(p, [tail + (*at - tail) * ARROW_FREE, *at])).filter(|d| *d < ARROW_GRAB);
+    handle.or(line)
 }
 
 fn ring_reach(part: &Part, p: Pos2) -> Option<f32> {
@@ -517,7 +540,10 @@ pub(super) fn draw(painter: &egui::Painter, g: &Gizmo) {
         painter.arrow(a.tail, a.tip - a.tail, Stroke::new(2.0, a.color));
     }
     for part in &g.parts {
-        if let PartKind::Scale { at, .. } = &part.kind {
+        if let PartKind::Scale { at, tail, .. } = &part.kind {
+            if let Some(tail) = tail {
+                painter.line_segment([*tail, *at], Stroke::new(2.0, color(part.axis)));
+            }
             let r = Rect::from_center_size(*at, vec2(SCALE_SIZE, SCALE_SIZE));
             painter.rect_filled(r, 0.0, color(part.axis));
             painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);
@@ -529,7 +555,7 @@ pub(super) fn draw(painter: &egui::Painter, g: &Gizmo) {
 /// screen. Of two such parts a press always takes the first ([`part_at`] keeps the first of equals).
 fn same_reach(a: &Part, b: &Part) -> bool {
     match (&a.kind, &b.kind) {
-        (PartKind::Scale { at: p, .. }, PartKind::Scale { at: q, .. }) => p == q,
+        (PartKind::Scale { at: p, tail: s, .. }, PartKind::Scale { at: q, tail: t, .. }) => p == q && s == t,
         (
             PartKind::Ring { pivot: p1, runs: r1, bounds: b1, span: s1, free: f1, .. },
             PartKind::Ring { pivot: p2, runs: r2, bounds: b2, span: s2, free: f2, .. },
@@ -719,7 +745,7 @@ mod tests {
     fn a_scale_handle_moves_out_past_a_long_world_arrow() {
         let anchor = pos2(100.0, 100.0);
         let arrow = Arrow { axis: 1, name: "y", color: Color32::GREEN, tail: anchor, tip: anchor + vec2(0.0, 180.0), drag: ([0.0; 3], [0.0; 3]) };
-        let handle = |at: Pos2, dir: Vec2| Part { layer: LayerId(1), axis: 0, kind: PartKind::Scale { at, dir } };
+        let handle = |at: Pos2, dir: Vec2| Part { layer: LayerId(1), axis: 0, kind: PartKind::Scale { at, dir, tail: None } };
         let at = |p: &Part| match p.kind {
             PartKind::Scale { at, .. } => Some(at),
             PartKind::Ring { .. } => None,
@@ -775,7 +801,7 @@ mod tests {
         let runs = vec![vec![pos2(55.0, 100.0), pos2(100.0, 104.0), pos2(145.0, 100.0), pos2(100.0, 96.0), pos2(55.0, 100.0)]];
         let bounds = Rect::from_points(&runs.concat());
         let ring = Part { layer, axis: 0, kind: PartKind::Ring { pivot, runs, bounds, span: [3.9, 45.0], free: 15.75, plane: PLANE } };
-        let handle = Part { layer, axis: 2, kind: PartKind::Scale { at: pos2(140.0, 100.0), dir: vec2(1.0, 0.0) } };
+        let handle = Part { layer, axis: 2, kind: PartKind::Scale { at: pos2(140.0, 100.0), dir: vec2(1.0, 0.0), tail: None } };
         let parts = [ring, handle];
         assert!(matches!(part_at(&parts, pos2(141.0, 102.0)).map(|p| &p.kind), Some(PartKind::Scale { .. })), "the handle over the ring");
         assert!(matches!(part_at(&parts, pos2(120.0, 103.0)).map(|p| &p.kind), Some(PartKind::Ring { .. })), "the ring");
@@ -796,7 +822,7 @@ mod tests {
                 PartKind::Ring { pivot: pivot + vec2(dx, 0.0), runs, bounds: bounds.translate(vec2(dx, 0.0)), span: [30.0, 45.0], free: 15.75, plane: PLANE };
             Part { layer: LayerId(layer), axis: 1, kind }
         };
-        let handle = |layer: u64| Part { layer: LayerId(layer), axis: 0, kind: PartKind::Scale { at: pos2(170.0, 100.0), dir: vec2(1.0, 0.0) } };
+        let handle = |layer: u64| Part { layer: LayerId(layer), axis: 0, kind: PartKind::Scale { at: pos2(170.0, 100.0), dir: vec2(1.0, 0.0), tail: None } };
         let parts = [handle(1), ring(1, 0.0), handle(2), ring(2, 0.0), ring(3, 1.0)];
         assert!(same_reach(&parts[1], &parts[3]) && same_reach(&parts[0], &parts[2]));
         assert!(!same_reach(&parts[1], &parts[4]) && !same_reach(&parts[0], &parts[1]), "moved by a point, or another kind");

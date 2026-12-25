@@ -1016,3 +1016,67 @@ fn a_scaled_parent_leaves_the_rings_and_scale_handles_readable() {
         }
     }
 }
+
+/// The harness in the Gizmo switch's Scale mode, seen from the first custom view.
+fn scale_mode() -> (Harness<'static, EffectcraftApp>, u64) {
+    let (mut h, solid) = crate::ui_multiview::harness(1, "effectcraft");
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    settle(&mut h);
+    (h, solid)
+}
+
+/// In Scale the whole line out to a handle's square scales its axis; only the part next to the
+/// anchor point stays the anchor point's, which moves the layer. Breaks if the line takes no press:
+/// a pull on it then moved the layer.
+#[test]
+fn in_scale_mode_the_line_to_a_handle_scales_too() {
+    for axis in 0..3 {
+        let (mut h, solid) = scale_mode();
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let way = centre(&h, &format!("viewer.gizmo.{solid}.scale.{}", ["x", "y", "z"][axis])) - a;
+        let (s0, p0) = (pos3(&mut h, solid, "scale"), pos3(&mut h, solid, "position"));
+        let from = a + way * 0.6;
+        drag_with(&mut h, from, from + way.normalized() * 36.0, PointerButton::Primary, Modifiers::NONE, &[], &[]);
+        let (s1, p1) = (pos3(&mut h, solid, "scale"), pos3(&mut h, solid, "position"));
+        assert_eq!(p1, p0, "axis {axis}: the layer stays where it is");
+        assert!((0..3).all(|k| if k == axis { s1[k] > s0[k] + 5.0 } else { s1[k] == s0[k] }), "axis {axis}: only its own scale grows: {s0:?} -> {s1:?}");
+    }
+    let (mut h, solid) = scale_mode();
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let (s0, p0) = (pos3(&mut h, solid, "scale"), pos3(&mut h, solid, "position"));
+    drag_with(&mut h, a, a + egui::vec2(30.0, 0.0), PointerButton::Primary, Modifiers::NONE, &[], &[]);
+    assert_eq!(pos3(&mut h, solid, "scale"), s0);
+    assert_ne!(pos3(&mut h, solid, "position"), p0, "the anchor point still moves the layer");
+}
+
+/// In Scale the handles rest where they are whatever the layer's Scale is, and the one being pulled
+/// goes along with the pointer until it is let go.
+#[test]
+fn in_scale_mode_a_handle_keeps_its_place_and_follows_the_pull() {
+    let (mut h, solid) = scale_mode();
+    let rest = ["scale.x", "scale.y", "scale.z"].map(|p| reach(&h, solid, p));
+    for scale in [300.0, 20.0, 100.0] {
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [scale, scale, scale]})).unwrap();
+        settle(&mut h);
+        let now = ["scale.x", "scale.y", "scale.z"].map(|p| reach(&h, solid, p));
+        assert!(now.iter().zip(&rest).all(|(a, b)| (a - b).abs() < 1.0), "at {scale}% the handles rest {now:?} from the anchor point, at 100% {rest:?}");
+    }
+    let (a, x) = (centre(&h, &format!("viewer.anchor.{solid}")), centre(&h, &format!("viewer.gizmo.{solid}.scale.x")));
+    let out = (x - a).normalized();
+    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(x));
+    h.event(button(x, true));
+    h.run_steps(1);
+    for travel in [20.0, 50.0, -20.0] {
+        h.event(egui::Event::PointerMoved(x + out * travel));
+        h.run_steps(3);
+        let went = reach(&h, solid, "scale.x") - rest[0];
+        assert!((went - travel).abs() < 1.5, "pulled {travel} points, the handle went {went}");
+        assert!((reach(&h, solid, "scale.y") - rest[1]).abs() < 1.0, "the other handles stay");
+    }
+    h.event(button(x + out * -20.0, false));
+    settle(&mut h);
+    assert!(pos3(&mut h, solid, "scale")[0] < 100.0, "the pull scaled the layer");
+    assert!((reach(&h, solid, "scale.x") - rest[0]).abs() < 1.0, "let go, the handle rests again");
+}

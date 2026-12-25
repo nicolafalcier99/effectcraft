@@ -885,10 +885,13 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 // 3D gizmo: axis arrows, rotation rings and scale handles (the same as the inactive
                 // panes of a view layout draw).
                 if l.is_3d() {
-                    let g = gizmo3d::gizmo(ectx, l, a, &map, app.session.prefs.three_d.axis_space == "object", gizmo3d::Mode::of(app));
+                    let mut g = gizmo3d::gizmo(ectx, l, a, &map, app.session.prefs.three_d.axis_space == "object", gizmo3d::Mode::of(app));
+                    if let (Some(pull), Some(pos)) = (v.ctx.data(|d| d.get_temp::<Gesture>(v.gid)), v.ctx.input(|i| i.pointer.latest_pos())) {
+                        gizmo3d::follow_pull(&mut g.parts, &pull, pos, v.mods.shift);
+                    }
                     gizmo3d::draw(&painter, &g);
                     if !l.switches.locked {
-                        // (Only Move's arrows take a press; Scale's are the handles' axes.)
+                        // (Scale and Rotate show an arrow only where it takes no press.)
                         for ar in g.arrows.iter().filter(|_| g.grab_arrows) {
                             // The inner part stays on the anchor point, which drags the layer freely.
                             axis_hits.push((l.id, gizmo3d::arrow_grab(ar), ar.drag.0, ar.drag.1, ar.axis));
