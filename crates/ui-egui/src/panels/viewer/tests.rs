@@ -13,6 +13,49 @@ fn pen_shift_click_keeps_the_segment_at_45_degrees() {
     assert!(constrain_45(from, [f64::NAN, 3.0])[0].is_nan(), "a non-finite point stays as it is");
 }
 
+/// A drag about the origin through the screen points `path`, in steps of about 5 points, that then
+/// goes on 1000 points `off` the edge its last point is on: the turn there and at the end.
+fn turned_off_the_edge(path: &[Pos2], off: egui::Vec2) -> [f64; 2] {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    let mut turn = Turn::from(path[0]);
+    let mut go = |from: Pos2, to: Pos2, wrapped: egui::Vec2| {
+        let n = (from.distance(to) / 5.0).ceil();
+        for i in 1..=n as usize {
+            turn.step(from + (to - from) * (i as f32 / n), wrapped, |a, b| turn_delta(angle(a), angle(b)));
+        }
+        turn.turned
+    };
+    let edge = path.windows(2).fold(0.0, |_, w| go(w[0], w[1], egui::Vec2::ZERO));
+    let last = path[path.len() - 1];
+    [edge, go(last, last + off * 1000.0, off * 1600.0)]
+}
+
+/// A turn that comes to the screen's edge going back goes on back, however far it had gone the
+/// other way before: the hand pulls that way now.
+#[test]
+fn a_turn_goes_on_the_way_it_goes_at_the_screens_edge() {
+    // One and a quarter times round, clockwise, from the right down to the bottom; then straight
+    // off to the right, which turns back toward the start.
+    let round = (0..=45).map(|i| Pos2::ZERO + egui::Vec2::angled((i as f32 * 10.0).to_radians()) * 45.0);
+    let path: Vec<Pos2> = round.chain([egui::pos2(860.0, 45.0)]).collect();
+    let [edge, end] = turned_off_the_edge(&path, egui::vec2(1.0, 0.0));
+    assert!(edge > 300.0 && edge < 400.0, "it had gone 450 and turned back: {edge}");
+    assert!(end < edge - 90.0, "past the edge it goes on back: {edge} to {end}");
+}
+
+/// Pulled straight out from the centre there is no way it turned yet: right or down turns clockwise
+/// and left or up counter-clockwise, whichever side the hand drifts to.
+#[test]
+fn a_pull_straight_out_turns_by_where_it_goes_not_by_the_hands_drift() {
+    for (off, way) in [(egui::vec2(1.0, 0.0), 1.0), (egui::vec2(0.0, 1.0), 1.0), (egui::vec2(-1.0, 0.0), -1.0), (egui::vec2(0.0, -1.0), -1.0)] {
+        for drift in [-4.0, 0.0, 4.0] {
+            let out = Pos2::ZERO + off * 45.0;
+            let [edge, end] = turned_off_the_edge(&[out, out + off * 800.0 + off.rot90() * drift], off);
+            assert!((end - edge) * way > 90.0, "pulled {off:?} with {drift} of drift: {edge} to {end}");
+        }
+    }
+}
+
 /// The Rotation tool counts past a full turn in both directions, as in After Effects: the
 /// pointer going round the anchor 1.5 turns clockwise gives 540°, then back 2 turns gives
 /// −180°, with no jump where atan2 wraps from 180° to −180°.

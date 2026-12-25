@@ -802,14 +802,14 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 painter.add(egui::Shape::closed_line(outline.into_iter().map(|p| map.to_screen(p)).collect(), Stroke::new(1.0, col)));
             }
         }
+        // The scale handle being pulled goes along with the pointer (`gizmo3d::follow_pull`).
+        let pull = ui.data(|d| d.get_temp::<Gesture>(v.gid)).filter(|g| matches!(g, Gesture::ScaleAxis { .. }));
+        let pull = pull.and_then(|g| ui.input(|i| Some((g, i.pointer.latest_pos()?, i.modifiers.shift))));
         // The eye hides a layer's pixels, not its controls: a selected AV layer keeps its box,
         // handles, anchor, motion path and mask/shape paths so it stays editable over the visible
         // artwork (#1769). Nulls, cameras and lights have no pixels and disappear from the viewer
         // when hidden (#1332/#1642). Picking still uses `selectable_layers`, so a hidden layer is
         // selected from the Timeline; its controls are interactive once selected.
-        // The scale handle being pulled goes along with the pointer (`gizmo3d::follow_pull`).
-        let pull = ui.data(|d| d.get_temp::<Gesture>(v.gid)).filter(|g| matches!(g, Gesture::ScaleAxis { .. }));
-        let pull = pull.and_then(|g| ui.input(|i| Some((g, i.pointer.latest_pos()?, i.modifiers.shift))));
         for l in comp.layers.iter().filter(|l| selected.contains(&l.id) && l.is_active_at(time) && (l.switches.video || l.source.is_av())) {
             let col = if label_handles { t.label(l.label) } else { t.accent };
             if l.is_3d() {

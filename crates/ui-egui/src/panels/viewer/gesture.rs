@@ -6,48 +6,108 @@ use egui::Vec2;
 
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
-/// How far (degrees) a turn goes on for each point of the pointer's travel once its drag has wrapped
+/// How far (degrees) a turn goes for each point of the pointer's travel once its drag has wrapped
 /// round the screen: as far as going round the centre 200 points out.
 const WRAPPED_PACE: f64 = 180.0 / (200.0 * std::f64::consts::PI);
+/// The travel (points) over which a wrapped drag comes up to that pace: at the screen's edge, far
+/// from the centre, the turn had all but stopped.
+const WRAPPED_START: f64 = 250.0;
+/// A wrap takes the drag at least this far (points) along its axis.
+const WRAP_MIN: f32 = 16.0;
+/// A turn this far (degrees) one way is meant; less is the hand's drift.
+const CLEAR_TURN: f64 = 10.0;
 
 /// The turn of a drag that rotates something about a point: summed step by step, so it counts on
-/// past a full revolution. On the screen the drag was begun on, a step is the angle the pointer went
-/// round the point. Once the drag has wrapped round the screen's edge (`pointer_wrap`) there is no
-/// such angle to follow: on the drag's continuous line the pointer gets a screen further from the
-/// point with every wrap, so the turn all but stopped, and where the pointer is drawn it passes the
-/// point on either side, so the turn went back and forth. From there on the turn goes the way it
-/// went, evenly with the pointer's travel the way it left the screen, and back when that goes back.
+/// past a full revolution. Until the drag wraps round the screen's edge (`pointer_wrap`), a step is
+/// the angle the pointer went round the point. After that there is no such angle to follow: on the
+/// drag's continuous line the pointer gets a screen further from the point with every wrap, so the
+/// turn all but stopped, and where the pointer is drawn it passes the point on either side, so the
+/// turn went back and forth. So the first wrap makes the drag a slider until the button is let go:
+/// on the way it left the screen the turn goes on as it went, and back it goes back.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Turn {
     /// The pointer on the last frame (screen points, on the drag's continuous line).
     last: Pos2,
     /// The turn so far (degrees).
     pub(super) turned: f64,
-    /// The way the turn went when the drag wrapped, 1 or −1; none while it is on its first screen.
-    way: Option<f64>,
+    /// Where the turn last clearly changed its way, and the furthest it has gone since.
+    leg: [f64; 2],
+    slider: Option<Slider>,
+}
+
+/// A wrapped drag's turn, by how far the pointer has gone rather than round what.
+#[derive(Clone, Copy, Debug)]
+struct Slider {
+    /// The turn at the wrap, and the way it goes on from there: 1 or −1.
+    start: f64,
+    way: f64,
+    /// Which way is on, along x and y: the way the drag first wrapped there, zero before it has.
+    on: Vec2,
+    /// How far on the pointer is from where the drag wrapped (points; back is negative).
+    travel: f64,
+}
+
+impl Slider {
+    fn turned(&self) -> f64 {
+        let far = self.travel.abs();
+        let points = if far < WRAPPED_START { far * far / (2.0 * WRAPPED_START) } else { far - WRAPPED_START / 2.0 };
+        self.start + self.way * WRAPPED_PACE * points * self.travel.signum()
+    }
 }
 
 impl Turn {
     /// The turn of a drag whose first step starts at `from`.
     pub(super) fn from(from: Pos2) -> Self {
-        Self { last: from, turned: 0.0, way: None }
+        Self { last: from, turned: 0.0, leg: [0.0; 2], slider: None }
     }
 
     /// The pointer's step to `to`; `wrapped` is how far the drag has wrapped
     /// (`pointer_wrap::wrapped_by`) and `angle` the angle (degrees) the pointer goes round the
     /// centre between two screen points. Nothing is added for an angle that is not a number.
     pub(super) fn step(&mut self, to: Pos2, wrapped: Vec2, angle: impl FnOnce(Pos2, Pos2) -> f64) {
-        let by = if wrapped == Vec2::ZERO {
-            self.way = None;
-            angle(self.last, to)
+        let side = |d: f32| if d.abs() < WRAP_MIN { 0.0 } else { d.signum() };
+        let side = Vec2::new(side(wrapped.x), side(wrapped.y));
+        if self.slider.is_none() && side != Vec2::ZERO {
+            self.slider = Some(Slider { start: self.turned, way: self.way(side), on: side, travel: 0.0 });
+        }
+        if let Some(slider) = &mut self.slider {
+            for axis in 0..2 {
+                if slider.on[axis] == 0.0 {
+                    slider.on[axis] = side[axis];
+                }
+            }
+            slider.travel += f64::from((to - self.last).dot(slider.on));
+            self.turned = slider.turned();
         } else {
-            let way = *self.way.get_or_insert(if self.turned < 0.0 { -1.0 } else { 1.0 });
-            way * WRAPPED_PACE * f64::from((to - self.last).dot(wrapped.normalized()))
-        };
-        if by.is_finite() {
-            self.turned += by;
+            let by = angle(self.last, to);
+            if by.is_finite() {
+                self.turned += by;
+                self.follow_leg();
+            }
         }
         self.last = to;
+    }
+
+    fn follow_leg(&mut self) {
+        let [from, peak] = self.leg;
+        if (self.turned - from).abs() > (peak - from).abs() && (self.turned - from) * (peak - from) >= 0.0 {
+            self.leg[1] = self.turned;
+        } else if (self.turned - peak).abs() >= CLEAR_TURN {
+            self.leg = [peak, self.turned];
+        }
+    }
+
+    /// The way the turn goes on when the drag leaves the screen on `side`: as it last clearly went,
+    /// else, for a pull straight out from the centre, up to the right or down and down to the left or up.
+    fn way(&self, side: Vec2) -> f64 {
+        let went = self.leg[1] - self.leg[0];
+        if went.abs() >= CLEAR_TURN {
+            went.signum()
+        } else if side.x + side.y < 0.0 || (side.x + side.y == 0.0 && side.x < 0.0) {
+            -1.0
+        } else {
+            1.0
+        }
     }
 }
 

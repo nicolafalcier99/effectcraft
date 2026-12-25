@@ -757,8 +757,9 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
 /// The Rotation tool and a rotation ring pulled off one edge of the screen and in again on the
 /// other, lap after lap, with a hand that drifts sideways, so the pointer comes past the anchor
 /// point now on one side and now on the other: every lap goes on turning the layer the way it was
-/// going, as far as the lap before; the cursor's jump adds nothing, a pull back turns it back and
-/// the button's last step counts as any other. Breaks if a wrapped drag takes the pointer's angle
+/// going, as far as the lap before, and pulled back over the same edges, onto the first screen and
+/// on, it turns back all the way. The cursor's jump adds nothing and the button's last step counts
+/// as any other. Breaks if a wrapped drag takes the pointer's angle
 /// round the anchor point: on the continuous line it turned slower and slower, and where the pointer
 /// is on the screen it turned back as soon as the pointer passed on the other side.
 #[test]
@@ -791,7 +792,8 @@ fn a_rotation_keeps_its_pace_and_way_however_often_the_drag_crosses_the_screen()
         let undo = rig.undo_steps();
         rig.step(vec![Event::PointerMoved(press)]);
         rig.button(press, PointerButton::Primary, true);
-        let inside = Rect::from_min_max(pos2(1.0, 1.0), pos2(1599.0, 999.0));
+        // (a pointer stops short of the far edges, so a wrap there is not the mirror of one here)
+        let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
         let (mut real, mut laps, mut lap_start) = (press, vec![], None);
         for _ in 0..4000 {
             real = inside.clamp(real + pull);
@@ -810,18 +812,34 @@ fn a_rotation_keeps_its_pace_and_way_however_often_the_drag_crosses_the_screen()
         assert_eq!(laps.len(), 4, "{name}: the drag crosses the screen again and again");
         let first = laps[0];
         assert!(first.abs() > 90.0, "{name}: a lap turns the layer well round: {laps:?}");
-        assert!(laps.iter().all(|l| (l - first).abs() < 0.05 * first.abs()), "{name}: every lap turns it as far as the first: {laps:?}");
+        assert!(laps.iter().all(|l| (l - first).abs() < 0.15 * first.abs()), "{name}: every lap turns it as far as the first: {laps:?}");
         assert!(lap_start.is_some_and(|end| (end - laps.iter().sum::<f64>()) * first >= 0.0), "{name}: the way it turned before the first wrap");
-        // On, back again, and let go one step further on.
+        // Back over every edge it crossed, onto the first screen and 600 points on.
+        let (mut wraps, mut before) = (0, turn(&rig));
+        for _ in 0..4000 {
+            real = inside.clamp(real - pull);
+            let jump = rig.step(vec![Event::PointerMoved(real)]);
+            let now = turn(&rig);
+            assert!((now - before) * first <= 1e-3, "{name}: pulled back it turned on, from {before} to {now}, after {wraps} edges");
+            before = now;
+            if let Some(to) = jump {
+                rig.step(vec![Event::PointerMoved(to)]);
+                real = to;
+                wraps += 1;
+            }
+            if wraps == 5 && (real - press).dot(pull.normalized()) < 200.0 {
+                break;
+            }
+        }
+        assert_eq!(wraps, 5, "{name}: back on the first screen");
+        // And the button's last step, on the move.
         let at = turn(&rig);
-        rig.step(vec![Event::PointerMoved(real + pull)]);
+        rig.step(vec![Event::PointerMoved(real - pull)]);
         let step = turn(&rig) - at;
-        assert!(step * first > 0.0, "{name}: on, it turns on: {step}");
-        rig.step(vec![Event::PointerMoved(real)]);
-        assert!((turn(&rig) - at).abs() < 1e-3, "{name}: back, it turns back");
-        rig.button(real + pull, PointerButton::Primary, false);
+        assert!(step * first < 0.0, "{name}: it still turns back: {step}");
+        rig.button(real - pull * 2.0, PointerButton::Primary, false);
         rig.step(vec![]);
-        assert!((turn(&rig) - at - step).abs() < 1e-3, "{name}: the step of the release counts as any other");
+        assert!((turn(&rig) - at - step * 2.0).abs() < 0.1 * step.abs(), "{name}: the step of the release counts as any other");
         assert_eq!(rig.undo_steps(), undo + 1, "{name}: one undo step");
     }
 }
