@@ -754,6 +754,61 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
     }
 }
 
+/// The Rotation tool and a rotation ring dragged to the right below the anchor point, off the
+/// screen's edge and in again on the left, lap after lap: every lap turns the layer the same way
+/// and as far as the lap before, and the cursor's jump adds nothing. Breaks if the angle is taken
+/// from the drag's continuous line, which each lap takes one screen width further from the anchor
+/// point, so the layer turns slower and slower.
+#[test]
+fn a_rotation_keeps_its_pace_however_often_the_drag_crosses_the_screen() {
+    use crate::state::Tool;
+    use serde_json::json;
+    for ring in [false, true] {
+        let name = if ring { "ring" } else { "Rotation tool" };
+        let (mut session, solid) = viewer_session();
+        if ring {
+            session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+            session.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+        }
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = if ring { Tool::Selection } else { Tool::Rotate };
+        for _ in 0..6 {
+            rig.step(vec![]);
+        }
+        let anchor = rig.at([320.0, 180.0]);
+        let press = if ring {
+            let r = rig.app.auto.find(&format!("viewer.gizmo.{solid}.ring.z")).expect("the ring is drawn").rect;
+            // The ring's lowest point: the anchor point is the middle of the ring that faces the view.
+            let edge = pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            anchor + vec2(0.0, edge.distance(anchor))
+        } else {
+            anchor + vec2(0.0, 60.0)
+        };
+        let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+        rig.step(vec![Event::PointerMoved(press)]);
+        rig.button(press, PointerButton::Primary, true);
+        let (mut real, mut laps, mut lap_start) = (press, vec![], None);
+        for _ in 0..4000 {
+            real.x = (real.x + 10.0).min(1599.0);
+            let Some(to) = rig.step(vec![Event::PointerMoved(real)]) else { continue };
+            let edge = turn(&rig);
+            rig.step(vec![Event::PointerMoved(to)]);
+            assert!((turn(&rig) - edge).abs() < 1e-3, "{name}: the jump itself turns nothing");
+            if let Some(from) = lap_start.replace(edge) {
+                laps.push(edge - from);
+            }
+            real = to;
+            if laps.len() == 5 {
+                break;
+            }
+        }
+        rig.button(real, PointerButton::Primary, false);
+        assert_eq!(laps.len(), 5, "{name}: the drag crosses the screen again and again");
+        assert!(laps[0].abs() > 90.0, "{name}: a lap below the anchor point turns the layer well round: {laps:?}");
+        assert!(laps.iter().all(|l| (l - laps[0]).abs() < 1.0), "{name}: every lap turns it as far as the first: {laps:?}");
+    }
+}
+
 #[test]
 fn control_drag_survives_the_native_buttons_up_snapshot() {
     use craft_window::system::{FakeSystem, HeldButtons};

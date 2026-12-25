@@ -1739,9 +1739,8 @@ fn rotate_tool_drag(
         // time the drag registers the pointer has already swept some way round the anchor.
         // A press on the anchor (or with no anchor to turn about) has no direction, so
         // the turn then counts from where the drag registered.
-        let seed = if anchor.is_some() && press.distance(map.to_screen(pivot)) > 3.0 { map.to_comp(press) } else { cpt };
-        let last_angle = (seed[1] - pivot[1]).atan2(seed[0] - pivot[0]).to_degrees();
-        Gesture::Rotate { layer: l, pivot, sign, last_angle, turned: 0.0, start_rot: rot, others }
+        let last = if anchor.is_some() && press.distance(map.to_screen(pivot)) > 3.0 { press } else { map.to_screen(cpt) };
+        Gesture::Rotate { layer: l, pivot, sign, last, turned: 0.0, start_rot: rot, others }
     })
 }
 
@@ -1853,14 +1852,13 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             }
             t if t.puppet_kind().is_some() => super::puppet_tool::hit(&pin_hits, press).and_then(|(h, part)| {
                 use super::puppet_tool::PinPart;
-                let angle = (press - h.pos).angle();
                 // The drawn overlay may be one a worker rendered for an earlier revision or time,
                 // so the pin's turn and scale are read from the project, not from the hit: both
                 // gestures write an absolute value and would otherwise undo the current one.
                 let now = comp.layer(h.layer).and_then(|l| super::puppet_tool::pin_now(app, ectx.comp_id, l, h.pin, ectx.time));
                 let (rotation, scale) = now.unwrap_or((h.rotation, h.scale));
                 match part {
-                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation }),
+                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: press, rotation }),
                     PinPart::Scale => {
                         let start = h.pos.distance(press).max(1.0);
                         return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale });
@@ -2284,12 +2282,15 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                         .execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
-            Gesture::Rotate { layer, pivot, sign, last_angle, turned, start_rot, others } => {
+            Gesture::Rotate { layer, pivot, sign, last, turned, start_rot, others } => {
                 // Count the turn incrementally: the absolute angle wraps at ±180°, so writing it
                 // straight would jump a revolution back each time the pointer went round.
-                let ang = (cpt[1] - pivot[1]).atan2(cpt[0] - pivot[0]).to_degrees();
-                let turned = turned + sign * turn_delta(last_angle, ang);
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, pivot, sign, last_angle: ang, turned, start_rot, others: others.clone() }));
+                let [from, to] = crate::pointer_wrap::on_screen(&ctx, [last, pos]).map(|p| {
+                    let c = map.to_comp(p);
+                    (c[1] - pivot[1]).atan2(c[0] - pivot[0]).to_degrees()
+                });
+                let turned = turned + sign * turn_delta(from, to);
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, pivot, sign, last: pos, turned, start_rot, others: others.clone() }));
                 // Shift snaps the accumulated value (so 405° snaps to 1x +45°, not to 45°).
                 let r = rotate_value(start_rot, turned, mods.shift);
                 let _ = app
@@ -2395,12 +2396,12 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             Gesture::PuppetRotate { layer, pin, center, last, rotation } => {
                 // Accumulate the turn since the last frame (wrapped to ±180°) so a drag can go
                 // past a full revolution; Shift snaps to 15°.
-                let a = (pos - center).angle();
-                let mut d = (a - last) as f64;
+                let [from, to] = crate::pointer_wrap::on_screen(&ctx, [last, pos]).map(|p| (p - center).angle());
+                let mut d = (to - from) as f64;
                 d = (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
                 let rotation = rotation + d.to_degrees();
                 let deg = if mods.shift { (rotation / 15.0).round() * 15.0 } else { rotation };
-                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::PuppetRotate { layer, pin, center, last: a, rotation }));
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::PuppetRotate { layer, pin, center, last: pos, rotation }));
                 if let Err(e) = app.session.execute("puppet.setPin", json!({"layer": layer.0, "pin": pin, "rotation": deg, "merge": merge})) {
                     app.ui.status = e.to_string();
                 }

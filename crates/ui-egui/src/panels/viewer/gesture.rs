@@ -74,8 +74,8 @@ pub(super) enum Gesture {
         pivot: [f64; 2],
         /// −1 when the layer's value runs opposite to the pointer (see `rotation_sign`).
         sign: f64,
-        /// The pointer's angle about the pivot on the last frame (degrees, as atan2 gives it).
-        last_angle: f64,
+        /// The pointer on the last frame (screen points).
+        last: Pos2,
         /// The turn so far, summed frame by frame so it keeps counting past a full revolution in
         /// either direction (After Effects: 1x +0.0°, −1x −90.0°…) instead of wrapping at ±180°.
         turned: f64,
@@ -91,9 +91,6 @@ pub(super) enum Gesture {
         axis: usize,
         /// The pointer on the last frame (screen points).
         last: Pos2,
-        /// The pointer's angle about the anchor point in the ring's plane on the last frame
-        /// (degrees; not a number where no point of the plane in front of the camera shows there).
-        last_angle: f64,
         /// The turn so far, summed frame by frame like `Rotate`'s, so it counts past a full turn.
         turned: f64,
         /// The Rotation as the drag began.
@@ -176,13 +173,13 @@ pub(super) enum Gesture {
         place: bool,
         made_mesh: Option<u64>,
     },
-    /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer's last
-    /// angle (radians) and the rotation so far (°, accumulated so it can pass a full turn).
+    /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer on the
+    /// last frame (screen points) and the rotation so far (°, accumulated so it can pass a full turn).
     PuppetRotate {
         layer: LayerId,
         pin: u64,
         center: Pos2,
-        last: f32,
+        last: Pos2,
         rotation: f64,
     },
     /// Scaling an Advanced / Bend pin by its square: the pin's screen centre, the press distance

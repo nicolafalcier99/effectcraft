@@ -11,6 +11,8 @@ struct State {
     numeric: Option<(Id, u64)>,
     offset: Vec2,
     pending: Option<(Pos2, Pos2)>,
+    /// The offset the drag ended with, for the frame of its last step ([`on_screen`]).
+    ended: Vec2,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
     closes_undo: bool,
     /// The button the gesture runs on (`None`: the primary one).
@@ -116,6 +118,16 @@ pub(crate) fn track_viewer(response: &Response, button: PointerButton) {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
+
+/// `line`, points of a tracked drag's continuous line, as they are on the screen now: where the real
+/// pointer is, and where its last step would have started on this side of a wrap. A drag that turns
+/// something by the pointer's angle round a point takes its angles here: on the continuous line each
+/// wrap takes the pointer one screen width further from that point, so the turn got ever slower.
+/// Good for the frame that ends the drag too.
+pub(crate) fn on_screen<const N: usize>(ctx: &Context, line: [Pos2; N]) -> [Pos2; N] {
+    let state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
+    line.map(|p| p - state.offset - state.ended)
+}
 
 /// Keep egui's drag coordinates continuous while the visible native pointer wraps.
 /// Rebase only when the OS acknowledges a successful warp: queued events from before
@@ -233,6 +245,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             return (committed && !was_active, false);
         }
         *state = State {
+            ended: if real_pos.is_some() { state.offset } else { Vec2::ZERO },
             #[cfg(any(not(target_arch = "wasm32"), test))]
             disabled: touch,
             ..Default::default()

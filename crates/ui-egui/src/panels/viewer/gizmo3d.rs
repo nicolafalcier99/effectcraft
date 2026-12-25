@@ -627,7 +627,6 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
             layer,
             axis: part.axis,
             last: press,
-            last_angle: plane_angle_at(plane, press),
             turned: 0.0,
             start: turned_from(l),
             others: rest.map(|(id, o)| (id, turned_from(o), signs.get(&o.id).copied().unwrap_or(1.0))).collect(),
@@ -651,16 +650,17 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
 /// the same amount. In the ring's middle the pointer's angle round the anchor point means nothing
 /// (it swings half a turn as the pointer passes the anchor point): a step that goes into or through
 /// the middle adds nothing, even when a fast drag crosses it between two frames; the turn waits,
-/// following the angle, and goes on from where the pointer comes out. (Past the screen's edge the
-/// drag's coordinates stay continuous, `pointer_wrap`, so a wrap is no step across.) A step from or
+/// following the angle, and goes on from where the pointer comes out. (The step is taken where it is on
+/// the screen, `pointer_wrap::on_screen`, so a wrap is no step across and every crossing of the
+/// screen turns the layer as far as the first.) A step from or
 /// to where no point of the ring's plane in front of the camera shows adds nothing either
 /// ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, pos: Pos2, shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, last, last_angle, turned, start, others, plane } = g else { return };
-    let angle = plane_angle_at(&plane, pos);
-    let middle = crosses_middle(&plane, last, pos);
-    let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: pos, last_angle: angle, turned, start, others: others.clone(), plane }));
+    let Gesture::RotateAxis { layer, axis, last, turned, start, others, plane } = g else { return };
+    let [from, to] = crate::pointer_wrap::on_screen(ui.ctx(), [last, pos]);
+    let middle = crosses_middle(&plane, from, to);
+    let turned = if middle { turned } else { turned + turn_delta(plane_angle_at(&plane, from), plane_angle_at(&plane, to)) };
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: pos, turned, start, others: others.clone(), plane }));
     if middle {
         return;
     }
