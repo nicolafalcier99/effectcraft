@@ -64,7 +64,7 @@ fn a_hand_that_goes_round_over_the_edge_counts_its_rounds_until_it_pulls_out() {
     for radius in [130.0f32, 560.0] {
         let round = |i: usize| egui::pos2(radius * 0.25, 0.0) + egui::Vec2::angled((i as f32 * 4.0).to_radians()) * radius;
         let mut turn = Turn::new(Pos2::ZERO, round(0));
-        let mut to = |turn: &mut Turn, p: Pos2| {
+        let to = |turn: &mut Turn, p: Pos2| {
             // (coming back over the edge leaves the drag a point off, as a real one)
             let wrapped = if p.x > 110.0 { egui::vec2(1600.0, 0.0) } else { egui::vec2(-1.0, 0.0) };
             turn.step(p, wrapped, |a, b| turn_delta(angle(a), angle(b)));
@@ -81,6 +81,26 @@ fn a_hand_that_goes_round_over_the_edge_counts_its_rounds_until_it_pulls_out() {
         }
         assert!(turn.turned > 1080.0 + 180.0, "pulled out it goes on: {}", turn.turned);
     }
+}
+
+/// A hand that goes round over the edge and settles there on an angle, 20 points back and on at a
+/// time and back a little further out, still counts the round it makes after that.
+#[test]
+fn small_corrections_past_the_edge_do_not_stop_a_hand_that_goes_round() {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    // `way` points along a circle 560 points about the centre, and `out` further out.
+    let at = |way: f32, out: f32| Pos2::ZERO + egui::Vec2::angled(way / 560.0) * (560.0 + out);
+    let start = -840.0;
+    let mut turn = Turn::new(Pos2::ZERO, at(start, 0.0));
+    let there = (1..=420).map(|i| at(start + 2.0 * i as f32, 0.0));
+    let settling = (0..6).flat_map(|_| (1..=20).map(|i| if i <= 10 { i as f32 } else { 20.0 - i as f32 })).map(|i| at(-2.0 * i, 0.3 * i));
+    let round = (1..=360).map(|i| at((i as f32).to_radians() * 560.0, 0.0));
+    for p in there.chain(settling).chain(round) {
+        let wrapped = if p.x > 110.0 { egui::vec2(1600.0, 0.0) } else { egui::Vec2::ZERO };
+        turn.step(p, wrapped, |a, b| turn_delta(angle(a), angle(b)));
+    }
+    let whole = f64::from(-start / 560.0).to_degrees() + 360.0;
+    assert!((turn.turned - whole).abs() < 1.0, "to the edge and once round is {whole}: {}", turn.turned);
 }
 
 /// A pointer position that is not a number is no step: the ones after it count.

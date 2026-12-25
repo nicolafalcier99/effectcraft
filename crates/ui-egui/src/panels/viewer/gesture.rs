@@ -82,8 +82,8 @@ impl Turn {
         let keep = (-by.length() / STRETCH).exp();
         self.heading = self.heading * keep + by;
         self.out = self.out * keep + to.distance(self.centre) - self.last.distance(self.centre);
-        // More away from the centre than round it.
-        let pulls_away = self.out > 0.6 * self.heading.length();
+        // More away from the centre than round it, and not by a point or two as the hand settles.
+        let pulls_away = self.out > (0.6 * self.heading.length()).max(STRETCH / 4.0);
         let side = |d: f32| if d.abs() < WRAP_MIN { 0.0 } else { d.signum() };
         let side = Vec2::new(side(wrapped.x), side(wrapped.y));
         if self.slider.is_none() && pulls_away && side != Vec2::ZERO {
