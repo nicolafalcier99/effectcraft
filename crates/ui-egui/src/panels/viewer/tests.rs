@@ -17,7 +17,7 @@ fn pen_shift_click_keeps_the_segment_at_45_degrees() {
 /// goes on 1000 points `off` the edge its last point is on: the turn there and at the end.
 fn turned_off_the_edge(path: &[Pos2], off: egui::Vec2) -> [f64; 2] {
     let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
-    let mut turn = Turn::from(path[0]);
+    let mut turn = Turn::new(Pos2::ZERO, path[0]);
     let mut go = |from: Pos2, to: Pos2, wrapped: egui::Vec2| {
         let n = (from.distance(to) / 5.0).ceil();
         for i in 1..=n as usize {
@@ -53,6 +53,46 @@ fn a_pull_straight_out_turns_by_where_it_goes_not_by_the_hands_drift() {
             let [edge, end] = turned_off_the_edge(&[out, out + off * 800.0 + off.rot90() * drift], off);
             assert!((end - edge) * way > 90.0, "pulled {off:?} with {drift} of drift: {edge} to {end}");
         }
+    }
+}
+
+/// A hand that goes round, not quite about the centre, over an edge 110 points off counts every
+/// round; one that then pulls straight out over the edge goes on turning the way it went.
+#[test]
+fn a_hand_that_goes_round_over_the_edge_counts_its_rounds_until_it_pulls_out() {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    for radius in [130.0f32, 560.0] {
+        let round = |i: usize| egui::pos2(radius * 0.25, 0.0) + egui::Vec2::angled((i as f32 * 4.0).to_radians()) * radius;
+        let mut turn = Turn::new(Pos2::ZERO, round(0));
+        let mut to = |turn: &mut Turn, p: Pos2| {
+            // (coming back over the edge leaves the drag a point off, as a real one)
+            let wrapped = if p.x > 110.0 { egui::vec2(1600.0, 0.0) } else { egui::vec2(-1.0, 0.0) };
+            turn.step(p, wrapped, |a, b| turn_delta(angle(a), angle(b)));
+        };
+        for i in 1..=270 {
+            to(&mut turn, round(i));
+        }
+        assert!((turn.turned - 1080.0).abs() < 1.0, "three rounds {radius} points out: {}", turn.turned);
+        // On to the edge and straight out.
+        let mut p = round(0);
+        for _ in 0..300 {
+            p += egui::vec2(5.0, 0.0);
+            to(&mut turn, p);
+        }
+        assert!(turn.turned > 1080.0 + 180.0, "pulled out it goes on: {}", turn.turned);
+    }
+}
+
+/// A pointer position that is not a number is no step: the ones after it count.
+#[test]
+fn a_pointer_position_that_is_not_a_number_does_not_stop_a_turn() {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    for off in [0.0, 1600.0] {
+        let mut turn = Turn::new(Pos2::ZERO, egui::pos2(100.0, 45.0));
+        for (x, off) in [(200.0, 0.0), (f32::NAN, off), (300.0, off), (900.0, off)] {
+            turn.step(egui::pos2(x, 45.0), egui::vec2(off, 0.0), |a, b| turn_delta(angle(a), angle(b)));
+        }
+        assert!(turn.turned < -13.0, "wrapped by {off}: {}", turn.turned);
     }
 }
 

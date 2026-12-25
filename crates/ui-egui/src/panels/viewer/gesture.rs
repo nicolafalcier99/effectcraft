@@ -17,17 +17,26 @@ const WRAP_MIN: f32 = 16.0;
 /// A turn this far (degrees) one way is meant; less is the hand's drift.
 const CLEAR_TURN: f64 = 10.0;
 
+/// The stretch (points) of the pointer's way that tells whether it goes round the centre or away from it.
+const STRETCH: f32 = 60.0;
+
 /// The turn of a drag that rotates something about a point: summed step by step, so it counts on
-/// past a full revolution. Until the drag wraps round the screen's edge (`pointer_wrap`), a step is
-/// the angle the pointer went round the point. After that there is no such angle to follow: on the
-/// drag's continuous line the pointer gets a screen further from the point with every wrap, so the
-/// turn all but stopped, and where the pointer is drawn it passes the point on either side, so the
-/// turn went back and forth. So the first wrap makes the drag a slider until the button is let go:
-/// on the way it left the screen the turn goes on as it went, and back it goes back.
+/// past a full revolution. A step is the angle the pointer went round the point, also on the drag's
+/// continuous line past the screen's edge (`pointer_wrap`) for a hand that goes round and round.
+/// A hand that pulls away over the edge has no such angle to follow: the pointer gets a screen
+/// further from the point with every wrap, so the turn all but stopped, and where the pointer is
+/// drawn it passes the point on either side, so the turn went back and forth. Such a pull makes the
+/// drag a slider until the button is let go: on the way it left the screen the turn goes on as it
+/// went, and back it goes back.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Turn {
+    /// What the drag turns about (screen points).
+    centre: Pos2,
     /// The pointer on the last frame (screen points, on the drag's continuous line).
     last: Pos2,
+    /// The pointer's last [`STRETCH`]: which way it went, and how much further from the centre.
+    heading: Vec2,
+    out: f32,
     /// The turn so far (degrees).
     pub(super) turned: f64,
     /// Where the turn last clearly changed its way, and the furthest it has gone since.
@@ -38,12 +47,12 @@ pub(super) struct Turn {
 /// A wrapped drag's turn, by how far the pointer has gone rather than round what.
 #[derive(Clone, Copy, Debug)]
 struct Slider {
-    /// The turn at the wrap, and the way it goes on from there: 1 or −1.
+    /// The turn it began at, and the way it goes on from there: 1 or −1.
     start: f64,
     way: f64,
     /// Which way is on, along x and y: the way the drag first wrapped there, zero before it has.
     on: Vec2,
-    /// How far on the pointer is from where the drag wrapped (points; back is negative).
+    /// How far on the pointer is from where the slider began (points; back is negative).
     travel: f64,
 }
 
@@ -56,18 +65,28 @@ impl Slider {
 }
 
 impl Turn {
-    /// The turn of a drag whose first step starts at `from`.
-    pub(super) fn from(from: Pos2) -> Self {
-        Self { last: from, turned: 0.0, leg: [0.0; 2], slider: None }
+    /// The turn about `centre` of a drag whose first step starts at `from`.
+    pub(super) fn new(centre: Pos2, from: Pos2) -> Self {
+        Self { centre, last: from, heading: Vec2::ZERO, out: 0.0, turned: 0.0, leg: [0.0; 2], slider: None }
     }
 
     /// The pointer's step to `to`; `wrapped` is how far the drag has wrapped
     /// (`pointer_wrap::wrapped_by`) and `angle` the angle (degrees) the pointer goes round the
-    /// centre between two screen points. Nothing is added for an angle that is not a number.
+    /// centre between two screen points. Nothing is added for a position or an angle that is not a
+    /// number.
     pub(super) fn step(&mut self, to: Pos2, wrapped: Vec2, angle: impl FnOnce(Pos2, Pos2) -> f64) {
+        if !to.is_finite() {
+            return;
+        }
+        let by = to - self.last;
+        let keep = (-by.length() / STRETCH).exp();
+        self.heading = self.heading * keep + by;
+        self.out = self.out * keep + to.distance(self.centre) - self.last.distance(self.centre);
+        // More away from the centre than round it.
+        let pulls_away = self.out > 0.6 * self.heading.length();
         let side = |d: f32| if d.abs() < WRAP_MIN { 0.0 } else { d.signum() };
         let side = Vec2::new(side(wrapped.x), side(wrapped.y));
-        if self.slider.is_none() && side != Vec2::ZERO {
+        if self.slider.is_none() && pulls_away && side != Vec2::ZERO {
             self.slider = Some(Slider { start: self.turned, way: self.way(side), on: side, travel: 0.0 });
         }
         if let Some(slider) = &mut self.slider {
@@ -76,12 +95,12 @@ impl Turn {
                     slider.on[axis] = side[axis];
                 }
             }
-            slider.travel += f64::from((to - self.last).dot(slider.on));
+            slider.travel += f64::from(by.dot(slider.on));
             self.turned = slider.turned();
         } else {
-            let by = angle(self.last, to);
-            if by.is_finite() {
-                self.turned += by;
+            let angle = angle(self.last, to);
+            if angle.is_finite() {
+                self.turned += angle;
                 self.follow_leg();
             }
         }

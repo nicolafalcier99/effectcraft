@@ -651,10 +651,10 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
     let layer = LayerId(*ids.first()?);
     let rest = ids.iter().skip(1).map(|id| LayerId(*id)).zip(others);
     Some(match &part.kind {
-        PartKind::Ring { plane, .. } => Gesture::RotateAxis {
+        PartKind::Ring { plane, pivot, .. } => Gesture::RotateAxis {
             layer,
             axis: part.axis,
-            turn: Turn::from(press),
+            turn: Turn::new(*pivot, press),
             start: turned_from(l),
             others: rest.map(|(id, o)| (id, turned_from(o), signs.get(&o.id).copied().unwrap_or(1.0))).collect(),
             plane: *plane,
@@ -672,9 +672,9 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, par
 
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `pos` (screen): the
 /// turn round the anchor point in the ring's plane since the last frame is added, as the Rotation
-/// tool counts it ([`Turn`]: on past a full turn, and evenly once the drag has wrapped), the gesture is stored back under `gid`, and the Rotation
-/// is set (Shift snaps it to 45° steps, as with the Rotation tool); the drag's other layers turn by
-/// the same amount. In the ring's middle the pointer's angle round the anchor point means nothing
+/// tool counts it ([`Turn`]: on past a full turn, and evenly once the drag pulls away over the
+/// screen's edge), the gesture is stored back under `gid`, and the Rotation is set (Shift snaps it
+/// to 45° steps, as with the Rotation tool); the drag's other layers turn by the same amount. In the ring's middle the pointer's angle round the anchor point means nothing
 /// (it swings half a turn as the pointer passes the anchor point): a step that goes into or through
 /// the middle adds nothing, even when a fast drag crosses it between two frames; the turn waits,
 /// following the angle, and goes on from where the pointer comes out. A step from or

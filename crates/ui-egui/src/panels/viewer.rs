@@ -1746,7 +1746,7 @@ fn rotate_tool_drag(
         // A press on the anchor (or with no anchor to turn about) has no direction, so
         // the turn then counts from where the drag registered.
         let last = if anchor.is_some() && press.distance(map.to_screen(pivot)) > 3.0 { press } else { map.to_screen(cpt) };
-        Gesture::Rotate { layer: l, pivot, sign, turn: Turn::from(last), start_rot: rot, others }
+        Gesture::Rotate { layer: l, pivot, sign, turn: Turn::new(map.to_screen(pivot), last), start_rot: rot, others }
     })
 }
 
@@ -1864,7 +1864,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 let now = comp.layer(h.layer).and_then(|l| super::puppet_tool::pin_now(app, ectx.comp_id, l, h.pin, ectx.time));
                 let (rotation, scale) = now.unwrap_or((h.rotation, h.scale));
                 match part {
-                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, turn: Turn::from(press), rotation }),
+                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, turn: Turn::new(h.pos, press), rotation }),
                     PinPart::Scale => {
                         let start = h.pos.distance(press).max(1.0);
                         return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale });

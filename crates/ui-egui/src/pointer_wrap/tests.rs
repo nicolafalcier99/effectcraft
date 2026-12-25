@@ -844,6 +844,62 @@ fn a_rotation_keeps_its_pace_and_way_however_often_the_drag_crosses_the_screen()
     }
 }
 
+/// The Rotation tool and a ring turned by going round and round the anchor point so wide that every
+/// round goes off the top of the screen and in again: each round is one full turn, as it is when
+/// the round stays on the screen. Breaks if every wrap makes the drag a slider: the way there and
+/// the way back then cancel out and the layer only swings.
+#[test]
+fn a_hand_going_round_the_anchor_point_turns_a_full_turn_a_round_over_the_screens_edge() {
+    use crate::state::Tool;
+    use serde_json::json;
+    for ring in [false, true] {
+        let (mut session, solid) = viewer_session();
+        if ring {
+            session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+            session.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+        }
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = if ring { Tool::Selection } else { Tool::Rotate };
+        for _ in 0..6 {
+            rig.step(vec![]);
+        }
+        let anchor = rig.at([320.0, 180.0]);
+        let grab = if ring {
+            let r = rig.app.auto.find(&format!("viewer.gizmo.{solid}.ring.z")).expect("the ring is drawn").rect;
+            pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0).distance(anchor)
+        } else {
+            60.0
+        };
+        let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+        let press = anchor + vec2(grab, 0.0);
+        rig.step(vec![Event::PointerMoved(press)]);
+        rig.button(press, PointerButton::Primary, true);
+        // To the right, 60 points further out than the top of the screen is, then round and round.
+        let radius = anchor.y + 60.0;
+        let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+        assert!(inside.shrink(20.0).x_range().contains(anchor.x + radius), "ring {ring}: the way out stays on the screen: {anchor:?}");
+        let mut path: Vec<Pos2> = (1..=20).map(|i| anchor + vec2(grab + (radius - grab) * i as f32 / 20.0, 0.0)).collect();
+        path.extend((1..=3 * 120).map(|i| anchor + egui::Vec2::angled((i as f32 * 3.0).to_radians()) * radius));
+        let (mut real, mut last, mut wraps, mut rounds) = (press, press, 0, vec![]);
+        for (i, p) in path.into_iter().enumerate() {
+            real = inside.clamp(real + (p - last));
+            last = p;
+            if let Some(to) = rig.step(vec![Event::PointerMoved(real)]) {
+                rig.step(vec![Event::PointerMoved(to)]);
+                real = to;
+                wraps += 1;
+            }
+            if i >= 20 && (i - 19) % 120 == 0 {
+                rounds.push(turn(&rig));
+            }
+        }
+        assert!(wraps >= 6, "ring {ring}: every round goes over the edge and back: {wraps}");
+        for (n, turned) in rounds.iter().enumerate() {
+            assert!((turned - 360.0 * (n + 1) as f64).abs() < 30.0, "ring {ring}: a full turn a round: {rounds:?}");
+        }
+    }
+}
+
 #[test]
 fn control_drag_survives_the_native_buttons_up_snapshot() {
     use craft_window::system::{FakeSystem, HeldButtons};
