@@ -631,10 +631,9 @@ fn add_doc_shapes(proj: &mut Project, l: &mut Layer, doc: &Doc) {
 }
 
 /// Layer ▸ Create ▸ Create Shapes from Text: one group per character with its outline, fill and
-/// stroke (as laid out at the comp time `ctx` was made for).
-pub fn shapes_from_text(proj: &mut Project, comp: &Comp, ctx_project: &Project, cid: ItemId, src: &Layer, time: effectcraft_time::Tick) -> Option<Layer> {
-    let ctx = effectcraft_render::EvalCtx::new(ctx_project, cid, comp, time);
-    let geom = effectcraft_render::text::text_geom(&ctx, src)?;
+/// stroke (as `ctx` lays them out: at its comp time, with its expressions and footage).
+pub fn shapes_from_text(proj: &mut Project, comp: &Comp, ctx: &effectcraft_render::EvalCtx, src: &Layer) -> Option<Layer> {
+    let geom = effectcraft_render::text::text_geom(ctx, src)?;
     let chars: Vec<char> = geom.doc.text.chars().filter(|c| !c.is_whitespace()).collect();
     let mut l = build::layer(proj, comp, &format!("{} Outlines", src.name), LayerSource::Shape, (0, 0), None);
     let mut groups = vec![];

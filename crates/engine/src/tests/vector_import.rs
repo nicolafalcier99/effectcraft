@@ -255,6 +255,37 @@ fn create_shapes_from_text_matches_text_render() {
     assert!((p[0] - 1.0).abs() < 0.02 && (p[1] - 0.8).abs() < 0.02 && p[2] < 0.02, "{p:?}");
 }
 
+/// Create Shapes from Text takes the text an expression shows, not the text typed under it.
+#[test]
+fn create_shapes_from_text_uses_the_text_an_expression_shows() {
+    /// Shows other characters than the typed ones.
+    struct OtherText;
+    impl effectcraft_render::ExprHost for OtherText {
+        fn eval(&self, _: &effectcraft_render::EvalCtx, _: &Layer, prop: &effectcraft_project::Property, value: &KV) -> Result<KV, String> {
+            let mut shown = value.clone();
+            if prop.match_id == "sourceText"
+                && let KV::Text(doc) = &mut shown
+            {
+                doc.text = "Lo4".into();
+            }
+            Ok(shown)
+        }
+    }
+    let (mut s, lid) = text_session();
+    let cid = s.active_comp_id().unwrap();
+    s.expr = Some(std::sync::Arc::new(OtherText));
+    s.execute("prop.setExpression", json!({"layer": lid, "path": "text/sourceText", "expression": "other"})).unwrap();
+    let text_img = s.render(cid, s.time(), RenderOpts::default());
+    s.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    s.execute_checked("layer.create", json!({"op": "shapesFromText"})).unwrap();
+    let c = s.active_comp().unwrap();
+    let groups: Vec<String> = c.layers[0].props.sub("contents").unwrap().groups().map(|g| g.name.clone()).collect();
+    assert_eq!(groups, ["L", "o", "4"], "one group for each character shown");
+    let (d, mass) = alpha_diff(&text_img, &s.render(cid, s.time(), RenderOpts::default()));
+    assert!(mass > 500.0, "text drew something");
+    assert!(d < 0.01, "the shapes cover the text as it was shown: mean alpha difference {d}");
+}
+
 #[test]
 fn create_masks_from_text() {
     let (mut s, lid) = text_session();
