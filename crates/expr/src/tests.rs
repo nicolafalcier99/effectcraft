@@ -2060,6 +2060,22 @@ fn sample_image_reads_rendered_pixels() {
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
 }
 
+/// A copy of the project with another value is sampled by itself, also where it takes the place in
+/// memory of the project sampled before: the temporary projects of two template instances do.
+#[test]
+fn sample_image_reads_a_changed_copy_of_the_project_by_itself() {
+    let mut f = fx();
+    let mask = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    mask.prop_mut("opacity").unwrap().expr = Some(Expression { text: "thisComp.layer(\"B\").transform.opacity".into(), enabled: true });
+    let sampled = |f: &Fx| f.num("thisComp.layer(\"A\").sampleImage([10, 10])[3]", 0.0);
+    let before = sampled(&f);
+    let mut copy = f.p.clone();
+    copy.comp_mut(f.cid).unwrap().layer_mut(f.b).unwrap().props.prop_mut(OPA).unwrap().value = Value::Scalar(20.0);
+    f.p = copy;
+    let after = sampled(&f);
+    assert!(before > 0.9 && after < 0.5, "the copy's own mask opacity is read: {before} then {after}");
+}
+
 /// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
 /// they depend on more than the sampled layer (here on how many layers there are).
 #[test]
