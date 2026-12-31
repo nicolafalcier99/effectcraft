@@ -2304,6 +2304,29 @@ mod tests {
         Err(rustix::io::Errno::INVAL.into())
     }
 
+    fn rename_on_a_full_disk(_: BorrowedFd<'_>, _: &std::ffi::OsStr, _: BorrowedFd<'_>, _: &std::ffi::OsStr) -> io::Result<()> {
+        Err(rustix::io::Errno::NOSPC.into())
+    }
+
+    fn reserve_on_a_full_disk(folder: &Path) -> io::Result<CleanupDir> {
+        let mut dir = CleanupDir::create(folder)?;
+        dir.exclusive = rename_on_a_full_disk;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_disk_with_no_room_for_a_rename_keeps_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        let mut files = Written::default();
+        let mut out = files.open_with(path.to_str().unwrap(), true, reserve_on_a_full_disk, Identity::capture).unwrap().unwrap();
+        out.write_all(b"half a movie").unwrap();
+        out.finish().unwrap();
+        let held = files.cleanup[dir.path()].path.clone();
+        assert_eq!(files.remove(), None);
+        assert!(!held.exists() || fs::read_dir(held).unwrap().next().is_none());
+    }
+
     fn reserve_without_exclusive_rename(folder: &Path) -> io::Result<CleanupDir> {
         let mut dir = CleanupDir::create(folder)?;
         dir.exclusive = refuse_exclusive_rename;
