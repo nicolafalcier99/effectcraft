@@ -172,8 +172,11 @@ still free, so after a crash the finished frames are there for Skip Existing Fil
 to find. Any other new file, such as a movie, is published after rendering
 succeeds, so a crash part-way leaves it in the private directory, which nothing
 removes: delete leftover `.effectcraft-cleanup-*` directories once no export runs.
-If another writer claimed a name in the meantime, publication fails and the exporter
-cleans up the files it still owns. Where the filesystem has no exclusive
+If another writer claimed the name of a new movie or other single file while it
+rendered, that file is left alone and the finished one takes a free name beside it
+(`clip (2).mov`): the result, the item's output and the render log name it. A sequence
+frame whose name was claimed fails publication and the exporter cleans up the files it
+still owns. Where the filesystem has no exclusive
 rename (NFS, some macOS volumes), the exporter first claims the name with an
 empty placeholder and then moves the file over it, so a name another writer took
 is still never replaced. Timeline pre-renders already write inside a private

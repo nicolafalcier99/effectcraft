@@ -1221,6 +1221,11 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
+    /// The name a new file got at publication because another file had taken `asked`.
+    pub fn renamed(&self, asked: &str) -> Option<String> {
+        self.written().renamed(asked)
+    }
+
     pub fn remove_written_outputs(&self) -> Option<String> {
         self.written().remove()
     }
@@ -1314,6 +1319,11 @@ impl<'a> Cx<'a> {
         match result {
             Ok(r) => s.push_str(&format!("Result: Done ({} frames, {}×{}, {} bytes) in {seconds:.2} s\n", r.frames, r.width, r.height, r.bytes)),
             Err(e) => s.push_str(&format!("Result: Failed\nError: {e}\n")),
+        }
+        if let Ok(r) = result
+            && self.written().was_renamed(&r.path)
+        {
+            s.push_str(&format!("Saved as: {} (another file had taken the output's name)\n", r.path));
         }
         if let Some(c) = self.choice() {
             s.push_str(&format!("Renderer: {}\n", describe_choice(&c)));

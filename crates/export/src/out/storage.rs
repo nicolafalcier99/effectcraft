@@ -20,6 +20,8 @@ pub(crate) struct Written {
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     // Staged names are never reused, even after their file was published or discarded.
     staged: usize,
+    // New files that had to take another name at publication: (asked for, given).
+    renamed: Vec<(String, String)>,
     replacements: Vec<Replacement>,
     journals: std::collections::HashMap<PathBuf, Journal>,
     #[cfg(unix)]
@@ -100,7 +102,8 @@ fn parent(path: &Path) -> &Path {
 pub(crate) enum Policy {
     /// Stage new files privately. A frame of an image sequence is published as soon as it is
     /// complete, so a crash leaves the finished frames under their real names; any other file
-    /// is published after the module succeeds. A name someone else took first is an error. The
+    /// is published after the module succeeds. A name someone else took first is never
+    /// overwritten: a frame fails the job, another file takes a free name beside it. The
     /// folder is shared with other exports until this job replaces an existing file there,
     /// which takes the exclusive lock.
     Strict,
@@ -1064,6 +1067,17 @@ impl Written {
         }
     }
 
+    /// The name [`Written::publish`] gave the new file asked for as `asked`, when it could not
+    /// have that one.
+    pub(crate) fn renamed(&self, asked: &str) -> Option<String> {
+        self.renamed.iter().find(|(from, _)| from == asked).map(|(_, to)| to.clone())
+    }
+
+    /// Whether [`Written::publish`] gave a file the name `given` in place of the one asked for.
+    pub(crate) fn was_renamed(&self, given: &str) -> bool {
+        self.renamed.iter().any(|(_, to)| to == given)
+    }
+
     pub fn publish(&mut self, stop: Option<&AtomicBool>) -> Result<()> {
         self.publish_with(stop, |_| {})
     }
@@ -1087,7 +1101,21 @@ impl Written {
         #[cfg(not(target_arch = "wasm32"))]
         for output in self.created.iter_mut().filter(|output| output.staged.is_some()) {
             let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
-            output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
+            let asked = output.path.clone();
+            // The file is whole: a file that took its name meanwhile keeps it, and this one gets
+            // a free name beside it instead of being thrown away with the job.
+            let mut result = output.publish(dir);
+            for n in 2..1000 {
+                if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists) {
+                    break;
+                }
+                output.path = numbered(&asked, n);
+                result = output.publish(dir);
+            }
+            result.map_err(|e| export_io(format!("cannot publish {asked}: {e}")))?;
+            if output.path != asked {
+                self.renamed.push((asked, output.path.clone()));
+            }
             check_stop()?;
         }
         let mut journals = std::mem::take(&mut self.journals);
@@ -1194,6 +1222,18 @@ impl Written {
         self.cleanup.clear();
         (!failures.is_empty()).then(|| failures.join(", "))
     }
+}
+
+/// `clip.mov` as `clip (2).mov`.
+fn numbered(path: &str, n: u32) -> String {
+    let path = Path::new(path);
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(" ({n})"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name).to_string_lossy().into_owned()
 }
 
 fn room_error(what: &str, need: u64, free: u64) -> ExportError {
@@ -2341,13 +2381,12 @@ mod tests {
         out.write_all(b"mine").unwrap();
         out.finish().unwrap();
         fs::write(&path, b"theirs").unwrap();
-        let error = files.publish(None).unwrap_err().to_string();
-        assert!(error.contains("cannot publish"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), b"theirs");
-        assert_eq!(files.remove(), None);
+        files.publish(None).unwrap();
+        let given = files.renamed(path.to_str().unwrap()).unwrap();
         drop(files);
-        assert_eq!(names(dir.path()).unwrap(), ["frame"]);
+        assert_eq!(names(dir.path()).unwrap(), ["frame", "frame (2)"]);
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(fs::read(given).unwrap(), b"mine");
     }
 
     #[test]

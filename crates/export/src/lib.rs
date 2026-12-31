@@ -290,11 +290,17 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
         }
         r = r.and(Err(error));
     }
-    if r.is_ok()
+    if let Ok(report) = &mut r
         && (job.sink.is_none() || job.options.strict_footage)
-        && let Err(e) = cx.publish_replacements()
     {
-        r = Err(e);
+        match cx.publish_replacements() {
+            Ok(()) => {
+                if let Some(given) = cx.renamed(&report.path) {
+                    report.path = given;
+                }
+            }
+            Err(e) => r = Err(e),
+        }
     }
     outputs.0 = None;
     drop(render);
