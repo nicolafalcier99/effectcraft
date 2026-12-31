@@ -1,0 +1,23 @@
+name: Try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  try:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      targets: ""
+      timeout-minutes: 150
+      dev-strip: true
+      dev-debug: "0"
+      packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libasound2-dev libvulkan1
+      command: |
+        cargo clippy -p effectcraft-project -p effectcraft-engine -p effectcraft-host --all-targets --locked --keep-going -- -D warnings; a=$?
+        cargo nextest run -p effectcraft-project -p effectcraft-engine -p effectcraft-host --locked --no-fail-fast; b=$?
+        exit $((a + b))
